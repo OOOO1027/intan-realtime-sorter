@@ -530,3 +530,57 @@ def test_pca_gmm_avoids_over_splitting_two_templates() -> None:
         assert over_split_channels / num_ch <= 0.10, (
             f"mode={mode} 过分裂通道过多：{over_split_channels}/{num_ch} ({unit_counts})"
         )
+
+
+def test_hybrid_sorter_low_snr_20khz_real_like_recall_and_artifact_rejection() -> None:
+    """复现 20 kHz 低信噪比真实波形（噪声 MAD≈10.5 µV、峰值 -52 µV）下混合匹配召回率。"""
+    rng = np.random.default_rng(2026)
+    t_axis = np.arange(60, dtype=np.float32) - 20.0
+    low_snr_tpl = (
+        -52.0 * np.exp(-0.5 * (t_axis / 2.2) ** 2)
+        + 20.0 * np.exp(-0.5 * ((t_axis - 6.0) / 3.2) ** 2)
+    ).astype(np.float32)
+
+    def _make_blocks(n_blocks: int, offset: int) -> list[WaveformBlock]:
+        blocks: list[WaveformBlock] = []
+        for idx in range(n_blocks):
+            samples = rng.normal(0.0, 10.5, size=(1, 128)).astype(np.float32)
+            amp = float(rng.uniform(0.88, 1.15))
+            samples[0, 20:80] += low_snr_tpl * amp
+            blocks.append(
+                WaveformBlock(
+                    timestamp_start=(offset + idx) * 128,
+                    sample_rate_hz=20000.0,
+                    channel_indices=np.array([0], dtype=np.int32),
+                    samples_uv=samples,
+                )
+            )
+        return blocks
+
+    calib_blocks = _make_blocks(48, offset=0)
+    test_blocks = _make_blocks(40, offset=48)
+
+    sorter = HybridTemplateMatchSorter()
+    sorter.configure(sample_rate_hz=20000.0, thresholds_uv=-35.0)
+    templates = sorter.calibrate(calib_blocks)
+    assert sorter.is_calibrated
+    assert len(templates) >= 1
+
+    online_snips: list[SpikeSnippet] = []
+    for blk in test_blocks:
+        online_snips.extend(sorter.process_block(blk))
+    assert len(online_snips) >= 25
+    matched_ratio = sum(1 for s in online_snips if s.unit_id > 0) / len(online_snips)
+    assert matched_ratio >= 0.80, f"低信噪比条件下混合匹配召回率过低：{matched_ratio:.3f}"
+
+    # 巨幅异常伪迹脉冲仍应被拒识为 unit_id == 0
+    art_samples = np.zeros((1, 128), dtype=np.float32)
+    art_samples[0, 20:80] = -450.0 * np.exp(-0.5 * (t_axis / 14.0) ** 2)
+    art_blk = WaveformBlock(
+        timestamp_start=999000,
+        sample_rate_hz=20000.0,
+        channel_indices=np.array([0], dtype=np.int32),
+        samples_uv=art_samples,
+    )
+    art_out = sorter.process_block(art_blk)
+    assert len(art_out) == 1 and art_out[0].unit_id == 0

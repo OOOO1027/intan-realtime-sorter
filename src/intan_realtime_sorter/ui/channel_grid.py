@@ -1,4 +1,4 @@
-"""右侧上半区：多通道原始 vs 分选对比网格（支持 16/32 通道、分栏/叠加、NaN 合并曲线）。"""
+"""右侧上半区：多通道原始 vs 分选对比网格（支持 16/32 通道、分栏/叠加、自适应 Y 轴与 NaN 曲线）。"""
 
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ from .theme import (
     get_unit_color_rgba,
 )
 
+MAX_RENDER_WAVEFORMS = 48
+
 
 class ChannelTileWidget(QFrame):
     """单个通道实时分选对比小窗（原始叠加 vs 分选单元彩色波形与粗线模板）。"""
@@ -41,12 +43,16 @@ class ChannelTileWidget(QFrame):
         self._channel_name = f"Ch-{channel_index:03d}"
         self._display_mode = "split"  # "split" | "overlay"
         self._threshold_uv = -50.0
+        self._y_scale: str | float = "auto"
+        self._auto_y_bounds: tuple[float, float] | None = None
         self._last_version = -1
         self._last_rate_text = ""
         self._last_unit_count = -1
 
         self._x_cache_len = 0
+        self._x_cache_sr = 0.0
         self._x_axis = np.empty(0, dtype=np.float32)
+        self._curve_nonempty: dict[str, bool] = {}
 
         self._setup_ui()
 
@@ -57,6 +63,11 @@ class ChannelTileWidget(QFrame):
     @property
     def display_mode(self) -> str:
         return self._display_mode
+
+    @property
+    def current_y_range(self) -> tuple[float, float]:
+        y_rng = self.sorted_plot.viewRange()[1]
+        return float(y_rng[0]), float(y_rng[1])
 
     def _setup_ui(self) -> None:
         self.setMinimumHeight(140)
@@ -142,6 +153,7 @@ class ChannelTileWidget(QFrame):
             pen=pg.mkPen("#F59E0B", width=1.0, style=Qt.PenStyle.DashLine),
         )
         self.sorted_plot.addItem(self.sorted_thr_line)
+        self._apply_y_range(-100.0, 80.0)
 
         layout.addWidget(self._graphics, stretch=1)
 
@@ -153,8 +165,23 @@ class ChannelTileWidget(QFrame):
         plot_item.setMouseEnabled(x=False, y=False)
         plot_item.hideButtons()
         plot_item.setMenuEnabled(False)
-        plot_item.setYRange(-260.0, 140.0, padding=0.05)
         plot_item.setXRange(0.0, 2.0, padding=0.02)
+
+    def _apply_y_range(self, y_min: float, y_max: float) -> None:
+        self.raw_plot.setYRange(y_min, y_max, padding=0.05)
+        self.sorted_plot.setYRange(y_min, y_max, padding=0.05)
+
+    def _set_curve_data(
+        self, key: str, curve: pg.PlotDataItem, x: np.ndarray | list, y: np.ndarray | list, **kw
+    ) -> None:
+        is_empty = len(x) == 0
+        if is_empty:
+            if self._curve_nonempty.get(key, False):
+                curve.setData([], [])
+                self._curve_nonempty[key] = False
+            return
+        curve.setData(x, y, **kw)
+        self._curve_nonempty[key] = True
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if watched is self._graphics.viewport() and event.type() == QEvent.Type.MouseButtonDblClick:
@@ -172,6 +199,7 @@ class ChannelTileWidget(QFrame):
             self._channel_name = channel_name
             self._last_version = -1
             self._last_unit_count = -1
+            self._auto_y_bounds = None
             self.title_label.setText(f"{channel_name} (Ch {channel_index})")
 
     def set_display_mode(self, mode: str) -> None:
@@ -194,14 +222,73 @@ class ChannelTileWidget(QFrame):
         self._threshold_uv = float(threshold_uv)
         self.raw_thr_line.setValue(self._threshold_uv)
         self.sorted_thr_line.setValue(self._threshold_uv)
+        if self._y_scale == "auto" and self._auto_y_bounds is not None:
+            neg_b, pos_b = self._auto_y_bounds
+            min_needed = abs(self._threshold_uv) * 1.25
+            if min_needed > neg_b:
+                self._auto_y_bounds = (min_needed, pos_b)
+                self._apply_y_range(-min_needed, pos_b)
+
+    def set_y_scale(self, y_scale: str | float) -> None:
+        self._y_scale = y_scale
+        self._auto_y_bounds = None
+        if y_scale == "classic":
+            self._apply_y_range(-260.0, 140.0)
+        elif isinstance(y_scale, (int, float)):
+            bound = max(20.0, abs(float(y_scale)))
+            self._apply_y_range(-bound, bound)
+        else:
+            neg_b = max(80.0, abs(self._threshold_uv) * 1.4)
+            self._apply_y_range(-neg_b, 65.0)
+        self._last_version = -1
+
+    def _update_auto_y_range(self, render_wfs: Sequence[np.ndarray]) -> None:
+        if self._y_scale != "auto" or not render_wfs:
+            return
+        mat = np.vstack(render_wfs)
+        neg_p = max(60.0, float(-np.percentile(mat, 2)) * 1.25, abs(self._threshold_uv) * 1.35)
+        pos_p = max(45.0, float(np.percentile(mat, 98)) * 1.35)
+        if self._auto_y_bounds is None:
+            self._auto_y_bounds = (neg_p, pos_p)
+            self._apply_y_range(-neg_p, pos_p)
+            return
+        cur_neg, cur_pos = self._auto_y_bounds
+        if (
+            abs(neg_p - cur_neg) / max(cur_neg, 1.0) > 0.15
+            or abs(pos_p - cur_pos) / max(cur_pos, 1.0) > 0.15
+        ):
+            self._auto_y_bounds = (neg_p, pos_p)
+            self._apply_y_range(-neg_p, pos_p)
 
     def _get_x_axis(self, n_samples: int, sample_rate_hz: float) -> np.ndarray:
-        if n_samples != self._x_cache_len or self._x_axis.size != n_samples:
+        if (
+            n_samples != self._x_cache_len
+            or sample_rate_hz != self._x_cache_sr
+            or self._x_axis.size != n_samples
+        ):
             self._x_cache_len = n_samples
-            self._x_axis = (np.arange(n_samples, dtype=np.float32) * (1000.0 / sample_rate_hz))
+            self._x_cache_sr = sample_rate_hz
+            self._x_axis = np.arange(n_samples, dtype=np.float32) * (1000.0 / sample_rate_hz)
+            x_max = max(1.0, float(self._x_axis[-1]))
+            self.raw_plot.setXRange(0.0, x_max, padding=0.02)
+            self.sorted_plot.setXRange(0.0, x_max, padding=0.02)
         return self._x_axis
 
-    def refresh(self, state: UIStateStore, rate_hz: float) -> None:
+    def refresh_header_only(self, state: UIStateStore, rate_hz: float) -> int:
+        """仅更新标题栏速率与单元数徽标（低开销），并返回当前版本号。"""
+        rate_text = f"{rate_hz:.1f} Hz"
+        if rate_text != self._last_rate_text:
+            self._last_rate_text = rate_text
+            self.rate_label.setText(rate_text)
+
+        snap = state.get_channel_snapshot(self._channel_index)
+        if snap.unit_count != self._last_unit_count:
+            self._last_unit_count = snap.unit_count
+            self.unit_badge.setText(f"{snap.unit_count} 单元")
+        return snap.version
+
+    def refresh(self, state: UIStateStore, rate_hz: float) -> bool:
+        """刷新标题与曲线；若版本号未变返回 False，否则完成重绘并返回 True。"""
         rate_text = f"{rate_hz:.1f} Hz"
         if rate_text != self._last_rate_text:
             self._last_rate_text = rate_text
@@ -212,7 +299,7 @@ class ChannelTileWidget(QFrame):
             self._last_unit_count = snap.unit_count
             self.unit_badge.setText(f"{snap.unit_count} 单元")
         if snap.version == self._last_version:
-            return
+            return False
         self._last_version = snap.version
 
         sample_len = 0
@@ -222,51 +309,55 @@ class ChannelTileWidget(QFrame):
             sample_len = snap.templates[0].mean_waveform_uv.shape[0]
 
         if sample_len <= 0:
-            self.raw_curve.setData([], [])
-            self.overlay_raw_curve.setData([], [])
-            self.unsorted_curve.setData([], [])
-            for curve in self.unit_curves.values():
-                curve.setData([], [])
-            for t_curve in self.template_curves.values():
-                t_curve.setData([], [])
-            return
+            self._set_curve_data("raw", self.raw_curve, [], [])
+            self._set_curve_data("overlay_raw", self.overlay_raw_curve, [], [])
+            self._set_curve_data("unsorted", self.unsorted_curve, [], [])
+            for uid, curve in self.unit_curves.items():
+                self._set_curve_data(f"unit_{uid}", curve, [], [])
+            for uid, t_curve in self.template_curves.items():
+                self._set_curve_data(f"tpl_{uid}", t_curve, [], [])
+            return True
 
         x_axis = self._get_x_axis(sample_len, snap.sample_rate_hz)
+        render_raw = snap.raw_waveforms[-MAX_RENDER_WAVEFORMS:]
+        self._update_auto_y_range(render_raw)
 
-        # 1. 原始波形曲线（split 模式用于左侧 raw_plot，overlay 模式用于底层叠加）
-        raw_x, raw_y = build_nan_joined_curves(snap.raw_waveforms, x_axis)
-        self.raw_curve.setData(raw_x, raw_y, connect="finite")
-        if self._display_mode == "overlay":
-            self.overlay_raw_curve.setData(raw_x, raw_y, connect="finite")
+        # 1. 原始波形曲线（split 模式更新 raw_plot，overlay 模式只更新底层 overlay_raw_curve）
+        raw_x, raw_y = build_nan_joined_curves(render_raw, x_axis)
+        if self._display_mode == "split":
+            self._set_curve_data("raw", self.raw_curve, raw_x, raw_y, connect="finite")
+            self._set_curve_data("overlay_raw", self.overlay_raw_curve, [], [])
         else:
-            self.overlay_raw_curve.setData([], [])
+            self._set_curve_data(
+                "overlay_raw", self.overlay_raw_curve, raw_x, raw_y, connect="finite"
+            )
 
         # 2. 未分选/离群片段 (unit_id == 0)
-        unsorted_wfs = snap.unit_waveforms.get(0, [])
+        unsorted_wfs = snap.unit_waveforms.get(0, [])[-MAX_RENDER_WAVEFORMS:]
         if self._display_mode == "overlay" and snap.unit_count == 0:
-            # 同框叠加未校准时底层已经画了灰白原始波形，避免重复绘制
-            self.unsorted_curve.setData([], [])
+            self._set_curve_data("unsorted", self.unsorted_curve, [], [])
         else:
             ux, uy = build_nan_joined_curves(unsorted_wfs, x_axis)
-            self.unsorted_curve.setData(ux, uy, connect="finite")
+            self._set_curve_data("unsorted", self.unsorted_curve, ux, uy, connect="finite")
 
         # 3. 各分选单元波形曲线
         for uid, curve in self.unit_curves.items():
-            wfs = snap.unit_waveforms.get(uid, [])
+            wfs = snap.unit_waveforms.get(uid, [])[-MAX_RENDER_WAVEFORMS:]
             if wfs:
                 cx, cy = build_nan_joined_curves(wfs, x_axis)
-                curve.setData(cx, cy, connect="finite")
+                self._set_curve_data(f"unit_{uid}", curve, cx, cy, connect="finite")
             else:
-                curve.setData([], [])
+                self._set_curve_data(f"unit_{uid}", curve, [], [])
 
         # 4. 各分选单元粗线均值模板
         tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
         for uid, t_curve in self.template_curves.items():
             tpl = tpl_by_uid.get(uid)
             if tpl is not None and tpl.mean_waveform_uv.shape[0] == sample_len:
-                t_curve.setData(x_axis, tpl.mean_waveform_uv)
+                self._set_curve_data(f"tpl_{uid}", t_curve, x_axis, tpl.mean_waveform_uv)
             else:
-                t_curve.setData([], [])
+                self._set_curve_data(f"tpl_{uid}", t_curve, [], [])
+        return True
 
 
 class ChannelComparisonGrid(QScrollArea):
@@ -288,7 +379,9 @@ class ChannelComparisonGrid(QScrollArea):
         self._active_channels: list[int] = list(range(16))
         self._display_mode = "split"
         self._threshold_uv = -50.0
+        self._y_scale: str | float = "auto"
         self._columns = 4
+        self._rr_cursor = 0
 
         self.set_channels(self._active_channels)
 
@@ -306,12 +399,14 @@ class ChannelComparisonGrid(QScrollArea):
 
     def set_channels(self, channel_indices: Sequence[int]) -> None:
         self._active_channels = [int(ch) for ch in channel_indices]
+        self._rr_cursor = 0
         target = len(self._active_channels)
 
         while len(self._tiles) < target:
             tile = ChannelTileWidget(channel_index=0)
             tile.set_display_mode(self._display_mode)
             tile.set_threshold_uv(self._threshold_uv)
+            tile.set_y_scale(self._y_scale)
             tile.doubleClicked.connect(self.channelDoubleClicked.emit)
             self._tiles.append(tile)
 
@@ -335,12 +430,31 @@ class ChannelComparisonGrid(QScrollArea):
         for tile in self._tiles:
             tile.set_threshold_uv(self._threshold_uv)
 
+    def set_y_scale(self, y_scale: str | float) -> None:
+        self._y_scale = y_scale
+        for tile in self._tiles:
+            tile.set_y_scale(y_scale)
+
     def refresh_from_state(self, state: UIStateStore, rates_hz: np.ndarray) -> None:
         visible_count = len(self._active_channels)
-        for tile in self._tiles[:visible_count]:
+        if visible_count == 0:
+            return
+
+        # 超过 16 通道时采用轮询预算（每帧最多重绘 16 个脏小窗，其余仅刷新率/徽标）以稳住 >=20 FPS
+        max_dirty = 16 if visible_count > 16 else visible_count
+        repainted = 0
+        start = self._rr_cursor % visible_count
+        for offset in range(visible_count):
+            idx = (start + offset) % visible_count
+            tile = self._tiles[idx]
             ch = tile.channel_index
             rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
-            tile.refresh(state, rate)
+            if repainted < max_dirty:
+                if tile.refresh(state, rate):
+                    repainted += 1
+                    self._rr_cursor = (idx + 1) % visible_count
+            else:
+                tile.refresh_header_only(state, rate)
 
     def _sync_tile_labels(self) -> None:
         for tile in self._tiles[: len(self._active_channels)]:

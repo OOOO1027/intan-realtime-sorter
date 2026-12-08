@@ -231,6 +231,7 @@ class AcquisitionWorker:
                 self._sorter = new_sorter
 
             self._state.clear_sorting_state()
+            self._state.reset_latency_metrics()
             self._state.set_sorter_info(
                 new_sorter.name,
                 new_sorter.display_name or new_sorter.name,
@@ -307,11 +308,11 @@ class AcquisitionWorker:
                 sorter = self._sorter
                 for block in blocks:
                     collected_snippets.extend(sorter.process_block(block))
-            latency_ms = (time.perf_counter() - t_start) * 1000.0
+            per_block_ms = ((time.perf_counter() - t_start) * 1000.0) / max(1, len(blocks))
 
             if collected_snippets:
                 self._state.record_snippets(collected_snippets)
-            self._state.update_metrics(latency_ms, source.get_dropped_count())
+            self._state.update_metrics(per_block_ms, source.get_dropped_count())
 
     def _handle_calibration_step(self, blocks: Sequence[WaveformBlock]) -> None:
         calib_blocks_to_fit: list[WaveformBlock] | None = None
@@ -390,6 +391,7 @@ class AcquisitionWorker:
                 return
 
         self._state.set_templates(templates, is_calibrated=is_cal)
+        self._state.reset_latency_metrics()
         self._state.set_sorter_info(sorter_name, sorter_display, is_cal)
         if templates:
             ch_count = len({tpl.channel_index for tpl in templates})
