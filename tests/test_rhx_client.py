@@ -53,6 +53,10 @@ _FRAMES = 128
 _SAMPLE_RATE = 30000.0
 _WAVE_MAGIC = 0x2EF07A08
 _SPIKE_MAGIC = 0x3AE2710F
+_TCP_SOCKET_NAMES = {
+    "tcpwaveformdatasocket": "TCPWaveformDataSocket",
+    "tcpspikedatasocket": "TCPSpikeDataSocket",
+}
 
 
 class _FakeRHX:
@@ -66,11 +70,16 @@ class _FakeRHX:
         extra_words_per_frame: int = 0,
         pre_enable: tuple[tuple[int, str], ...] = (),
         thresholds: dict[int, float] | None = None,
+        data_port_status: str = "Pending",
     ) -> None:
         self.channels_per_port = list(channels_per_port)
         self.controller_type = controller_type
         self.sample_rate = sample_rate
         self.extra_words_per_frame = extra_words_per_frame
+        self.data_port_status = {
+            "TCPWaveformDataSocket": data_port_status,
+            "TCPSpikeDataSocket": data_port_status,
+        }
 
         offsets: list[int] = []
         offset = 0
@@ -195,6 +204,11 @@ class _FakeRHX:
             return f"Return: SampleRateHertz {self.sample_rate:g}"
         if param == "runmode":
             return "Return: RunMode RunMode Run"
+        if "." in param:
+            socket_name, _, attribute = param.partition(".")
+            key = _TCP_SOCKET_NAMES.get(socket_name)
+            if key is not None and attribute == "status":
+                return f"Return: {key}.status {self.data_port_status[key]}"
         if len(param) > 2 and param[1] == "." and param[0].isalpha():
             return self._reply_for_port(param[0], param[2:])
         if "-" in param and "." in param:
@@ -210,8 +224,10 @@ class _FakeRHX:
         if item != "numberamplifierchannels":
             return "Unrecognized parameter"
         port = ord(port_letter.upper()) - ord("A")
-        count = self.channels_per_port[port] if port < len(self.channels_per_port) else 0
-        return f"Return: NumberAmplifierChannels {count}"
+        if port >= len(self.channels_per_port):
+            # 与真实 RHX 一致：只创建实际存在的端口状态项，其余端口报“未识别参数”。
+            return "Unrecognized parameter"
+        return f"Return: NumberAmplifierChannels {self.channels_per_port[port]}"
 
     def _reply_for_channel(self, channel: int, item: str) -> str:
         if channel >= self.num_channels:
@@ -226,6 +242,14 @@ class _FakeRHX:
         return f"Return: {_BAND_REPLY_NAME[item]} {'True' if value else 'False'}"
 
     def _apply_set(self, param: str, value: str) -> None:
+        if "." in param:
+            socket_name, _, attribute = param.partition(".")
+            key = _TCP_SOCKET_NAMES.get(socket_name)
+            if key is not None and attribute == "status":
+                self.data_port_status[key] = (
+                    "Disconnected" if value == "disconnected" else "Pending"
+                )
+                return
         if "." not in param or "-" not in param.split(".", 1)[0]:
             return
         channel_part, item = param.split(".", 1)
@@ -428,6 +452,45 @@ def test_connect_metadata_thresholds_and_pure_helpers() -> None:
         assert native_channel_name(892) == "G-124"
         assert channel_index_from_native_name("G-124") == 892
         assert waveform_block_dtype(3).itemsize == 4 + _FRAMES * (4 + 2 * 3)
+
+
+def test_playback_mode_with_fewer_ports_is_discovered() -> None:
+    """Playback / 少端口控制器下只存在 A 端口，且采样率来自文件（20 kHz）。"""
+    with _running_client(
+        channels_per_port=(32,),
+        controller_type="ControllerRecordUSB3",
+        sample_rate=20000.0,
+    ) as (server, client):
+        meta = client.connect()
+        assert meta.num_channels == 32
+        assert meta.sample_rate_hz == pytest.approx(20000.0)
+        assert meta.channels[31].native_name == "A-031"
+        assert client.is_connected() is True
+
+        client.set_active_waveform_channels([0, 31])
+        client.start_acquisition()
+        try:
+            _assert_block_mapping(_wait_block_for(client, [0, 31]), [0, 31])
+        finally:
+            client.stop_acquisition()
+
+
+def test_auto_enables_data_ports_when_disconnected() -> None:
+    """RHX 的 5001/5002 未点 Connect 时，start_acquisition() 应通过 5000 端口自动切到 Pending。"""
+    with _running_client(
+        channels_per_port=(16,),
+        data_port_status="Disconnected",
+    ) as (server, client):
+        client.connect()
+        assert server.data_port_status["TCPWaveformDataSocket"] == "Disconnected"
+        client.set_active_waveform_channels([0, 1])
+        client.start_acquisition()
+        try:
+            assert server.data_port_status["TCPWaveformDataSocket"] == "Pending"
+            assert server.data_port_status["TCPSpikeDataSocket"] == "Pending"
+            _assert_block_mapping(_wait_block_for(client, [0, 1]), [0, 1])
+        finally:
+            client.stop_acquisition()
 
 
 def test_waveform_blocks_and_spike_events() -> None:
