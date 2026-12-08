@@ -1,4 +1,4 @@
-# Python
+# Python 缓存与构建产物
 __pycache__/
 *.py[cod]
 *$py.class
@@ -14,13 +14,13 @@ dist/
 .coverage
 htmlcov/
 
-# OS & Editors
+# 系统与编辑器配置
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
 
-# Electrophysiology & Local Recordings (NEVER commit real neural data)
+# 神经电生理数据与本地样本（严禁将真实记录上传到 GitHub）
 *.rhd
 *.rhs
 *.dat

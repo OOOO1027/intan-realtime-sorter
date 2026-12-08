@@ -1,4 +1,4 @@
-"""Two-level PySide6 + pyqtgraph GUI package (1024ch overview + multi-channel raw/sorted grid).
+"""PySide6 + pyqtgraph 两级联动界面模块（1024 通道总览 + 多通道原始/分选对比网格）。
 
-Primary owner: @OOOO1027 (Issue #4)
+主要负责人：@OOOO1027（对应 Issue #4）
 """

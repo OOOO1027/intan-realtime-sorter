@@ -1,4 +1,4 @@
-"""Data source interfaces, mock simulator, and Intan RHX TCP client."""
+"""数据源抽象接口、离线模拟推流器与 Intan RHX TCP 客户端。"""
 
 from .base import BaseDataSource
 from .mock_source import MockDataSource

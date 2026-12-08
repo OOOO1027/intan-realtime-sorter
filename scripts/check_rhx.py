@@ -1,7 +1,7 @@
-"""Zero-dependency TCP probe for Intan RHX (ports 5000 Command, 5001 Waveform, 5002 Spike).
+"""零第三方依赖的 Intan RHX TCP 端口探针（5000 控制 / 5001 波形 / 5002 Spike）。
 
-Primary owner: @hllwlc
-Usage:
+主要负责人：@hllwlc
+用法：
     python scripts/check_rhx.py --host 127.0.0.1
 """
 
@@ -13,8 +13,8 @@ import time
 
 
 def probe_command_port(host: str, port: int, timeout: float) -> None:
-    """Connect to the RHX command socket and query basic status commands."""
-    print(f"[1/3] Probing Command port {host}:{port} ...")
+    """连接 RHX 命令端口并查询基础状态指令。"""
+    print(f"[1/3] 正在探测命令端口 {host}:{port} ...")
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         for cmd in ("get sampleratehertz", "get runmode"):
@@ -23,39 +23,39 @@ def probe_command_port(host: str, port: int, timeout: float) -> None:
             try:
                 reply = sock.recv(4096).decode("utf-8", errors="replace").strip()
             except socket.timeout:
-                reply = "<timeout>"
-            print(f"  > {cmd!r} -> {reply!r}")
+                reply = "<超时无响应>"
+            print(f"  > 发送 {cmd!r} -> 返回 {reply!r}")
 
 
 def probe_stream_port(label: str, host: str, port: int, timeout: float) -> None:
-    """Check TCP reachability and inspect initial payload bytes on a data port."""
-    print(f"Probing {label} port {host}:{port} ...")
+    """检查数据端口连通性并打印收到的前几个字节十六进制头。"""
+    print(f"正在探测{label}端口 {host}:{port} ...")
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(0.5)
         try:
             chunk = sock.recv(1024)
-            print(f"  > Connected; received {len(chunk)} bytes (first 16 hex: {chunk[:16].hex()})")
+            print(f"  > 已连接；收到 {len(chunk)} 字节（前 16 字节 hex: {chunk[:16].hex()}）")
         except socket.timeout:
-            print("  > Connected; no bytes received within 0.5s (enable TCP channel output in RHX)")
+            print("  > 已连接；0.5 秒内未收到数据（请检查 RHX 中是否已勾选通道 TCP 输出）")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Probe Intan RHX TCP ports")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--command-port", type=int, default=5000)
-    parser.add_argument("--waveform-port", type=int, default=5001)
-    parser.add_argument("--spike-port", type=int, default=5002)
-    parser.add_argument("--timeout", type=float, default=2.0)
+    parser = argparse.ArgumentParser(description="探测 Intan RHX TCP 服务端口连通性")
+    parser.add_argument("--host", default="127.0.0.1", help="Intan RHX 所在主机 IP")
+    parser.add_argument("--command-port", type=int, default=5000, help="命令端口（默认 5000）")
+    parser.add_argument("--waveform-port", type=int, default=5001, help="波形端口（默认 5001）")
+    parser.add_argument("--spike-port", type=int, default=5002, help="Spike 端口（默认 5002）")
+    parser.add_argument("--timeout", type=float, default=2.0, help="连接超时时间（秒）")
     args = parser.parse_args()
 
     try:
         probe_command_port(args.host, args.command_port, args.timeout)
         print("[2/3] ", end="")
-        probe_stream_port("Waveform", args.host, args.waveform_port, args.timeout)
+        probe_stream_port("波形", args.host, args.waveform_port, args.timeout)
         print("[3/3] ", end="")
         probe_stream_port("Spike", args.host, args.spike_port, args.timeout)
     except OSError as exc:
-        print(f"Connection failed: {exc}")
+        print(f"连接失败：{exc}")
         return 1
     return 0
 

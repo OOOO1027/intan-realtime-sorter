@@ -1,4 +1,4 @@
-"""Frozen data contracts and thread-safe buffers shared across all modules."""
+"""跨模块共享的冻结数据契约与线程安全缓冲。"""
 
 from .ring_buffer import BoundedRingBuffer
 from .types import (

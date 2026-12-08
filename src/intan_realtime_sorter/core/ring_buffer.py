@@ -1,4 +1,4 @@
-"""Thread-safe bounded ring buffer that drops oldest items on overflow."""
+"""线程安全的有界环形缓冲区：写满时自动丢弃最旧帧，绝不阻塞上游采集线程。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ T = TypeVar("T")
 
 
 class BoundedRingBuffer(Generic[T]):
-    """Non-blocking bounded FIFO that evicts the oldest entry instead of blocking producers."""
+    """非阻塞有界先进先出队列；缓冲区满时覆盖最旧元素。"""
 
     def __init__(self, capacity: int) -> None:
         if capacity <= 0:
-            raise ValueError(f"capacity must be positive, got {capacity}")
+            raise ValueError(f"capacity 必须为正整数，实际为 {capacity}")
         self._capacity = capacity
         self._buffer: deque[T] = deque(maxlen=capacity)
         self._lock = Lock()
@@ -22,7 +22,7 @@ class BoundedRingBuffer(Generic[T]):
         self._total_pushed = 0
 
     def push(self, item: T) -> bool:
-        """Push an item; returns False if an older item was evicted due to full capacity."""
+        """写入一个元素；若因队列已满而覆盖了旧元素，返回 False。"""
         with self._lock:
             evicted = len(self._buffer) == self._capacity
             self._buffer.append(item)
@@ -32,7 +32,7 @@ class BoundedRingBuffer(Generic[T]):
             return not evicted
 
     def pop_all(self, max_items: int | None = None) -> list[T]:
-        """Drain up to max_items (or all items if None) in FIFO order."""
+        """按 FIFO 顺序一次性取出最多 max_items 个元素（None 表示全部取出）。"""
         with self._lock:
             if max_items is None or max_items >= len(self._buffer):
                 items = list(self._buffer)
@@ -43,7 +43,7 @@ class BoundedRingBuffer(Generic[T]):
             return [self._buffer.popleft() for _ in range(max_items)]
 
     def clear(self) -> None:
-        """Remove all buffered items without resetting cumulative counters."""
+        """清空当前队列内容（保留累计丢帧统计）。"""
         with self._lock:
             self._buffer.clear()
 

@@ -1,4 +1,4 @@
-"""Contract tests for core types, ring buffer, MockDataSource, and RHXClient helpers."""
+"""核心数据类型、环形缓冲、MockDataSource 与 RHXClient 辅助函数的契约测试。"""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def test_ring_buffer_eviction_and_fifo_order() -> None:
     assert buf.push(1) is True
     assert buf.push(2) is True
     assert buf.push(3) is True
-    assert buf.push(4) is False  # evicts 1
+    assert buf.push(4) is False  # 队列满，挤掉最早的 1
     assert buf.dropped_count == 1
     assert buf.total_pushed == 4
     assert buf.pop_all() == [2, 3, 4]
@@ -106,9 +106,9 @@ def test_mock_source_contract_and_channel_switching() -> None:
             blk.validate()
             assert list(blk.channel_indices) == [0, 1, 2, 3]
 
-        # Switch active subset dynamically
+        # 验证运行中动态切换当前观察通道子集
         source.set_active_waveform_channels([32, 33, 34, 35])
-        # Drain stale blocks buffered before the switch
+        # 先排空切换前遗留的缓冲块
         time.sleep(0.03)
         source.poll_waveform_blocks(max_blocks=256)
         time.sleep(0.05)

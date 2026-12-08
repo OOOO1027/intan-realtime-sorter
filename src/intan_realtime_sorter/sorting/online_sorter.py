@@ -1,4 +1,4 @@
-"""Two-stage online spike sorting: short calibration (PCA+GMM) + fast template matching."""
+"""两阶段在线 Spike 分选：短时校准（PCA+GMM）+ 毫秒级向量化模板匹配。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def detect_spikes_in_block(
     post_samples: int = 40,
     refractory_samples: int = 30,
 ) -> list[SpikeSnippet]:
-    """Detect negative threshold crossings in a WaveformBlock and extract aligned snippets."""
+    """在 WaveformBlock 中检测负向过阈值事件，并截取峰值对齐的 Spike 片段。"""
     block.validate()
     num_channels, num_samples = block.samples_uv.shape
     snippet_len = pre_samples + post_samples
@@ -36,7 +36,7 @@ def detect_spikes_in_block(
             else float(thresholds_uv)
         )
         trace = block.samples_uv[row_idx]
-        # Only detect crossings whose full [pre_samples, post_samples) snippet fits inside block
+        # 只保留完整 [pre_samples, post_samples) 片段完全落在当前块内的触发点
         idx = pre_samples
         max_idx = num_samples - post_samples
         while idx < max_idx:
@@ -67,7 +67,7 @@ def compute_isi_violation_rate(
     sample_rate_hz: float,
     refractory_ms: float = 1.5,
 ) -> float:
-    """Return fraction of inter-spike intervals shorter than refractory_ms."""
+    """计算脉冲间隔（ISI）小于绝对不应期的比例，用于评估单单元纯度。"""
     if timestamps.size < 2:
         return 0.0
     sorted_ts = np.sort(timestamps)
@@ -77,16 +77,16 @@ def compute_isi_violation_rate(
 
 
 class ChannelOnlineSorter:
-    """Per-channel two-stage sorter: PCA + BIC-selected GMM calibration, vectorized matching."""
+    """单通道两阶段分选器：校准阶段用 PCA + BIC 自动选簇 GMM，在线阶段用向量化距离匹配。"""
 
     def __init__(self, channel_index: int, n_components: int = 3) -> None:
         self.channel_index = channel_index
         self.n_components = n_components
         self._pca: PCA | None = None
         self._templates: list[UnitTemplate] = []
-        self._pca_centers: np.ndarray | None = None  # shape: (K, D)
-        self._max_distances: np.ndarray | None = None  # shape: (K,)
-        self._unit_ids: np.ndarray | None = None  # shape: (K,)
+        self._pca_centers: np.ndarray | None = None  # 形状: (K, D)
+        self._max_distances: np.ndarray | None = None  # 形状: (K,)
+        self._unit_ids: np.ndarray | None = None  # 形状: (K,)
 
     @property
     def is_calibrated(self) -> bool:
@@ -103,11 +103,11 @@ class ChannelOnlineSorter:
         min_spikes: int = 12,
         random_state: int = 42,
     ) -> list[UnitTemplate]:
-        """Fit PCA + GMM on calibration snippets and lock unit templates for real-time lookup."""
+        """利用校准期片段拟合 PCA + GMM，并锁定各单元模板与拒识距离阈值。"""
         if len(snippets) < min_spikes:
             raise ValueError(
-                f"Need at least {min_spikes} snippets to calibrate ch {self.channel_index}, "
-                f"got {len(snippets)}"
+                f"通道 {self.channel_index} 至少需要 {min_spikes} 个 Spike 才能校准，"
+                f"当前仅收集到 {len(snippets)} 个"
             )
 
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
@@ -177,7 +177,7 @@ class ChannelOnlineSorter:
         return self.templates
 
     def predict_batch(self, snippets: Sequence[SpikeSnippet]) -> list[SpikeSnippet]:
-        """Assign unit_id to incoming snippets via vectorized PCA distance lookup."""
+        """使用向量化 PCA 投影与模板最近邻距离，批量打上 unit_id 标签。"""
         if not snippets:
             return []
         if not self.is_calibrated:
@@ -198,7 +198,7 @@ class ChannelOnlineSorter:
 
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
         projected = self._pca.transform(waveforms).astype(np.float32)  # (N, D)
-        # Compute Euclidean distance from each snippet to each calibrated unit center -> (N, K)
+        # 计算每个片段到所有已校准单元中心的欧氏距离 -> (N, K)
         dists = np.linalg.norm(
             projected[:, None, :] - self._pca_centers[None, :, :],
             axis=2,

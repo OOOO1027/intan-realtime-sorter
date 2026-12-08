@@ -1,4 +1,4 @@
-"""CLI entry point for end-to-end mock validation and future GUI launch."""
+"""命令行入口：支持离线模拟全链路验证及后续图形界面启动。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .sorting.online_sorter import ChannelOnlineSorter, detect_spikes_in_block
 
 
 def run_mock_pipeline(seconds: float = 1.5, num_active_channels: int = 8) -> int:
-    """Run an end-to-end calibration + online sorting pass on MockDataSource."""
+    """基于 MockDataSource 运行完整的“校准 + 实时分选”端到端验证流程。"""
     active_channels = list(range(num_active_channels))
     source = MockDataSource(
         num_channels=1024,
@@ -80,45 +80,45 @@ def run_mock_pipeline(seconds: float = 1.5, num_active_channels: int = 8) -> int
     avg_lat = (
         sum(online_latencies_ms) / len(online_latencies_ms) if online_latencies_ms else 0.0
     )
-    print(f"Source: {meta.source_name} ({meta.num_channels} ch @ {meta.sample_rate_hz:.0f} Hz)")
-    print(f"Waveform blocks processed: {total_blocks} | Global spike events: {total_events}")
-    print(f"Calibrated channels: {len(sorters)}/{num_active_channels} | Dropped items: {dropped}")
-    print(f"Mean online batch latency: {avg_lat:.3f} ms")
+    print(f"数据源: {meta.source_name} ({meta.num_channels} 通道 @ {meta.sample_rate_hz:.0f} Hz)")
+    print(f"已处理波形块: {total_blocks} | 全局 Spike 事件: {total_events}")
+    print(f"完成校准通道: {len(sorters)}/{num_active_channels} | 缓冲丢弃数: {dropped}")
+    print(f"在线分选平均批次延迟: {avg_lat:.3f} ms")
     for ch in active_channels:
         units = len(sorters[ch].templates) if ch in sorters else 0
         counts_str = dict(sorted(sorted_counts[ch].items()))
-        print(f"  ch {ch:02d}: {units} calibrated units | online counts={counts_str}")
+        print(f"  通道 {ch:02d}: 发现 {units} 个单元 | 在线分类计数={counts_str}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="intan-realtime-sorter",
-        description="Real-time multi-channel spike sorting companion for Intan RHX",
+        description="面向 Intan RHX 的实时多通道 Spike 分选伴侣程序",
     )
     parser.add_argument(
         "--mock",
         action="store_true",
-        help="Run offline end-to-end simulation pipeline using MockDataSource",
+        help="使用 MockDataSource 运行离线端到端模拟验证",
     )
     parser.add_argument(
         "--seconds",
         type=float,
         default=1.5,
-        help="Simulation duration in seconds when --mock is set (default: 1.5)",
+        help="启用 --mock 时的模拟运行时长（秒，默认 1.5）",
     )
     parser.add_argument(
         "--channels",
         type=int,
         default=8,
-        help="Number of active high-pass waveform channels in mock run (default: 8)",
+        help="模拟运行时启用的高通波形通道数（默认 8）",
     )
     args = parser.parse_args(argv)
 
     if args.mock:
         return run_mock_pipeline(seconds=args.seconds, num_active_channels=args.channels)
 
-    print("Interactive GUI is tracked in Issue #4. Run with `--mock` for end-to-end verification.")
+    print("交互式图形界面正在 Issue #4 中开发。可先使用 `--mock` 运行全链路模拟验证。")
     return 0
 
 

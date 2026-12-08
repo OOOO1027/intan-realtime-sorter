@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "intan-realtime-sorter"
 version = "0.1.0"
-description = "Real-time multi-channel spike sorting and visualization companion for Intan RHX (1024-channel RHD)"
+description = "面向 1024 通道 Intan RHD（Intan RHX）的实时多通道 Spike 分选与可视化伴侣程序"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

@@ -1,30 +1,30 @@
-# Lab Hardware & Intan RHX Profile
+# 实验室硬件与 Intan RHX 环境档案
 
-Primary owner: `@hllwlc` (Issue #1)
+主要负责人：`@hllwlc`（对应 Issue #1）
 
-Please fill in the verified setup details from the lab acquisition workstation before finalizing TCP parsing and UI defaults.
+请在正式编写 TCP 协议解析与界面默认布局前，结合实验室采集主机实测情况填写以下基础信息。
 
-## 1. Hardware & Probe Setup
+## 1. 硬件与探针配置
 
-- **Controller model**: e.g. Intan RHD Recording Controller (1024-ch)
-- **Active headstage ports**: e.g. Ports A–H (or subset)
-- **Total active amplifier channels**: `____`
-- **Sample rate (Hz)**: `____` (e.g. `30000` or `20000`)
-- **Probe geometry / channel grouping**: Single electrodes / Tetrodes / Linear silicon probe (`__` shanks x `__` sites)
+- **采集控制器型号**：例如 Intan RHD Recording Controller（1024 通道）
+- **当前启用的 Headstage 端口**：例如 Ports A–H（或实际使用的端口）
+- **实际同时采集通道总数**：`____`
+- **采样率（Hz）**：`____`（例如 `30000` 或 `20000`）
+- **探针几何排布与分组方式**：单通道电极 / 四极电极（Tetrode）/ 高密度线性硅探针（`__` shank × `__` 位点）
 
-## 2. Workstation Environment
+## 2. 采集工作站配置
 
-- **OS**: Windows 10 / 11 / Linux
-- **CPU**: `____`
-- **RAM**: `____`
-- **GPU (OpenCL)**: `____`
-- **Intan RHX version**: `____`
+- **操作系统**：Windows 10 / 11 / Linux
+- **CPU 型号**：`____`
+- **内存大小**：`____`
+- **GPU（OpenCL 加速卡）**：`____`
+- **Intan RHX 软件版本**：`____`
 
-## 3. Existing Spike Data & TCP Probe Notes
+## 3. 已有 Spike 数据格式与 TCP 探测记录
 
-- **Format of existing sample recordings**: `.rhd` / One File Per Channel / Open Ephys
-- **Recommended default active subset size for grid view**: `16` / `32` / `64` channels
-- **`scripts/check_rhx.py` output summary**:
-  - Command port (`5000`) sample rate response: `____`
-  - Waveform port (`5001`) header / packet notes: `____`
-  - Spike port (`5002`) header / packet notes: `____`
+- **现有样本数据格式**：`.rhd` / One File Per Channel / Open Ephys
+- **多通道主网格建议默认同屏通道数**：`16` / `32` / `64` 通道
+- **`scripts/check_rhx.py` 实测输出摘要**：
+  - Command 端口（`5000`）采样率与状态返回：`____`
+  - Waveform 端口（`5001`）首包头信息与格式备注：`____`
+  - Spike 端口（`5002`）首包头信息与格式备注：`____`

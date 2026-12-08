@@ -1,4 +1,4 @@
-"""Synthetic 1024-channel RHD data source for offline development and testing."""
+"""离线 1024 通道 RHD 合成数据源，用于无硬件环境下的开发与自动测试。"""
 
 from __future__ import annotations
 
@@ -14,11 +14,11 @@ from .base import BaseDataSource
 
 
 def _build_synthetic_templates(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    """Build two distinct 60-sample (~2 ms at 30 kHz) spike templates aligned at index 20."""
+    """生成 2 种形态明显不同的 60 点合成 Spike 模板（约 2 ms @ 30 kHz，峰值对齐在索引 20）。"""
     t = np.arange(60, dtype=np.float32) - 20.0
-    # Unit 1: fast narrow negative biphasic spike (~ -130 uV)
+    # 单元 1：较窄的双相负向尖峰（约 -130 µV）
     unit1 = -130.0 * np.exp(-0.5 * (t / 3.0) ** 2) + 38.0 * np.exp(-0.5 * ((t - 8.0) / 4.5) ** 2)
-    # Unit 2: wider, deeper triphasic spike (~ -220 uV) with a pre-peak positivity
+    # 单元 2：更宽更深的三相尖峰（约 -220 µV，含前向正偏转）
     unit2 = (
         30.0 * np.exp(-0.5 * ((t + 7.0) / 3.0) ** 2)
         - 220.0 * np.exp(-0.5 * (t / 5.5) ** 2)
@@ -29,7 +29,7 @@ def _build_synthetic_templates(rng: np.random.Generator) -> tuple[np.ndarray, np
 
 
 class MockDataSource(BaseDataSource):
-    """Simulates a 1024-channel Intan RHX stream without requiring hardware."""
+    """无需真机即可模拟 1024 通道 Intan RHX 数据流的测试数据源。"""
 
     def __init__(
         self,
@@ -99,7 +99,7 @@ class MockDataSource(BaseDataSource):
 
     def start_acquisition(self) -> None:
         if not self._connected:
-            raise RuntimeError("MockDataSource must be connected before starting acquisition.")
+            raise RuntimeError("请先调用 connect() 连接数据源，再启动采集。")
         if self._running:
             return
         self._stop_event.clear()
@@ -120,13 +120,13 @@ class MockDataSource(BaseDataSource):
         validated = [int(ch) for ch in channel_indices]
         for ch in validated:
             if ch < 0 or ch >= self._num_channels:
-                raise ValueError(f"Channel index {ch} out of range [0, {self._num_channels})")
+                raise ValueError(f"通道索引 {ch} 越界，合法范围为 [0, {self._num_channels})")
         with self._lock:
             self._active_channels = validated
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
         if channel_index < 0 or channel_index >= self._num_channels:
-            raise ValueError(f"Channel index {channel_index} out of range")
+            raise ValueError(f"通道索引 {channel_index} 越界")
         with self._lock:
             self._thresholds_uv[channel_index] = float(threshold_uv)
 
@@ -165,7 +165,7 @@ class MockDataSource(BaseDataSource):
                 0.0, self._noise_std_uv, size=(len(active), self._block_size)
             ).astype(np.float32)
 
-            # Inject synthetic spikes inside safe block interior when block_size >= 64
+            # 当块长度 >= 64 时，在块内安全区间注入合成 Spike，确保完整片段不跨块截断
             if self._block_size >= 64:
                 peak_offset = min(40, self._block_size - 42)
                 for row_idx, ch_idx in enumerate(active):
@@ -191,7 +191,7 @@ class MockDataSource(BaseDataSource):
             )
             self._waveform_buffer.push(block)
 
-        # Emit sparse global background SpikeEvents across all channels for 1024ch overview testing
+        # 随机向全 1024 通道发送稀疏后台 SpikeEvent，用于验证全局热图刷新
         num_bg_events = max(1, self._num_channels // 128)
         bg_channels = self._rng.integers(0, self._num_channels, size=num_bg_events)
         for ch in bg_channels:

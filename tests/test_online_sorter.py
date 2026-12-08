@@ -1,4 +1,4 @@
-"""Tests for spike detection, ISI violation calculation, and two-stage online sorting."""
+"""Spike 检波、ISI 不应期污染率计算及两阶段在线分选器的单元测试。"""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def test_detect_spikes_in_block() -> None:
 
 
 def test_isi_violation_rate() -> None:
-    # 30 kHz -> 1.5 ms is 45 samples. Intervals: [20 (viol), 100, 30 (viol), 200] -> 2/4 = 0.5
+    # 30 kHz 下 1.5 ms 对应 45 个采样点。间隔分别为 [20(违规), 100, 30(违规), 200] -> 2/4 = 0.5
     ts = np.array([100, 120, 220, 250, 450], dtype=np.int64)
     rate = compute_isi_violation_rate(ts, sample_rate_hz=30000.0, refractory_ms=1.5)
     assert np.isclose(rate, 0.5)
@@ -78,9 +78,9 @@ def test_two_stage_online_sorter_separates_units_and_runs_fast() -> None:
     gt = np.array(gt_labels)
     assert np.all(pred_labels > 0)
 
-    # Check purity independent of arbitrary label permutation (1<->2)
+    # 聚类标签编号可能与真值 1<->2 对调，取最大匹配纯度
     acc_direct = float(np.mean(pred_labels == gt))
     acc_swapped = float(np.mean(pred_labels == (3 - gt)))
     purity = max(acc_direct, acc_swapped)
-    assert purity > 0.90, f"Expected >90% cluster purity, got {purity:.3f}"
-    assert elapsed_ms < 50.0, f"Expected <50ms batch prediction, took {elapsed_ms:.2f}ms"
+    assert purity > 0.90, f"聚类纯度应大于 90%，实际为 {purity:.3f}"
+    assert elapsed_ms < 50.0, f"批量预测耗时应小于 50ms，实际耗时 {elapsed_ms:.2f}ms"

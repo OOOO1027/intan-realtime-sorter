@@ -1,12 +1,12 @@
-# Lab User Guide (Draft)
+# 实验室使用手册（草稿）
 
-Primary owner: `@hllwlc`
+主要负责人：`@hllwlc`
 
-## Quick Usage (For Lab Members)
+## 快速使用步骤（面向实验操作同学）
 
-1. Download the latest `IntanRealtimeSorter-*-win64.zip` from the GitHub **Releases** page and extract it.
-2. Open **Intan RHX** as usual, configure hardware/probes, and enable **Network / TCP Server** (default ports `5000`, `5001`, `5002`).
-3. Launch `IntanRealtimeSorter.exe` and click **Connect**.
-4. Use the **1024-ch overview map** to click an active electrode region, click **Calibrate Sort**, and inspect the raw vs. sorted waveforms side-by-side.
+1. 打开本 GitHub 仓库右侧 **Releases** 页面，下载最新版的 `IntanRealtimeSorter-*-win64.zip` 并解压到任意文件夹。
+2. 照常打开 **Intan RHX** 软件，完成硬件连接与探针配置，并在菜单中开启 **Network / TCP Server**（默认端口 `5000`、`5001`、`5002`）。
+3. 双击运行解压目录中的 `IntanRealtimeSorter.exe`，点击界面左上角的 **连接（Connect）**。
+4. 在左侧 **1024 通道全局热图**中点击有神经元发放的电极区域，点击 **校准分选（Calibrate Sort）**，即可在右侧主网格中同屏对比查看原始 Spike 与分选后的各神经元波形。
 
-*(Screenshots of Intan RHX TCP settings and live multi-channel UI will be added once Issue #4 is complete.)*
+*（待 Issue #4 界面完成后，将补充 Intan RHX TCP 设置截图与软件界面操作标注图。）*

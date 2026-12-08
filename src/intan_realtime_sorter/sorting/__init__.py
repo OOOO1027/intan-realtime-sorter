@@ -1,4 +1,4 @@
-"""Real-time spike detection and two-stage online spike sorting."""
+"""实时 Spike 检波与两阶段在线分选引擎。"""
 
 from .online_sorter import (
     ChannelOnlineSorter,
