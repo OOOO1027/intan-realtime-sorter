@@ -6,6 +6,7 @@ import time
 from collections.abc import Sequence
 
 import numpy as np
+import pytest
 
 from intan_realtime_sorter.core.types import (
     ProbeGeometry,
@@ -17,9 +18,14 @@ from intan_realtime_sorter.io.mock_source import _build_synthetic_templates
 from intan_realtime_sorter.sorting import (
     BaseSpikeSorter,
     ChannelOnlineSorter,
+    HybridTemplateMatchSorter,
+    PCAGMMOnlineSorter,
+    SpatialMultiChannelSorter,
     compute_isi_violation_rate,
     create_sorter,
     detect_spikes_in_block,
+    estimate_detection_threshold_uv,
+    estimate_noise_std_uv,
     list_sorters,
     register_sorter,
 )
@@ -197,3 +203,330 @@ def test_sorter_registry_and_pluggable_interface() -> None:
         assert custom.is_calibrated is True
     finally:
         _SORTER_REGISTRY.pop("_dummy_test_sorter", None)
+
+
+def test_mad_and_rms_noise_threshold_estimation() -> None:
+    rng = np.random.default_rng(101)
+    samples = rng.normal(0.0, 10.0, size=(4, 4000)).astype(np.float32)
+    # 注入少数大幅值尖峰，验证 MAD 对脉冲污染的稳健性显著优于 RMS
+    samples[0, [100, 500, 900, 1300]] = -250.0
+
+    mad_sigma = estimate_noise_std_uv(samples, method="mad")
+    rms_sigma = estimate_noise_std_uv(samples, method="rms")
+    assert mad_sigma.shape == (4,)
+    assert mad_sigma.dtype == np.float32
+    assert np.all((mad_sigma > 8.5) & (mad_sigma < 11.5))
+    assert rms_sigma[0] > mad_sigma[0]
+
+    thr_1d = estimate_detection_threshold_uv(samples[1], multiplier=4.5, method="mad")
+    assert thr_1d.dtype == np.float32
+    assert -55.0 < float(thr_1d) < -35.0
+
+    thr_floor = estimate_detection_threshold_uv(
+        np.zeros(200, dtype=np.float32), multiplier=4.5, min_abs_threshold_uv=22.0
+    )
+    assert np.isclose(float(thr_floor), -22.0)
+
+    with pytest.raises(ValueError):
+        estimate_noise_std_uv(samples, method="unknown")
+
+
+def test_pca_gmm_adaptive_mad_threshold_quality_and_outlier_rejection() -> None:
+    blocks = _make_synthetic_blocks(n_blocks=50, seed=303)
+    sorter = PCAGMMOnlineSorter(
+        auto_threshold_mode="mad",
+        threshold_multiplier=4.5,
+        min_abs_threshold_uv=20.0,
+        rejection_sigma=3.5,
+    )
+    sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-120.0)
+    templates = sorter.calibrate(blocks)
+
+    assert sorter.is_calibrated
+    assert len(templates) >= 2
+    assert isinstance(sorter.thresholds_uv, dict)
+    assert -40.0 <= sorter.thresholds_uv[0] <= -20.0
+
+    for tpl in templates:
+        assert tpl.feature_center is not None
+        assert "isi_violation_rate" in tpl.extra
+        assert "snr" in tpl.extra
+        assert tpl.extra["snr"] > 3.0
+
+    # 正常块应产出带 feature_coords 的已分选单元
+    normal_snips = sorter.process_block(blocks[10])
+    assert any(s.unit_id > 0 and s.feature_coords is not None for s in normal_snips)
+
+    # 构造远高于正常波形幅值的离群伪迹脉冲，应被拒识为 unit_id == 0
+    outlier_samples = np.zeros((1, 128), dtype=np.float32)
+    t_axis = np.arange(60, dtype=np.float32) - 20.0
+    outlier_samples[0, 20:80] = -850.0 * np.exp(-0.5 * (t_axis / 12.0) ** 2)
+    outlier_block = WaveformBlock(
+        timestamp_start=999000,
+        sample_rate_hz=30000.0,
+        channel_indices=np.array([0], dtype=np.int32),
+        samples_uv=outlier_samples,
+    )
+    outlier_snips = sorter.process_block(outlier_block)
+    assert len(outlier_snips) == 1
+    assert outlier_snips[0].unit_id == 0
+
+
+def test_spatial_multichannel_sorter_probe_geometry_and_dedup() -> None:
+    rng = np.random.default_rng(77)
+    t1, t2 = _build_synthetic_templates(rng)
+
+    # 构建 4 通道四极电极空间几何（距离 <= 40 µm，不显式传入 group_ids，验证自动空间分组）
+    geom = ProbeGeometry(
+        channel_indices=np.array([0, 1, 2, 3], dtype=np.int32),
+        positions_um=np.array(
+            [[0.0, 0.0], [25.0, 0.0], [0.0, 25.0], [25.0, 25.0]], dtype=np.float32
+        ),
+    )
+
+    blocks: list[WaveformBlock] = []
+    for idx in range(50):
+        samples = rng.normal(0.0, 6.0, size=(4, 128)).astype(np.float32)
+        if idx % 2 == 0:
+            # 单元 1 主导通道为 Ch 0，在邻近通道 Ch 1 有 0.55x 串扰同步放电
+            samples[0, 20:80] += t1
+            samples[1, 21:81] += 0.55 * t1
+        else:
+            # 单元 2 主导通道为 Ch 2，在邻近通道 Ch 3 有 0.50x 串扰同步放电
+            samples[2, 20:80] += t2
+            samples[3, 21:81] += 0.50 * t2
+        blocks.append(
+            WaveformBlock(
+                timestamp_start=idx * 128,
+                sample_rate_hz=30000.0,
+                channel_indices=np.array([0, 1, 2, 3], dtype=np.int32),
+                samples_uv=samples,
+            )
+        )
+
+    sorter = SpatialMultiChannelSorter(spatial_radius_um=50.0, coincidence_samples=8)
+    sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-45.0, probe_geometry=geom)
+    templates = sorter.calibrate(blocks[:40])
+
+    assert sorter.is_calibrated
+    assert len(templates) >= 2
+    assert all(tpl.feature_center is not None for tpl in templates)
+    assert all("isi_violation_rate" in tpl.extra for tpl in templates)
+    assert all(tpl.extra["group_channels"] == [0, 1, 2, 3] for tpl in templates)
+
+    # 在线处理单块，共发双通道串扰事件应被去重为 1 个主通道 SpikeSnippet
+    online_snips = sorter.process_block(blocks[42])
+    assert len(online_snips) == 1
+    assert online_snips[0].unit_id > 0
+    assert online_snips[0].feature_coords is not None
+
+    # 验证无 ProbeGeometry 时也可直接热切换使用
+    sorter_no_geom = create_sorter("spatial_pca_gmm")
+    sorter_no_geom.configure(sample_rate_hz=30000.0, thresholds_uv=-45.0)
+    assert len(sorter_no_geom.calibrate(blocks[:36])) >= 1
+
+
+def test_hybrid_template_match_sorter_and_external_calibrator_hook() -> None:
+    blocks = _make_synthetic_blocks(n_blocks=48, seed=55)
+
+    # 1. 内建 SVD + 混合模板匹配回退模式
+    sorter = HybridTemplateMatchSorter()
+    sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+    templates = sorter.calibrate(blocks[:36])
+    assert sorter.is_calibrated
+    assert len(templates) >= 2
+    for tpl in templates:
+        assert tpl.feature_center is not None
+        assert "isi_violation_rate" in tpl.extra
+        assert tpl.extra["calibration_backend"] == "builtin_svd_fallback"
+
+    matched = sorter.process_block(blocks[40])
+    assert len(matched) == 2
+    assert all(s.unit_id > 0 and s.feature_coords is not None for s in matched)
+
+    # 2. 验证外部校准器钩子（模拟 SpikeInterface / Kilosort 离线模板注入）
+    rng = np.random.default_rng(12)
+    t1, t2 = _build_synthetic_templates(rng)
+    hook_called = False
+
+    def fake_si_calibrator(calib_blocks, sr_hz, thr_uv):
+        nonlocal hook_called
+        hook_called = True
+        return [
+            UnitTemplate(
+                channel_index=0,
+                unit_id=1,
+                mean_waveform_uv=t1,
+                extra={"isi_violation_rate": 0.002, "calibration_backend": "mock_si"},
+            ),
+            UnitTemplate(
+                channel_index=0,
+                unit_id=2,
+                mean_waveform_uv=t2,
+                extra={"isi_violation_rate": 0.004, "calibration_backend": "mock_si"},
+            ),
+        ]
+
+    ext_sorter = HybridTemplateMatchSorter(external_calibrator=fake_si_calibrator)
+    ext_sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+    ext_tpls = ext_sorter.calibrate(blocks[:10])
+    assert hook_called is True
+    assert len(ext_tpls) == 2
+    assert all(tpl.feature_center is not None for tpl in ext_tpls)
+    ext_out = ext_sorter.process_block(blocks[40])
+    assert any(s.channel_index == 0 and s.unit_id > 0 for s in ext_out)
+
+
+def test_all_registered_sorters_hotswap_and_32_64ch_latency_under_5ms() -> None:
+    registered = {item["name"] for item in list_sorters()}
+    assert {
+        "pca_gmm_online",
+        "threshold_only",
+        "spatial_pca_gmm",
+        "spikeinterface_hybrid",
+    }.issubset(registered)
+
+    rng = np.random.default_rng(2025)
+    t1, t2 = _build_synthetic_templates(rng)
+
+    for num_ch in (32, 64):
+        ch_indices = np.arange(num_ch, dtype=np.int32)
+        geom = ProbeGeometry(
+            channel_indices=ch_indices,
+            positions_um=np.column_stack(
+                [(ch_indices % 4) * 20.0, (ch_indices // 4) * 50.0]
+            ).astype(np.float32),
+            group_ids=(ch_indices // 4).astype(np.int32),
+        )
+        blocks: list[WaveformBlock] = []
+        for idx in range(180):
+            samples = rng.normal(0.0, 8.0, size=(num_ch, 128)).astype(np.float32)
+            active_rows = rng.random(size=num_ch) < 0.16
+            for row in np.nonzero(active_rows)[0].tolist():
+                tpl = t1 if rng.random() < 0.5 else t2
+                samples[row, 20:80] += tpl
+            blocks.append(
+                WaveformBlock(
+                    timestamp_start=idx * 128,
+                    sample_rate_hz=30000.0,
+                    channel_indices=ch_indices.copy(),
+                    samples_uv=samples,
+                )
+            )
+
+        calib_blocks = blocks[:130]
+        online_blocks = blocks[130:]
+
+        for name in sorted(registered):
+            sorter = create_sorter(name)
+            sorter.configure(
+                sample_rate_hz=30000.0,
+                thresholds_uv=-50.0,
+                probe_geometry=geom,
+            )
+            templates = sorter.calibrate(calib_blocks)
+            assert sorter.is_calibrated is True
+
+            latencies_ms: list[float] = []
+            emitted: list[SpikeSnippet] = []
+            for blk in online_blocks:
+                t0 = time.perf_counter()
+                out = sorter.process_block(blk)
+                latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+                emitted.extend(out)
+
+            mean_ms = float(np.mean(latencies_ms))
+            p95_ms = float(np.percentile(latencies_ms, 95))
+            max_ms = float(np.max(latencies_ms))
+            assert mean_ms < 5.0 and p95_ms < 5.0 and max_ms < 5.0, (
+                f"{name} 在 {num_ch} 通道下延迟超限："
+                f"均值={mean_ms:.3f}, P95={p95_ms:.3f}, 最大={max_ms:.3f} ms"
+            )
+
+            if name != "threshold_only":
+                assert len(templates) > 0
+                assert all(
+                    tpl.feature_center is not None and "isi_violation_rate" in tpl.extra
+                    for tpl in templates
+                )
+                assert any(s.unit_id > 0 and s.feature_coords is not None for s in emitted)
+
+
+def test_chunked_streaming_matches_whole_signal_detection_128_positions() -> None:
+    rng = np.random.default_rng(19)
+    t1, _ = _build_synthetic_templates(rng)
+    chunk_size = 128
+    stride = 257  # 与 128 互素，覆盖 [0..127] 全部块内相位
+    total_len = ((200 + 128 * stride + 256 + chunk_size - 1) // chunk_size) * chunk_size
+
+    trace = np.zeros((1, total_len), dtype=np.float32)
+    for k in range(128):
+        peak_pos = 200 + k * stride
+        trace[0, peak_pos - 20 : peak_pos + 40] += t1
+
+    ch = np.array([0], dtype=np.int32)
+    whole_block = WaveformBlock(
+        timestamp_start=0,
+        sample_rate_hz=30000.0,
+        channel_indices=ch,
+        samples_uv=trace.copy(),
+    )
+    chunked_blocks = [
+        WaveformBlock(
+            timestamp_start=start,
+            sample_rate_hz=30000.0,
+            channel_indices=ch.copy(),
+            samples_uv=trace[:, start : start + chunk_size].copy(),
+        )
+        for start in range(0, total_len, chunk_size)
+    ]
+
+    for info in list_sorters():
+        name = info["name"]
+        sorter_whole = create_sorter(name)
+        sorter_whole.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+        ts_whole = [s.timestamp for s in sorter_whole.process_block(whole_block)]
+
+        sorter_chunk = create_sorter(name)
+        sorter_chunk.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+        ts_chunk: list[int] = []
+        for blk in chunked_blocks:
+            ts_chunk.extend(s.timestamp for s in sorter_chunk.process_block(blk))
+
+        assert len(ts_whole) == 128, f"{name} 整段输入检出数应为 128，实际 {len(ts_whole)}"
+        assert ts_chunk == ts_whole, (
+            f"{name} 分块流式输入检出 {len(ts_chunk)}/128，与整段时间戳不一致"
+        )
+
+
+def test_pca_gmm_avoids_over_splitting_two_templates() -> None:
+    rng = np.random.default_rng(42)
+    t1, t2 = _build_synthetic_templates(rng)
+    num_ch = 32
+    ch_indices = np.arange(num_ch, dtype=np.int32)
+    blocks: list[WaveformBlock] = []
+    for idx in range(420):
+        samples = rng.normal(0.0, 8.0, size=(num_ch, 128)).astype(np.float32)
+        active = rng.random(size=num_ch) < 0.14
+        for row in np.nonzero(active)[0].tolist():
+            tpl = t1 if rng.random() < 0.5 else t2
+            amp = float(rng.uniform(0.92, 1.08))
+            samples[row, 20:80] += tpl * amp
+        blocks.append(
+            WaveformBlock(
+                timestamp_start=idx * 128,
+                sample_rate_hz=30000.0,
+                channel_indices=ch_indices.copy(),
+                samples_uv=samples,
+            )
+        )
+
+    for mode in ("manual", "mad"):
+        sorter = PCAGMMOnlineSorter(auto_threshold_mode=mode)
+        sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+        sorter.calibrate(blocks)
+        unit_counts = [len(sorter.get_templates(channel_index=ch)) for ch in range(num_ch)]
+        over_split_channels = sum(1 for count in unit_counts if count > 2)
+        assert over_split_channels / num_ch <= 0.10, (
+            f"mode={mode} 过分裂通道过多：{over_split_channels}/{num_ch} ({unit_counts})"
+        )
