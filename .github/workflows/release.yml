@@ -25,15 +25,28 @@ jobs:
 
       - name: Build standalone executable with PyInstaller
         run: |
-          uv run pyinstaller --noconfirm --onedir --name IntanRealtimeSorter src/intan_realtime_sorter/app.py
+          uv run pyinstaller --noconfirm --onedir --name IntanRealtimeSorter `
+            --collect-submodules intan_realtime_sorter `
+            --collect-all pyqtgraph `
+            --hidden-import sklearn.utils._typedefs `
+            --hidden-import sklearn.neighbors._partition_nodes `
+            scripts/pyinstaller_entry.py
+
+      - name: Smoke test Windows executable
+        shell: pwsh
+        run: |
+          .\dist\IntanRealtimeSorter\IntanRealtimeSorter.exe --list-sorters
+          .\dist\IntanRealtimeSorter\IntanRealtimeSorter.exe --mock --seconds 0.8 --channels 4 --sorter pca_gmm_online
 
       - name: Create distributable zip archive
         shell: pwsh
         run: |
           Copy-Item docs/user-guide.md dist/IntanRealtimeSorter/USER-GUIDE.md
+          Copy-Item README.md dist/IntanRealtimeSorter/README.md
           Compress-Archive -Path dist/IntanRealtimeSorter/* -DestinationPath "IntanRealtimeSorter-${{ github.ref_name }}-win64.zip"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: "IntanRealtimeSorter-${{ github.ref_name }}-win64.zip"
+          generate_release_notes: true

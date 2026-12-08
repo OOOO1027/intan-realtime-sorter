@@ -1,0 +1,105 @@
+"""本地 .rhd 文件头解析与 RHDReplaySource 契约测试（使用临时合成 v3.2 RHD 文件）。"""
+
+from __future__ import annotations
+
+import struct
+import time
+from pathlib import Path
+
+import numpy as np
+
+from intan_realtime_sorter.io.base import BaseDataSource
+from intan_realtime_sorter.io.rhd_replay import RHDReplaySource, read_rhd_header
+
+
+def _write_qstring(buf: bytearray, text: str) -> None:
+    if not text:
+        buf.extend(struct.pack("<I", 0xFFFFFFFF))
+        return
+    encoded = text.encode("utf-16-le")
+    buf.extend(struct.pack("<I", len(encoded)))
+    buf.extend(encoded)
+
+
+def _build_synthetic_rhd(path: Path, num_channels: int = 4, num_blocks: int = 8) -> None:
+    buf = bytearray()
+    buf.extend(struct.pack("<I", 0xC6912702))
+    buf.extend(struct.pack("<hh", 3, 2))
+    buf.extend(struct.pack("<f", 20000.0))
+    # freq settings (26B) + notch (2B) + impedance (8B)
+    buf.extend(b"\x00" * 36)
+    for _ in range(3):
+        _write_qstring(buf, "")
+    buf.extend(struct.pack("<hh", 0, 0))  # num_temp=0, eval_board_mode=0
+    _write_qstring(buf, "none")
+
+    # 1 个信号组：Port A
+    buf.extend(struct.pack("<h", 1))
+    _write_qstring(buf, "Port A")
+    _write_qstring(buf, "A")
+    buf.extend(struct.pack("<hhh", 1, num_channels, num_channels))
+    for ch in range(num_channels):
+        name = f"A-{ch:03d}"
+        _write_qstring(buf, name)
+        _write_qstring(buf, name)
+        buf.extend(struct.pack("<hhhhhh", ch, ch, 0, 1, ch, 0))
+        buf.extend(struct.pack("<hhhh", 0, -50, 0, 0))
+        buf.extend(struct.pack("<ff", 100000.0, 0.0))
+
+    spb = 128
+    rng = np.random.default_rng(11)
+    for blk in range(num_blocks):
+        ts = np.arange(blk * spb, (blk + 1) * spb, dtype="<i4")
+        buf.extend(ts.tobytes())
+        amp = np.full((num_channels, spb), 32768, dtype="<u2")
+        noise = rng.integers(-25, 25, size=(num_channels, spb))
+        amp = (amp.astype(np.int32) + noise).astype("<u2")
+        # 通道 0 注入明显的负向尖峰 (~ -200 uV -> ~ -1025 counts)
+        amp[0, 45:51] = (32768 - 1025)
+        buf.extend(amp.tobytes())
+
+    path.write_bytes(bytes(buf))
+
+
+def test_read_rhd_header_and_replay_source_contract(tmp_path: Path) -> None:
+    rhd_file = tmp_path / "synthetic_test.rhd"
+    _build_synthetic_rhd(rhd_file, num_channels=4, num_blocks=10)
+
+    hdr = read_rhd_header(rhd_file)
+    assert (hdr.version_major, hdr.version_minor) == (3, 2)
+    assert hdr.sample_rate_hz == 20000.0
+    assert hdr.samples_per_block == 128
+    assert len(hdr.channels) == 4
+    assert hdr.num_data_blocks == 10
+
+    source = RHDReplaySource(rhd_path=rhd_file, realtime=False, loop=True)
+    assert isinstance(source, BaseDataSource)
+    meta = source.connect()
+    assert meta.num_channels == 4
+    assert meta.sample_rate_hz == 20000.0
+
+    # 验证同步迭代器
+    sync_blocks = list(source.iter_filtered_blocks(max_blocks=4))
+    assert len(sync_blocks) == 4
+    sync_blocks[0].validate()
+
+    source.start_acquisition()
+    try:
+        time.sleep(0.05)
+        blocks = source.poll_waveform_blocks(max_blocks=32)
+        events = source.poll_spike_events(max_events=1024)
+        assert len(blocks) > 0
+        assert len(events) > 0
+        for blk in blocks:
+            blk.validate()
+
+        source.set_active_waveform_channels([1, 3])
+        time.sleep(0.03)
+        source.poll_waveform_blocks(max_blocks=128)
+        time.sleep(0.04)
+        switched = source.poll_waveform_blocks(max_blocks=16)
+        assert len(switched) > 0
+        assert list(switched[-1].channel_indices) == [1, 3]
+    finally:
+        source.disconnect()
+        assert source.is_connected() is False

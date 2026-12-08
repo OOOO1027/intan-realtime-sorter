@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..io import BaseDataSource, MockDataSource, RHXClient
+from ..io import BaseDataSource, MockDataSource, RHDReplaySource, RHXClient
 from ..sorting import list_sorters
 from .channel_detail_dialog import ChannelDetailDialog
 from .channel_grid import ChannelComparisonGrid
@@ -151,6 +151,8 @@ class MainWindow(QMainWindow):
         self.source_combo = QComboBox()
         self.source_combo.addItem("MockDataSource（离线模拟）", "mock")
         self.source_combo.addItem("RHXClient（Intan RHX TCP）", "rhx")
+        if default_source == "rhd":
+            self.source_combo.addItem("RHDReplay（本地 .rhd 回放）", "rhd")
         src_idx = self.source_combo.findData(default_source)
         if src_idx >= 0:
             self.source_combo.setCurrentIndex(src_idx)
@@ -556,6 +558,7 @@ def launch_gui(
     default_grid_size: int = 16,
     auto_connect: bool = True,
     auto_start: bool = False,
+    rhd_path: str | None = None,
 ) -> int:
     """配置 pyqtgraph 与 PySide6 应用并启动主监控窗口。"""
     pg.setConfigOptions(antialias=False, useOpenGL=False)
@@ -563,12 +566,21 @@ def launch_gui(
     owns_app = app is None
     if app is None:
         app = QApplication(sys.argv)
+
+    def _source_factory(source_key: str) -> BaseDataSource:
+        if source_key == "rhd":
+            if not rhd_path:
+                raise ValueError("未指定 .rhd 回放文件路径（请通过 --rhd 传入）")
+            return RHDReplaySource(rhd_path=rhd_path, realtime=True, loop=True)
+        return _default_source_factory(source_key)
+
     window = MainWindow(
         default_source=default_source,
         default_sorter=default_sorter,
         default_grid_size=default_grid_size,
         auto_connect=auto_connect,
         auto_start=auto_start,
+        source_factory=_source_factory,
     )
     # 防止在外部已创建 QApplication 的场景下局部引用被提前垃圾回收
     app._intan_main_window = window  # type: ignore[attr-defined]
