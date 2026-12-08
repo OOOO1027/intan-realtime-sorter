@@ -79,8 +79,6 @@ _STIM_ONLY_BANDS: tuple[str, ...] = ("dc", "stim")
 #: 因为 Playback / Synthetic / 少端口控制器只会创建实际存在的端口状态项。
 _MAX_SPI_PORTS = 8
 _PORT_PROBE_TIMEOUT_S = 2.0
-#: 端口不存在时 RHX 只回一段错误文本（没有 ``Return:`` 标记），据此判定端口不存在。
-_PORT_MISSING_MARKERS: tuple[str, ...] = ("Unrecognized", "Invalid", "Error")
 _STIM_CONTROLLER_TYPE = "ControllerStimRecord"
 
 #: 命令端口按块发送：每条命令独立成段，避免 RHX 端按 ``;`` 切分时截断命令。
@@ -716,13 +714,16 @@ class RHXClient(BaseDataSource):
             self._send_commands([f"get {param}", "get runmode"])
             deadline = time.monotonic() + _PORT_PROBE_TIMEOUT_S
             try:
-                while time.monotonic() < deadline:
+                while True:
                     text = self._command_rx.decode("latin-1")
-                    for name, value in _RETURN_MARKER_RE.findall(text):
-                        if _marker_matches(name, expected_name):
-                            return int(_parse_number(value) or 0)
-                    if any(marker in text for marker in _PORT_MISSING_MARKERS):
-                        return None
+                    matches = _RETURN_MARKER_RE.findall(text)
+                    if any(
+                        _marker_matches(name, "runmode") and value.strip()
+                        for name, value in matches
+                    ):
+                        break
+                    if time.monotonic() >= deadline:
+                        break
                     try:
                         chunk = self._require_command_socket().recv(65536)
                     except socket.timeout:
@@ -732,9 +733,14 @@ class RHXClient(BaseDataSource):
                     if not chunk:
                         raise RHXConnectionError("RHX 命令端口连接已被对端关闭。")
                     self._command_rx += chunk
+
+                text = self._command_rx.decode("latin-1")
+                for name, value in _RETURN_MARKER_RE.findall(text):
+                    if _marker_matches(name, expected_name):
+                        return int(_parse_number(value) or 0)
                 return None
             finally:
-                # 丢弃哨兵 runmode 的残余回执；后续查询按参数名对齐，不会受其影响。
+                # 哨兵 runmode 已在上方循环中收齐并随缓冲清空，避免残留在 socket 污染后续批量查询。
                 self._command_rx.clear()
 
     def _read_thresholds(self) -> None:
@@ -852,12 +858,20 @@ class RHXClient(BaseDataSource):
         ``set <socket>.status Pending`` 在 RHX 内部就是 ``attemptNewConnection()``；
         很多实验员只记得开 Command 端口，忘了点数据端口的 Connect，这里自动补上。
         """
+        changed = False
         for socket_name in ("TCPWaveformDataSocket", "TCPSpikeDataSocket"):
             status = (self._query_one(f"{socket_name}.status") or "").strip().lower()
             if status == "disconnected":
                 self._send_commands([f"set {socket_name}.status pending"])
+                changed = True
                 logger.info("RHX %s 原本未监听，已自动切到 Pending", socket_name)
-        self._query_one("runmode")
+            elif status == "connected":
+                logger.warning(
+                    "RHX %s 当前处于 Connected 状态，可能已被其它客户端或残留连接占用",
+                    socket_name,
+                )
+        if changed:
+            self._query_one("runmode")
 
     def _open_data_sockets(self) -> None:
         for port, label in (

@@ -72,11 +72,13 @@ class _FakeRHX:
         pre_enable: tuple[tuple[int, str], ...] = (),
         thresholds: dict[int, float] | None = None,
         data_port_status: str = "Pending",
+        split_command_replies: bool = False,
     ) -> None:
         self.channels_per_port = list(channels_per_port)
         self.controller_type = controller_type
         self.sample_rate = sample_rate
         self.extra_words_per_frame = extra_words_per_frame
+        self.split_command_replies = split_command_replies
         self.data_port_status = {
             "TCPWaveformDataSocket": data_port_status,
             "TCPSpikeDataSocket": data_port_status,
@@ -179,7 +181,7 @@ class _FakeRHX:
             self._connections.append(conn)
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         buffer = ""
-        with conn:
+        with contextlib.suppress(OSError), conn:
             while not self.stop.is_set():
                 try:
                     data = conn.recv(65536)
@@ -198,7 +200,20 @@ class _FakeRHX:
             return
         verb = words[0].lower()
         if verb == "get" and len(words) == 2:
-            conn.sendall(self._reply_for_get(words[1].lower()).encode("latin-1"))
+            param = words[1].lower()
+            reply = self._reply_for_get(param).encode("latin-1")
+            if self.split_command_replies and len(reply) > 2:
+                if param == "runmode":
+                    # 哨兵延迟到达，确保客户端不能只靠前一条回执提前返回。
+                    time.sleep(0.01)
+                    conn.sendall(reply)
+                else:
+                    conn.sendall(reply[:-1])
+                    time.sleep(0.01)
+                    conn.sendall(reply[-1:])
+                    time.sleep(0.01)
+            else:
+                conn.sendall(reply)
         elif verb == "set" and len(words) == 3:
             self._apply_set(words[1].lower(), words[2].lower())
 
@@ -485,6 +500,21 @@ def test_playback_mode_with_fewer_ports_is_discovered() -> None:
             _assert_block_mapping(_wait_block_for(client, [0, 31]), [0, 31])
         finally:
             client.stop_acquisition()
+
+
+def test_port_probe_handles_split_tcp_packets_and_drains_sentinel() -> None:
+    """端口探测必须等待哨兵 runmode 到达，防止分包截断数字或残留回执污染阈值读取。"""
+    with _running_client(
+        channels_per_port=(32,),
+        controller_type="ControllerRecordUSB3",
+        sample_rate=20000.0,
+        thresholds={0: -70.0, 31: -65.0},
+        split_command_replies=True,
+    ) as (server, client):
+        meta = client.connect()
+        assert meta.num_channels == 32
+        assert meta.channels[0].threshold_uv == pytest.approx(-70.0)
+        assert meta.channels[31].threshold_uv == pytest.approx(-65.0)
 
 
 def test_auto_enables_data_ports_when_disconnected() -> None:
