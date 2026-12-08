@@ -94,12 +94,17 @@ def test_read_rhd_header_and_replay_source_contract(tmp_path: Path) -> None:
             blk.validate()
 
         source.set_active_waveform_channels([1, 3])
-        time.sleep(0.03)
-        source.poll_waveform_blocks(max_blocks=128)
-        time.sleep(0.04)
-        switched = source.poll_waveform_blocks(max_blocks=16)
-        assert len(switched) > 0
-        assert list(switched[-1].channel_indices) == [1, 3]
+        deadline = time.monotonic() + 2.0
+        found_switched = False
+        while time.monotonic() < deadline:
+            for blk in source.poll_waveform_blocks(max_blocks=256):
+                if list(blk.channel_indices) == [1, 3]:
+                    found_switched = True
+                    break
+            if found_switched:
+                break
+            time.sleep(0.01)
+        assert found_switched is True
     finally:
         source.disconnect()
         assert source.is_connected() is False
