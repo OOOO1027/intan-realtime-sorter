@@ -1,4 +1,4 @@
-"""左侧 1024 通道全局活跃度热图与跨区智能搜索/筛选面板。"""
+"""左侧多通道全局活跃度热图（自适应 32–1024 通道）与跨区智能搜索/筛选面板。"""
 
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.types import ChannelConfig
-from .state import parse_channel_query
+from .state import parse_channel_query_with_warnings
 from .theme import (
     ACCENT_DANGER,
     ACCENT_PRIMARY,
+    ACCENT_WARNING,
     BG_INPUT,
     BORDER_COLOR,
     TEXT_MUTED,
@@ -29,8 +30,23 @@ from .theme import (
 )
 
 
+def compute_heatmap_grid_dims(num_channels: int) -> tuple[int, int]:
+    """根据实际通道总数计算自适应热图网格的 (列数, 行数)。"""
+    n = max(1, int(num_channels))
+    if n <= 16:
+        cols = 4
+    elif n <= 64:
+        cols = 8
+    elif n <= 256:
+        cols = 16
+    else:
+        cols = 32
+    rows = max(1, (n + cols - 1) // cols)
+    return cols, rows
+
+
 class HeatmapOverviewPanel(QFrame):
-    """1024 通道实时发放率热图（Port A–H / 32×32）与智能通道筛选栏。"""
+    """全局实时发放率热图（自适应通道数）与智能通道筛选栏。"""
 
     channelsSelected = Signal(list)
     topNRequested = Signal(int)
@@ -42,13 +58,13 @@ class HeatmapOverviewPanel(QFrame):
         self.setObjectName("PanelCard")
 
         self._num_channels = 1024
-        self._cols = 32
-        self._rows = 32
+        self._cols, self._rows = compute_heatmap_grid_dims(self._num_channels)
         self._grid_size = 16
         self._channels: list[ChannelConfig] = []
         self._active_channels: list[int] = list(range(16))
         self._last_rates = np.zeros(1024, dtype=np.float32)
         self._last_unit_counts: dict[int, int] = {}
+        self._port_sep_lines: list[pg.InfiniteLine] = []
 
         self._setup_ui()
 
@@ -58,11 +74,11 @@ class HeatmapOverviewPanel(QFrame):
         layout.setSpacing(6)
 
         header_row = QHBoxLayout()
-        title = QLabel("1024 通道全局总览 (Port A–H / 32×32)")
-        title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self._title_label = QLabel("1024 通道全局总览 (Port A–H / 32×32)")
+        self._title_label.setStyleSheet("font-size: 13px; font-weight: 600;")
         self._summary_label = QLabel("激活: 16 通道")
         self._summary_label.setObjectName("MutedLabel")
-        header_row.addWidget(title)
+        header_row.addWidget(self._title_label)
         header_row.addStretch(1)
         header_row.addWidget(self._summary_label)
         layout.addLayout(header_row)
@@ -76,31 +92,15 @@ class HeatmapOverviewPanel(QFrame):
         self._plot.setMouseEnabled(x=False, y=False)
         self._plot.hideButtons()
         self._plot.setMenuEnabled(False)
-        self._plot.setXRange(0, 32, padding=0.02)
-        self._plot.setYRange(0, 32, padding=0.02)
 
-        y_ticks = [(2 + i * 4, f"Port {chr(65 + i)}") for i in range(8)]
-        x_ticks = [(0, "0"), (8, "8"), (16, "16"), (24, "24"), (31, "31")]
-        self._plot.getAxis("left").setTicks([y_ticks])
-        self._plot.getAxis("bottom").setTicks([x_ticks])
         self._plot.getAxis("left").setWidth(52)
         self._plot.getAxis("left").setPen(pg.mkPen(BORDER_COLOR))
         self._plot.getAxis("bottom").setPen(pg.mkPen(BORDER_COLOR))
 
         self._image_item = pg.ImageItem(axisOrder="row-major")
         self._image_item.setLookupTable(build_heatmap_lut())
-        self._image_item.setImage(np.zeros((32, 32), dtype=np.float32), autoLevels=False)
         self._image_item.setLevels([0.0, 10.0])
         self._plot.addItem(self._image_item)
-
-        # Port 分界虚线
-        for row_sep in range(4, 32, 4):
-            sep = pg.InfiniteLine(
-                pos=row_sep,
-                angle=0,
-                pen=pg.mkPen("#3B475A", width=1, style=Qt.PenStyle.DashLine),
-            )
-            self._plot.addItem(sep)
 
         self._active_scatter = pg.ScatterPlotItem(
             size=9,
@@ -110,6 +110,8 @@ class HeatmapOverviewPanel(QFrame):
         )
         self._active_scatter.setZValue(10)
         self._plot.addItem(self._active_scatter)
+
+        self._rebuild_grid_axes()
 
         self._plot.scene().sigMouseClicked.connect(self._on_scene_clicked)
         self._plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
@@ -124,7 +126,7 @@ class HeatmapOverviewPanel(QFrame):
         search_row = QHBoxLayout()
         search_row.setSpacing(6)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("输入通道号或名称，如 0, 5, 33, 142 或 A-005, B-012")
+        self.search_input.setPlaceholderText("输入通道号或名称，如 0, 5, 17, 31 或 A-005, A-017")
         self.search_input.returnPressed.connect(self.apply_search_query)
         self.apply_search_btn = QPushButton("筛选")
         self.apply_search_btn.setObjectName("PrimaryButton")
@@ -154,25 +156,77 @@ class HeatmapOverviewPanel(QFrame):
         self.filter_hint_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         layout.addWidget(self.filter_hint_label)
 
+    def _rebuild_grid_axes(self) -> None:
+        self._plot.setXRange(0, self._cols, padding=0.02)
+        self._plot.setYRange(0, self._rows, padding=0.02)
+
+        for line in self._port_sep_lines:
+            self._plot.removeItem(line)
+        self._port_sep_lines.clear()
+
+        if self._num_channels > 128 and 128 % self._cols == 0:
+            rows_per_port = 128 // self._cols
+            n_ports = max(1, (self._num_channels + 127) // 128)
+            y_ticks = [
+                (rows_per_port * 0.5 + i * rows_per_port, f"Port {chr(65 + i)}")
+                for i in range(n_ports)
+            ]
+            for row_sep in range(rows_per_port, self._rows, rows_per_port):
+                sep = pg.InfiniteLine(
+                    pos=row_sep,
+                    angle=0,
+                    pen=pg.mkPen("#3B475A", width=1, style=Qt.PenStyle.DashLine),
+                )
+                self._plot.addItem(sep)
+                self._port_sep_lines.append(sep)
+            port_range = f"Port A–{chr(65 + n_ports - 1)} / "
+        else:
+            y_ticks = [(r + 0.5, f"Ch {r * self._cols}") for r in range(self._rows)]
+            port_range = ""
+
+        step = max(1, self._cols // 4)
+        x_ticks = [(c, str(c)) for c in range(0, self._cols, step)]
+        if (self._cols - 1) not in [c for c, _ in x_ticks]:
+            x_ticks.append((self._cols - 1, str(self._cols - 1)))
+
+        self._plot.getAxis("left").setTicks([y_ticks])
+        self._plot.getAxis("bottom").setTicks([x_ticks])
+        self._title_label.setText(
+            f"{self._num_channels} 通道全局总览 ({port_range}{self._cols}×{self._rows})"
+        )
+
+        marker_size = 18 if self._cols <= 8 else (13 if self._cols <= 16 else 9)
+        self._active_scatter.setSize(marker_size)
+        self._image_item.setImage(
+            np.zeros((self._rows, self._cols), dtype=np.float32), autoLevels=False
+        )
+
     def set_channels_metadata(self, channels: Sequence[ChannelConfig]) -> None:
         self._channels = list(channels)
         self._num_channels = max(1, len(self._channels))
-        self._rows = max(1, (self._num_channels + self._cols - 1) // self._cols)
-        self._plot.setXRange(0, self._cols, padding=0.02)
-        self._plot.setYRange(0, self._rows, padding=0.02)
+        self._cols, self._rows = compute_heatmap_grid_dims(self._num_channels)
+        self._rebuild_grid_axes()
+        self.search_input.setPlaceholderText(
+            f"输入通道号或名称（0–{self._num_channels - 1}），如 0, 5, 17"
+        )
 
     def set_grid_size(self, grid_size: int) -> None:
         self._grid_size = max(1, int(grid_size))
 
-    def set_filter_hint(self, text: str, is_error: bool = False) -> None:
-        color = ACCENT_DANGER if is_error else TEXT_MUTED
+    def set_filter_hint(self, text: str, is_error: bool = False, is_warning: bool = False) -> None:
+        if is_error:
+            color = ACCENT_DANGER
+        elif is_warning:
+            color = ACCENT_WARNING
+        else:
+            color = TEXT_MUTED
         self.filter_hint_label.setStyleSheet(f"color: {color}; font-size: 11px;")
         self.filter_hint_label.setText(text)
 
     def apply_search_query(self) -> None:
         query = self.search_input.text()
         try:
-            selected = parse_channel_query(
+            selected, ignored = parse_channel_query_with_warnings(
                 query,
                 self._channels,
                 max_select=self._grid_size,
@@ -182,7 +236,15 @@ class HeatmapOverviewPanel(QFrame):
             return
 
         preview = f"{selected[:8]}{'...' if len(selected) > 8 else ''}"
-        self.set_filter_hint(f"跨区筛选 {len(selected)} 通道：{preview}")
+        if ignored:
+            max_ch = max(0, self._num_channels - 1)
+            self.set_filter_hint(
+                f"已筛选 {len(selected)} 通道：{preview}（已忽略越界：{', '.join(ignored)}，"
+                f"当前范围 0–{max_ch}）",
+                is_warning=True,
+            )
+        else:
+            self.set_filter_hint(f"跨区筛选 {len(selected)} 通道：{preview}")
         self.channelsSelected.emit(selected)
 
     def update_heatmap(

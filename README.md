@@ -41,6 +41,8 @@ uv run intan-realtime-sorter --list-sorters
 uv run intan-realtime-sorter --mock --seconds 2.0 --channels 8 --sorter pca_gmm_online
 ```
 
+> **Windows 提示**：若默认 `%LOCALAPPDATA%\uv\cache` 遇到权限拒绝（`os error 5`），可临时指定工作区缓存目录：`set UV_CACHE_DIR=.uv-cache`（PowerShell 为 `$env:UV_CACHE_DIR=".uv-cache"`）。
+
 ## 扩展接入新分选算法包
 
 所有分选算法均通过 [sorting/base.py](src/intan_realtime_sorter/sorting/base.py) 中的 `BaseSpikeSorter` 与 [sorting/registry.py](src/intan_realtime_sorter/sorting/registry.py) 热插拔，**无需改动 `core/`、`io/` 或 `ui/`**：

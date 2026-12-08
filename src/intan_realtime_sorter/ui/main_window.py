@@ -150,7 +150,7 @@ class MainWindow(QMainWindow):
         row1.addWidget(QLabel("数据源："))
         self.source_combo = QComboBox()
         self.source_combo.addItem("MockDataSource（离线模拟）", "mock")
-        self.source_combo.addItem("RHXClient（TCP 占位）", "rhx")
+        self.source_combo.addItem("RHXClient（Intan RHX TCP）", "rhx")
         src_idx = self.source_combo.findData(default_source)
         if src_idx >= 0:
             self.source_combo.setCurrentIndex(src_idx)
@@ -315,6 +315,7 @@ class MainWindow(QMainWindow):
             self._sync_controls_state()
             return False
 
+        self.setWindowTitle(f"Intan {meta.num_channels} 通道实时 Spike 分选监控系统")
         self.heatmap_panel.set_channels_metadata(meta.channels)
         self.channel_grid.set_channels_metadata(meta.channels)
         self._apply_active_channels(self._worker.active_channels[: self._grid_size])

@@ -37,12 +37,116 @@ def format_raster_unit_label(channel_index: int, unit_id: int) -> str:
     return f"{prefix}-U{unit_id}"
 
 
+def parse_channel_query_with_warnings(
+    query: str,
+    channels: Sequence[ChannelConfig],
+    max_select: int | None = None,
+) -> tuple[list[int], list[str]]:
+    """解析通道筛选条件并优雅忽略越界通道，返回 ``(有效通道列表, 被忽略的越界描述)``。"""
+    if not channels:
+        raise ValueError("尚未加载通道元数据，无法解析通道筛选条件")
+
+    cleaned = query.strip()
+    if not cleaned:
+        raise ValueError("请输入通道号或通道名称（如 0, 5, 17, 31 或 A-005, A-017）")
+
+    normalized = re.sub(r"\bport\s+([A-Za-z])\b", r"port-\1", cleaned, flags=re.IGNORECASE)
+    raw_tokens = [tok.strip() for tok in re.split(r"[,，;；\s]+", normalized) if tok.strip()]
+    if not raw_tokens:
+        raise ValueError("请输入有效的通道号或通道名称")
+
+    num_channels = len(channels)
+    exact_name_map: dict[str, int] = {
+        ch.native_name.strip().lower(): ch.channel_index for ch in channels
+    }
+    canon_name_map: dict[tuple[str, int], int] = {}
+    port_map: dict[str, list[int]] = defaultdict(list)
+    for ch in channels:
+        port_key = ch.port.strip().upper()
+        port_map[port_key].append(ch.channel_index)
+        match = _NATIVE_NAME_RE.match(ch.native_name.strip())
+        if match:
+            canon_name_map[(match.group(1).upper(), int(match.group(2)))] = ch.channel_index
+
+    selected: list[int] = []
+    seen: set[int] = set()
+    ignored: list[str] = []
+
+    def _add(idx: int) -> None:
+        if idx not in seen:
+            seen.add(idx)
+            selected.append(idx)
+
+    for token in raw_tokens:
+        low = token.lower()
+        if low in exact_name_map:
+            _add(exact_name_map[low])
+            continue
+
+        if token.isdigit():
+            idx = int(token)
+            if 0 <= idx < num_channels:
+                _add(idx)
+            else:
+                ignored.append(token)
+            continue
+
+        range_match = _RANGE_RE.match(token)
+        if range_match:
+            start_idx = int(range_match.group(1))
+            end_idx = int(range_match.group(2))
+            if start_idx > end_idx:
+                raise ValueError(f"通道区间 {token} 起止顺序无效")
+            clamped_start = max(0, start_idx)
+            clamped_end = min(num_channels - 1, end_idx)
+            if clamped_start > clamped_end:
+                ignored.append(token)
+                continue
+            if clamped_start != start_idx or clamped_end != end_idx:
+                ignored.append(f"{token}→{clamped_start}..{clamped_end}")
+            for idx in range(clamped_start, clamped_end + 1):
+                _add(idx)
+            continue
+
+        native_match = _NATIVE_NAME_RE.match(token)
+        if native_match:
+            key = (native_match.group(1).upper(), int(native_match.group(2)))
+            if key in canon_name_map:
+                _add(canon_name_map[key])
+            else:
+                ignored.append(token)
+            continue
+
+        port_match = _PORT_NAME_RE.match(token)
+        if port_match:
+            port_letter = port_match.group(1).upper()
+            port_channels = port_map.get(port_letter)
+            if not port_channels:
+                ignored.append(token)
+                continue
+            limit = max_select if max_select is not None else 32
+            for idx in port_channels[:limit]:
+                _add(idx)
+            continue
+
+        raise ValueError(f"无法识别的通道标识：{token}")
+
+    if not selected:
+        raise ValueError(
+            f"所选通道全部超出当前范围 [0, {num_channels - 1}]：{', '.join(ignored)}"
+        )
+
+    if max_select is not None and max_select > 0:
+        return selected[:max_select], ignored
+    return selected, ignored
+
+
 def parse_channel_query(
     query: str,
     channels: Sequence[ChannelConfig],
     max_select: int | None = None,
 ) -> list[int]:
-    """解析通道号、通道区间、原生通道名或 Port 简写为去重有序的通道索引列表。"""
+    """解析通道号、通道区间、原生通道名或 Port 简写为去重有序的通道索引列表（严格校验越界）。"""
     if not channels:
         raise ValueError("尚未加载通道元数据，无法解析通道筛选条件")
 
@@ -381,6 +485,7 @@ class UIStateStore:
         self._rate_tracker = RollingRateTracker(num_channels=num_channels)
         self._channel_buffers: dict[int, ChannelSnippetBuffer] = {}
         self._templates_by_channel: dict[int, list[UnitTemplate]] = {}
+        self._template_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
         self._latency_window: deque[float] = deque(maxlen=30)
@@ -460,6 +565,7 @@ class UIStateStore:
             for ch_list in grouped.values():
                 ch_list.sort(key=lambda t: t.unit_id)
             self._templates_by_channel = dict(grouped)
+            self._template_version += 1
             for ch_idx in grouped:
                 buf = self._channel_buffers.get(ch_idx)
                 if buf is not None:
@@ -471,6 +577,7 @@ class UIStateStore:
     def clear_sorting_state(self) -> None:
         with self._lock:
             self._templates_by_channel.clear()
+            self._template_version += 1
             for buf in self._channel_buffers.values():
                 buf.clear_sorting_labels()
             self._raster_events = deque(
@@ -551,10 +658,11 @@ class UIStateStore:
         with self._lock:
             buf = self._channel_buffers.get(channel_index)
             templates = list(self._templates_by_channel.get(channel_index, []))
+            tpl_ver = self._template_version << 24
             if buf is None:
                 return ChannelRenderSnapshot(
                     channel_index=channel_index,
-                    version=0,
+                    version=tpl_ver,
                     raw_waveforms=[],
                     unit_waveforms={},
                     templates=templates,
@@ -571,7 +679,7 @@ class UIStateStore:
             unit_ids = {t.unit_id for t in templates} | {u for u in buf.observed_units if u > 0}
             return ChannelRenderSnapshot(
                 channel_index=channel_index,
-                version=buf.version,
+                version=buf.version + tpl_ver,
                 raw_waveforms=raw_waveforms,
                 unit_waveforms=dict(unit_waveforms),
                 templates=templates,

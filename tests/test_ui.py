@@ -21,6 +21,7 @@ from intan_realtime_sorter.ui.state import (
     UIStateStore,
     build_nan_joined_curves,
     parse_channel_query,
+    parse_channel_query_with_warnings,
     select_sorted_channels,
     select_top_active_channels,
 )
@@ -299,18 +300,91 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
 
 
 def test_rhx_placeholder_connect_is_handled_gracefully(qapp) -> None:
+    from intan_realtime_sorter.io.rhx_client import RHXConnectionError
     from intan_realtime_sorter.ui.main_window import MainWindow
+
+    def _failing_factory(_source_key: str):
+        raise RHXConnectionError("无法连接 Intan RHX 命令端口 127.0.0.1:5000")
 
     win = MainWindow(
         default_source="rhx",
         auto_connect=False,
         auto_start=False,
+        source_factory=_failing_factory,
     )
     try:
         assert win.connect_source() is False
         assert win.worker.is_connected is False
         last_err = win.state.get_status_snapshot().last_error or ""
-        assert "无法连接 rhx" in last_err and "RHX" in last_err
+        assert "无法连接 rhx" in last_err and "Intan RHX" in last_err
     finally:
         win.close()
         qapp.processEvents()
+
+
+def test_channel_tile_updates_unit_badge_after_calibration(qapp) -> None:
+    from intan_realtime_sorter.ui.channel_grid import ChannelTileWidget
+
+    state = UIStateStore(num_channels=32, sample_rate_hz=20000.0)
+    tile = ChannelTileWidget(channel_index=5)
+    try:
+        tile.refresh(state, rate_hz=12.5)
+        assert tile.unit_badge.text() == "0 单元"
+
+        templates = [
+            UnitTemplate(
+                channel_index=5,
+                unit_id=1,
+                mean_waveform_uv=np.zeros(60, dtype=np.float32),
+            ),
+            UnitTemplate(
+                channel_index=5,
+                unit_id=2,
+                mean_waveform_uv=np.zeros(60, dtype=np.float32),
+            ),
+        ]
+        state.set_templates(templates, is_calibrated=True)
+        tile.refresh(state, rate_hz=12.5)
+        assert tile.unit_badge.text() == "2 单元"
+    finally:
+        tile.close()
+
+
+def test_heatmap_adapts_layout_for_32_and_1024_channels(qapp) -> None:
+    from intan_realtime_sorter.ui.heatmap_panel import (
+        HeatmapOverviewPanel,
+        compute_heatmap_grid_dims,
+    )
+
+    assert compute_heatmap_grid_dims(32) == (8, 4)
+    assert compute_heatmap_grid_dims(1024) == (32, 32)
+
+    panel = HeatmapOverviewPanel()
+    try:
+        ch32 = _make_1024_channels()[:32]
+        panel.set_channels_metadata(ch32)
+        assert (panel._cols, panel._rows) == (8, 4)
+        assert "32 通道全局总览" in panel._title_label.text()
+        assert len(panel._port_sep_lines) == 0
+
+        ch1024 = _make_1024_channels()
+        panel.set_channels_metadata(ch1024)
+        assert (panel._cols, panel._rows) == (32, 32)
+        assert "1024 通道全局总览" in panel._title_label.text()
+        assert len(panel._port_sep_lines) == 7
+    finally:
+        panel.close()
+
+
+def test_parse_channel_query_gracefully_ignores_out_of_range_channels() -> None:
+    ch32 = _make_1024_channels()[:32]
+    selected, ignored = parse_channel_query_with_warnings("0, 5, 33, 64", ch32)
+    assert selected == [0, 5]
+    assert ignored == ["33", "64"]
+
+    selected_range, ignored_range = parse_channel_query_with_warnings("28-35", ch32)
+    assert selected_range == [28, 29, 30, 31]
+    assert ignored_range == ["28-35→28..31"]
+
+    with pytest.raises(ValueError):
+        parse_channel_query_with_warnings("33, 64", ch32)

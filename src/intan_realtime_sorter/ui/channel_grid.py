@@ -43,6 +43,7 @@ class ChannelTileWidget(QFrame):
         self._threshold_uv = -50.0
         self._last_version = -1
         self._last_rate_text = ""
+        self._last_unit_count = -1
 
         self._x_cache_len = 0
         self._x_axis = np.empty(0, dtype=np.float32)
@@ -170,6 +171,7 @@ class ChannelTileWidget(QFrame):
             self._channel_index = channel_index
             self._channel_name = channel_name
             self._last_version = -1
+            self._last_unit_count = -1
             self.title_label.setText(f"{channel_name} (Ch {channel_index})")
 
     def set_display_mode(self, mode: str) -> None:
@@ -206,11 +208,12 @@ class ChannelTileWidget(QFrame):
             self.rate_label.setText(rate_text)
 
         snap = state.get_channel_snapshot(self._channel_index)
+        if snap.unit_count != self._last_unit_count:
+            self._last_unit_count = snap.unit_count
+            self.unit_badge.setText(f"{snap.unit_count} 单元")
         if snap.version == self._last_version:
             return
         self._last_version = snap.version
-
-        self.unit_badge.setText(f"{snap.unit_count} 单元")
 
         sample_len = 0
         if snap.raw_waveforms:
