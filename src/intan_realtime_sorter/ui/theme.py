@@ -8,26 +8,28 @@ BG_DARK = "#0D1117"
 BG_PANEL = "#151B23"
 BG_CARD = "#1B232E"
 BG_INPUT = "#0F141C"
+BG_PLOT = "#000000"
 BORDER_COLOR = "#2A3444"
 TEXT_PRIMARY = "#E6EDF3"
 TEXT_MUTED = "#8B949E"
-ACCENT_PRIMARY = "#38BDF8"
+ACCENT_PRIMARY = "#00E5FF"
 ACCENT_SUCCESS = "#22C55E"
 ACCENT_WARNING = "#F59E0B"
 ACCENT_DANGER = "#EF4444"
 
-RAW_SPIKE_RGBA: tuple[int, int, int, int] = (226, 232, 240, 115)
+RAW_SPIKE_RGBA: tuple[int, int, int, int] = (226, 232, 240, 120)
 UNSORTED_NOISE_RGBA: tuple[int, int, int, int] = (148, 163, 184, 95)
 
+# TDT Synapse 风格高饱和霓虹配色：黄 / 红 / 青 / 绿 / 粉 / 橙 / 紫 / 青绿
 UNIT_COLORS: tuple[str, ...] = (
-    "#38BDF8",
-    "#F59E0B",
-    "#EC4899",
-    "#22C55E",
-    "#A855F7",
-    "#FB7185",
-    "#2DD4BF",
     "#FACC15",
+    "#FF3B30",
+    "#00E5FF",
+    "#4ADE80",
+    "#F472B6",
+    "#FB923C",
+    "#C084FC",
+    "#2DD4BF",
 )
 
 
@@ -89,6 +91,31 @@ def build_dark_stylesheet() -> str:
     }}
     QFrame#ChannelTile:hover {{
         border: 1px solid {ACCENT_PRIMARY};
+    }}
+    QFrame#ChannelTile[selected="true"] {{
+        border: 2px solid {ACCENT_PRIMARY};
+        background-color: #162B38;
+    }}
+    QTabWidget::pane {{
+        border: 1px solid {BORDER_COLOR};
+        border-radius: 6px;
+        background-color: {BG_PANEL};
+    }}
+    QTabBar::tab {{
+        background-color: {BG_INPUT};
+        color: {TEXT_MUTED};
+        border: 1px solid {BORDER_COLOR};
+        border-bottom: none;
+        border-top-left-radius: 5px;
+        border-top-right-radius: 5px;
+        padding: 5px 14px;
+        margin-right: 2px;
+    }}
+    QTabBar::tab:selected {{
+        background-color: {BG_PANEL};
+        color: {TEXT_PRIMARY};
+        border-color: {ACCENT_PRIMARY};
+        font-weight: 600;
     }}
     QLabel {{
         background: transparent;

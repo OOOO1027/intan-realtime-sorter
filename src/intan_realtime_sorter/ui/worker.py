@@ -302,6 +302,9 @@ class AcquisitionWorker:
                     self._state.update_metrics(None, source.get_dropped_count())
                 continue
 
+            for block in blocks[-16:]:
+                self._state.record_focused_trace(block)
+
             t_start = time.perf_counter()
             collected_snippets = []
             with self._sorter_lock:

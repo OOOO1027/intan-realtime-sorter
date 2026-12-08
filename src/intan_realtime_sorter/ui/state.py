@@ -17,6 +17,7 @@ from ..core.types import (
     SpikeEvent,
     SpikeSnippet,
     UnitTemplate,
+    WaveformBlock,
 )
 
 MAX_WAVEFORMS_PER_CHANNEL = 100
@@ -331,6 +332,18 @@ class RasterSnapshot:
 
 
 @dataclass(slots=True)
+class FocusedTraceSnapshot:
+    """当前聚焦单通道的连续高通波形视图快照。"""
+
+    channel_index: int
+    channel_name: str
+    sample_rate_hz: float
+    samples_uv: np.ndarray
+    duration_s: float
+    version: int = 0
+
+
+@dataclass(slots=True)
 class StatusSnapshot:
     """底部状态栏及顶部校准进度展示快照。"""
 
@@ -490,6 +503,11 @@ class UIStateStore:
         self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
+        self._focused_channel: int = self._active_channels[0] if self._active_channels else 0
+        self._trace_maxlen: int = 30000
+        self._trace_chunks: deque[np.ndarray] = deque()
+        self._trace_total_samples: int = 0
+        self._trace_version: int = 0
         self._latency_window: deque[float] = deque(maxlen=30)
         self._status = StatusSnapshot(
             active_channel_count=len(self._active_channels),
@@ -613,6 +631,78 @@ class UIStateStore:
     def raster_version(self) -> int:
         with self._lock:
             return self._raster_version
+
+    @property
+    def focused_channel(self) -> int:
+        with self._lock:
+            return self._focused_channel
+
+    def set_focused_channel(self, channel_index: int) -> None:
+        ch = int(channel_index)
+        with self._lock:
+            if self._focused_channel != ch:
+                self._focused_channel = ch
+                self._trace_chunks.clear()
+                self._trace_total_samples = 0
+                self._trace_version += 1
+
+    def record_focused_trace(self, block: WaveformBlock) -> None:
+        with self._lock:
+            matches = np.nonzero(block.channel_indices == self._focused_channel)[0]
+            if matches.size == 0:
+                return
+            row = block.samples_uv[int(matches[0])].astype(np.float32, copy=True)
+            self._trace_chunks.append(row)
+            self._trace_total_samples += int(row.shape[0])
+            while self._trace_total_samples > self._trace_maxlen and len(self._trace_chunks) > 1:
+                dropped = self._trace_chunks.popleft()
+                self._trace_total_samples -= int(dropped.shape[0])
+            self._trace_version += 1
+
+    def get_focused_trace_snapshot(self, max_points: int = 2400) -> FocusedTraceSnapshot:
+        with self._lock:
+            ch = self._focused_channel
+            ch_name = (
+                self._channels[ch].native_name
+                if 0 <= ch < len(self._channels)
+                else f"Ch-{ch:03d}"
+            )
+            sr = max(1.0, self._sample_rate_hz)
+            if not self._trace_chunks:
+                return FocusedTraceSnapshot(
+                    channel_index=ch,
+                    channel_name=ch_name,
+                    sample_rate_hz=sr,
+                    samples_uv=np.empty(0, dtype=np.float32),
+                    duration_s=0.0,
+                    version=self._trace_version,
+                )
+            raw = np.concatenate(list(self._trace_chunks))
+            if raw.shape[0] > self._trace_maxlen:
+                raw = raw[-self._trace_maxlen :]
+            duration_s = float(raw.shape[0]) / sr
+
+            if raw.shape[0] > max_points and max_points >= 4:
+                bins = max_points // 2
+                step = max(1, raw.shape[0] // bins)
+                usable = (raw.shape[0] // step) * step
+                reshaped = raw[:usable].reshape(-1, step)
+                mins = np.min(reshaped, axis=1)
+                maxs = np.max(reshaped, axis=1)
+                samples = np.empty(mins.size * 2, dtype=np.float32)
+                samples[0::2] = mins
+                samples[1::2] = maxs
+            else:
+                samples = raw.astype(np.float32, copy=False)
+
+            return FocusedTraceSnapshot(
+                channel_index=ch,
+                channel_name=ch_name,
+                sample_rate_hz=sr,
+                samples_uv=samples,
+                duration_s=duration_s,
+                version=self._trace_version,
+            )
 
     def set_connection_state(self, connected: bool, running: bool) -> None:
         with self._lock:

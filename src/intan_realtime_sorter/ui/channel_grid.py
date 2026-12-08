@@ -1,4 +1,4 @@
-"""右侧上半区：多通道原始 vs 分选对比网格（支持 16/32 通道、分栏/叠加、自适应 Y 轴与 NaN 曲线）。"""
+"""右侧上半区：多通道原始 vs 分选对比网格（TDT 黑底霓虹、默认隐藏未分选杂波、支持 16/32 通道）。"""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from ..core.types import ChannelConfig
 from .state import MAX_DISPLAY_UNITS, UIStateStore, build_nan_joined_curves
 from .theme import (
     ACCENT_PRIMARY,
-    BG_INPUT,
+    BG_PLOT,
     RAW_SPIKE_RGBA,
     TEXT_MUTED,
     UNSORTED_NOISE_RGBA,
@@ -32,19 +32,22 @@ MAX_RENDER_WAVEFORMS = 48
 
 
 class ChannelTileWidget(QFrame):
-    """单个通道实时分选对比小窗（原始叠加 vs 分选单元彩色波形与粗线模板）。"""
+    """单个通道实时分选对比小窗（支持原始 vs Sort 分栏、TDT 单格、同框叠加与点击聚焦）。"""
 
+    clicked = Signal(int)
     doubleClicked = Signal(int)
 
     def __init__(self, channel_index: int = 0, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ChannelTile")
+        self.setProperty("selected", False)
         self._channel_index = channel_index
         self._channel_name = f"Ch-{channel_index:03d}"
-        self._display_mode = "split"  # "split" | "overlay"
+        self._display_mode = "split"  # "split" | "tdt" | "overlay"
         self._threshold_uv = -50.0
         self._y_scale: str | float = "auto"
         self._auto_y_bounds: tuple[float, float] | None = None
+        self._show_unsorted_in_sort = False
         self._last_version = -1
         self._last_rate_text = ""
         self._last_unit_count = -1
@@ -70,11 +73,11 @@ class ChannelTileWidget(QFrame):
         return float(y_rng[0]), float(y_rng[1])
 
     def _setup_ui(self) -> None:
-        self.setMinimumHeight(140)
+        self.setMinimumHeight(138)
         self.setMinimumWidth(195)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 5, 6, 5)
-        layout.setSpacing(3)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(2)
 
         header = QHBoxLayout()
         header.setSpacing(6)
@@ -93,7 +96,7 @@ class ChannelTileWidget(QFrame):
         layout.addLayout(header)
 
         self._graphics = pg.GraphicsLayoutWidget()
-        self._graphics.setBackground(BG_INPUT)
+        self._graphics.setBackground(BG_PLOT)
         self._graphics.ci.setContentsMargins(2, 2, 2, 2)
         self._graphics.ci.setSpacing(4)
         self._graphics.viewport().installEventFilter(self)
@@ -123,7 +126,7 @@ class ChannelTileWidget(QFrame):
         self.overlay_raw_curve.setVisible(False)
         self.overlay_raw_curve.setZValue(1)
 
-        # 未分选/离群噪声（unit_id == 0）
+        # 未分选/离群噪声（unit_id == 0，默认隐藏以突出干净的 Sort 结果）
         self.unsorted_curve = self.sorted_plot.plot(
             pen=pg.mkPen(UNSORTED_NOISE_RGBA, width=1.0),
             connect="finite",
@@ -135,14 +138,14 @@ class ChannelTileWidget(QFrame):
         self.template_curves: dict[int, pg.PlotDataItem] = {}
         for uid in range(1, MAX_DISPLAY_UNITS + 1):
             w_curve = self.sorted_plot.plot(
-                pen=pg.mkPen(get_unit_color_rgba(uid, 130), width=1.0),
+                pen=pg.mkPen(get_unit_color_rgba(uid, 165), width=1.0),
                 connect="finite",
             )
             w_curve.setZValue(3 + uid)
             self.unit_curves[uid] = w_curve
 
             t_curve = self.sorted_plot.plot(
-                pen=pg.mkPen(get_unit_color_rgba(uid, 255), width=2.6),
+                pen=pg.mkPen("#FFFFFF", width=2.0),
             )
             t_curve.setZValue(20 + uid)
             self.template_curves[uid] = t_curve
@@ -153,8 +156,16 @@ class ChannelTileWidget(QFrame):
             pen=pg.mkPen("#F59E0B", width=1.0, style=Qt.PenStyle.DashLine),
         )
         self.sorted_plot.addItem(self.sorted_thr_line)
-        self._apply_y_range(-100.0, 80.0)
 
+        self._empty_sort_text = pg.TextItem(
+            text="待校准",
+            color=TEXT_MUTED,
+            anchor=(0.5, 0.5),
+        )
+        self._empty_sort_text.setPos(1.0, 0.0)
+        self.sorted_plot.addItem(self._empty_sort_text)
+
+        self._apply_y_range(-100.0, 80.0)
         layout.addWidget(self._graphics, stretch=1)
 
     @staticmethod
@@ -183,11 +194,25 @@ class ChannelTileWidget(QFrame):
         curve.setData(x, y, **kw)
         self._curve_nonempty[key] = True
 
+    def set_selected(self, selected: bool) -> None:
+        flag = bool(selected)
+        if bool(self.property("selected")) != flag:
+            self.setProperty("selected", flag)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self._graphics.viewport() and event.type() == QEvent.Type.MouseButtonDblClick:
-            self.doubleClicked.emit(self._channel_index)
-            return True
+        if watched is self._graphics.viewport():
+            if event.type() == QEvent.Type.MouseButtonPress:
+                self.clicked.emit(self._channel_index)
+            elif event.type() == QEvent.Type.MouseButtonDblClick:
+                self.doubleClicked.emit(self._channel_index)
+                return True
         return super().eventFilter(watched, event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        self.clicked.emit(self._channel_index)
+        super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 虚函数命名
         self.doubleClicked.emit(self._channel_index)
@@ -203,7 +228,7 @@ class ChannelTileWidget(QFrame):
             self.title_label.setText(f"{channel_name} (Ch {channel_index})")
 
     def set_display_mode(self, mode: str) -> None:
-        if mode not in ("split", "overlay"):
+        if mode not in ("split", "tdt", "overlay"):
             raise ValueError(f"不支持的显示模式：{mode}")
         if self._display_mode == mode:
             return
@@ -212,11 +237,21 @@ class ChannelTileWidget(QFrame):
             self.raw_plot.setVisible(True)
             self.overlay_raw_curve.setVisible(False)
             self.sorted_plot.setTitle("Sort", color=TEXT_MUTED, size="9pt")
+        elif mode == "tdt":
+            self.raw_plot.setVisible(False)
+            self.overlay_raw_curve.setVisible(False)
+            self.sorted_plot.setTitle("TDT Sort", color=TEXT_MUTED, size="9pt")
         else:
             self.raw_plot.setVisible(False)
             self.overlay_raw_curve.setVisible(True)
             self.sorted_plot.setTitle("叠加 (原始+Sort)", color=TEXT_MUTED, size="9pt")
         self._last_version = -1
+
+    def set_show_unsorted_in_sort(self, show: bool) -> None:
+        flag = bool(show)
+        if self._show_unsorted_in_sort != flag:
+            self._show_unsorted_in_sort = flag
+            self._last_version = -1
 
     def set_threshold_uv(self, threshold_uv: float) -> None:
         self._threshold_uv = float(threshold_uv)
@@ -272,6 +307,7 @@ class ChannelTileWidget(QFrame):
             x_max = max(1.0, float(self._x_axis[-1]))
             self.raw_plot.setXRange(0.0, x_max, padding=0.02)
             self.sorted_plot.setXRange(0.0, x_max, padding=0.02)
+            self._empty_sort_text.setPos(x_max * 0.5, 0.0)
         return self._x_axis
 
     def refresh_header_only(self, state: UIStateStore, rate_hz: float) -> int:
@@ -316,34 +352,43 @@ class ChannelTileWidget(QFrame):
                 self._set_curve_data(f"unit_{uid}", curve, [], [])
             for uid, t_curve in self.template_curves.items():
                 self._set_curve_data(f"tpl_{uid}", t_curve, [], [])
+            self._empty_sort_text.setVisible(
+                snap.unit_count == 0 and not self._show_unsorted_in_sort
+            )
             return True
 
         x_axis = self._get_x_axis(sample_len, snap.sample_rate_hz)
         render_raw = snap.raw_waveforms[-MAX_RENDER_WAVEFORMS:]
         self._update_auto_y_range(render_raw)
 
-        # 1. 原始波形曲线（split 模式更新 raw_plot，overlay 模式只更新底层 overlay_raw_curve）
+        # 1. 原始波形曲线（split 模式更新 raw_plot，overlay 模式只更新底层，tdt 模式隐藏）
         raw_x, raw_y = build_nan_joined_curves(render_raw, x_axis)
         if self._display_mode == "split":
             self._set_curve_data("raw", self.raw_curve, raw_x, raw_y, connect="finite")
             self._set_curve_data("overlay_raw", self.overlay_raw_curve, [], [])
-        else:
+        elif self._display_mode == "overlay":
             self._set_curve_data(
                 "overlay_raw", self.overlay_raw_curve, raw_x, raw_y, connect="finite"
             )
-
-        # 2. 未分选/离群片段 (unit_id == 0)
-        unsorted_wfs = snap.unit_waveforms.get(0, [])[-MAX_RENDER_WAVEFORMS:]
-        if self._display_mode == "overlay" and snap.unit_count == 0:
-            self._set_curve_data("unsorted", self.unsorted_curve, [], [])
         else:
+            self._set_curve_data("overlay_raw", self.overlay_raw_curve, [], [])
+
+        # 2. 未分选/离群片段 (unit_id == 0)：仅当显式勾选显示离群时才画入 Sort 图
+        if self._show_unsorted_in_sort and not (
+            self._display_mode == "overlay" and snap.unit_count == 0
+        ):
+            unsorted_wfs = snap.unit_waveforms.get(0, [])[-MAX_RENDER_WAVEFORMS:]
             ux, uy = build_nan_joined_curves(unsorted_wfs, x_axis)
             self._set_curve_data("unsorted", self.unsorted_curve, ux, uy, connect="finite")
+        else:
+            self._set_curve_data("unsorted", self.unsorted_curve, [], [])
 
         # 3. 各分选单元波形曲线
+        has_sorted_traces = False
         for uid, curve in self.unit_curves.items():
             wfs = snap.unit_waveforms.get(uid, [])[-MAX_RENDER_WAVEFORMS:]
             if wfs:
+                has_sorted_traces = True
                 cx, cy = build_nan_joined_curves(wfs, x_axis)
                 self._set_curve_data(f"unit_{uid}", curve, cx, cy, connect="finite")
             else:
@@ -354,15 +399,23 @@ class ChannelTileWidget(QFrame):
         for uid, t_curve in self.template_curves.items():
             tpl = tpl_by_uid.get(uid)
             if tpl is not None and tpl.mean_waveform_uv.shape[0] == sample_len:
+                has_sorted_traces = True
                 self._set_curve_data(f"tpl_{uid}", t_curve, x_axis, tpl.mean_waveform_uv)
             else:
                 self._set_curve_data(f"tpl_{uid}", t_curve, [], [])
+
+        self._empty_sort_text.setVisible(
+            not has_sorted_traces
+            and not self._show_unsorted_in_sort
+            and self._display_mode != "overlay"
+        )
         return True
 
 
 class ChannelComparisonGrid(QScrollArea):
     """管理 16 / 32 个 ChannelTileWidget 的可滚动 4 列对比网格。"""
 
+    channelSelected = Signal(int)
     channelDoubleClicked = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -377,9 +430,11 @@ class ChannelComparisonGrid(QScrollArea):
         self._tiles: list[ChannelTileWidget] = []
         self._channels_meta: list[ChannelConfig] = []
         self._active_channels: list[int] = list(range(16))
+        self._selected_channel: int = 0
         self._display_mode = "split"
         self._threshold_uv = -50.0
         self._y_scale: str | float = "auto"
+        self._show_unsorted_in_sort = False
         self._columns = 4
         self._rr_cursor = 0
 
@@ -407,6 +462,8 @@ class ChannelComparisonGrid(QScrollArea):
             tile.set_display_mode(self._display_mode)
             tile.set_threshold_uv(self._threshold_uv)
             tile.set_y_scale(self._y_scale)
+            tile.set_show_unsorted_in_sort(self._show_unsorted_in_sort)
+            tile.clicked.connect(self._on_tile_clicked)
             tile.doubleClicked.connect(self.channelDoubleClicked.emit)
             self._tiles.append(tile)
 
@@ -414,16 +471,32 @@ class ChannelComparisonGrid(QScrollArea):
             if idx < target:
                 ch_idx = self._active_channels[idx]
                 tile.set_channel(ch_idx, self._channel_name(ch_idx))
+                tile.set_selected(ch_idx == self._selected_channel)
                 tile.setVisible(True)
                 self._grid.addWidget(tile, idx // self._columns, idx % self._columns)
             else:
+                tile.set_selected(False)
                 tile.setVisible(False)
                 self._grid.removeWidget(tile)
+
+    def _on_tile_clicked(self, channel_index: int) -> None:
+        self.set_selected_channel(channel_index)
+        self.channelSelected.emit(channel_index)
+
+    def set_selected_channel(self, channel_index: int) -> None:
+        self._selected_channel = int(channel_index)
+        for tile in self._tiles[: len(self._active_channels)]:
+            tile.set_selected(tile.channel_index == self._selected_channel)
 
     def set_display_mode(self, mode: str) -> None:
         self._display_mode = mode
         for tile in self._tiles:
             tile.set_display_mode(mode)
+
+    def set_show_unsorted_in_sort(self, show: bool) -> None:
+        self._show_unsorted_in_sort = bool(show)
+        for tile in self._tiles:
+            tile.set_show_unsorted_in_sort(self._show_unsorted_in_sort)
 
     def set_threshold_uv(self, threshold_uv: float) -> None:
         self._threshold_uv = float(threshold_uv)
