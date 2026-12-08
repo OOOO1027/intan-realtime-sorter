@@ -49,6 +49,7 @@ class HeatmapOverviewPanel(QFrame):
     """全局实时发放率热图（自适应通道数）与智能通道筛选栏。"""
 
     channelsSelected = Signal(list)
+    channelClicked = Signal(int)
     topNRequested = Signal(int)
     sortedOnlyRequested = Signal()
     resetChannelsRequested = Signal()
@@ -333,6 +334,8 @@ class HeatmapOverviewPanel(QFrame):
             f"已选热图区块：{selected[0]}–{selected[-1]}（共 {len(selected)} 通道）"
         )
         self.channelsSelected.emit(selected)
+        if ch in selected:
+            self.channelClicked.emit(ch)
 
     def _on_mouse_moved(self, scene_pos) -> None:
         ch = self._channel_from_scene_pos(scene_pos)

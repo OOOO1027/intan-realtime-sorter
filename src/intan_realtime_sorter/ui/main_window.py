@@ -105,9 +105,12 @@ class MainWindow(QMainWindow):
         self._last_heatmap_t: float = 0.0
         self._last_heatmap_active: tuple[int, ...] = ()
         self._last_hidden_tab_t: float = 0.0
+        self._last_raster_t: float = 0.0
         self._last_total_units: int = 0
         self._last_calib_style_key: str = ""
         self._last_dropped_warn: bool | None = None
+        self._ui_timer_active: bool = True
+        self._ui_target_interval_ms: float = 30.0
 
         self.setWindowTitle("Intan 1024 通道实时 Spike 分选监控系统")
         self.resize(1360, 840)
@@ -116,12 +119,12 @@ class MainWindow(QMainWindow):
         self._setup_ui(available_sorters, default_source, initial_sorter)
         self._sync_controls_state()
 
-        # 目标 ~33 FPS（30 ms 精确定时器），在 Windows 时钟粒度下仍留足 >=20 FPS 余量
+        # 非堆叠单次重装精准定时器（目标 ~33 FPS），避免 Windows 事件循环回调堆积
         self._ui_timer = QTimer(self)
+        self._ui_timer.setSingleShot(True)
         self._ui_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._ui_timer.setInterval(30)
-        self._ui_timer.timeout.connect(self._on_ui_tick)
-        self._ui_timer.start()
+        self._ui_timer.timeout.connect(self._on_timer_timeout)
+        self._ui_timer.start(int(self._ui_target_interval_ms))
 
         if auto_connect:
             self.connect_source()
@@ -241,7 +244,7 @@ class MainWindow(QMainWindow):
         self.artifact_reject_check = QCheckBox("抑制同步伪迹")
         self.artifact_reject_check.setChecked(True)
         self.artifact_reject_check.setToolTip(
-            "默认开启：屏蔽 ±0.3 ms 内跨越 ≥60% 观测通道（至少 8 通道）的同步电刺激/共模伪迹"
+            "默认开启：屏蔽 ±0.3 ms 内跨越 ≥50% 观测通道（至少 8 通道）的同步电刺激/共模伪迹"
         )
         self.artifact_reject_check.toggled.connect(self._on_artifact_rejection_toggled)
         row2.addWidget(self.artifact_reject_check)
@@ -285,6 +288,7 @@ class MainWindow(QMainWindow):
         self.heatmap_panel.set_channels_metadata(self._state.channels)
         self.heatmap_panel.set_grid_size(self._grid_size)
         self.heatmap_panel.channelsSelected.connect(self._apply_active_channels)
+        self.heatmap_panel.channelClicked.connect(self._select_focused_channel)
         self.heatmap_panel.topNRequested.connect(self._on_top_n_requested)
         self.heatmap_panel.sortedOnlyRequested.connect(self._on_sorted_only_requested)
         self.heatmap_panel.resetChannelsRequested.connect(self._on_reset_channels_requested)
@@ -449,7 +453,7 @@ class MainWindow(QMainWindow):
     def _on_artifact_rejection_toggled(self, checked: bool) -> None:
         self._worker.set_artifact_rejection(checked)
         hint = (
-            "已开启跨通道同步伪迹屏蔽（±0.3 ms / ≥60% 通道）"
+            "已开启跨通道同步伪迹屏蔽（±0.3 ms / ≥50% 通道）"
             if checked
             else "已关闭跨通道同步伪迹屏蔽"
         )
@@ -460,6 +464,7 @@ class MainWindow(QMainWindow):
         if current is self.snaps_panel:
             self.snaps_panel.refresh_from_state(self._state, self._state.get_firing_rates())
         elif current is self.raster_panel:
+            self._last_raster_t = time.perf_counter()
             self.raster_panel.refresh_from_state(self._state, self._state.get_active_channels())
 
     def _on_y_scale_changed(self) -> None:
@@ -587,6 +592,14 @@ class MainWindow(QMainWindow):
         self.acquire_btn.setText("停止采集" if running else "开始采集")
         self.calibrate_btn.setEnabled(connected and running and not status.calibrating)
 
+    def _on_timer_timeout(self) -> None:
+        t0 = time.perf_counter()
+        self._on_ui_tick()
+        if self._ui_timer_active:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            delay_ms = max(4, int(round(self._ui_target_interval_ms - elapsed_ms)))
+            self._ui_timer.start(delay_ms)
+
     def _on_ui_tick(self) -> None:
         now = time.perf_counter()
         if self._last_tick_t is not None:
@@ -603,15 +616,20 @@ class MainWindow(QMainWindow):
         active_tuple = tuple(active)
         unit_counts = self._state.get_channel_unit_counts()
 
-        if active_tuple != self._last_heatmap_active or (now - self._last_heatmap_t) >= 0.10:
+        active_changed = active_tuple != self._last_heatmap_active
+        if active_changed or (now - self._last_heatmap_t) >= 0.10:
             self.heatmap_panel.update_heatmap(rates, active, unit_counts)
             self._last_heatmap_t = now
             self._last_heatmap_active = active_tuple
+            if active_changed:
+                self._last_raster_t = 0.0
 
         status = self._state.get_status_snapshot()
+        self.channel_grid.set_calibrated(status.is_calibrated)
         if status.total_unit_count != self._last_total_units:
             self._last_total_units = status.total_unit_count
             self._last_hidden_tab_t = 0.0
+            self._last_raster_t = 0.0
 
         self.channel_grid.refresh_from_state(self._state, rates, unit_counts=unit_counts)
         current_tab = self.bottom_tabs.currentWidget()
@@ -620,7 +638,10 @@ class MainWindow(QMainWindow):
             self._last_hidden_tab_t = now
         if current_tab is self.snaps_panel or refresh_hidden:
             self.snaps_panel.refresh_from_state(self._state, rates)
-        if current_tab is self.raster_panel or refresh_hidden:
+        if (current_tab is self.raster_panel and (now - self._last_raster_t) >= 0.10) or (
+            current_tab is not self.raster_panel and refresh_hidden
+        ):
+            self._last_raster_t = now
             self.raster_panel.refresh_from_state(self._state, active)
         if self._detail_dialogs:
             self._refresh_open_dialogs()
@@ -683,6 +704,7 @@ class MainWindow(QMainWindow):
         return status.calib_message
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._ui_timer_active = False
         self._ui_timer.stop()
         for dlg in list(self._detail_dialogs.values()):
             dlg.close()
