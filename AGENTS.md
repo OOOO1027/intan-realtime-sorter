@@ -21,10 +21,11 @@
 
 开发时请严格在各自负责的目录内修改；如需跨模块调整，请先在 PR 中说明。
 
-## 2. 冻结的数据契约
+## 2. 冻结的数据与插件契约
 
-- **严禁私自修改** `src/intan_realtime_sorter/core/types.py` 中的 dataclass 字段名、单位（`µV`）、数组形状（`WaveformBlock` 为 `(C, T)`，`SpikeSnippet` 为 `(W,)`）和数据类型（`np.int32`、`np.float32`）。
-- 未经 `@OOOO1027` 评审确认，**严禁修改** `src/intan_realtime_sorter/io/base.py`（`BaseDataSource`）的方法签名、参数或返回值类型。
+- **严禁私自修改** `src/intan_realtime_sorter/core/types.py` 中的 dataclass 字段名、单位（`µV`）、数组形状（`WaveformBlock` 为 `(C, T)`，`SpikeSnippet` 为 `(W,)`，`ProbeGeometry` 为 `(N, 2)`）和数据类型（`np.int32`、`np.float32`）。
+- 未经 `@OOOO1027` 评审确认，**严禁修改** `src/intan_realtime_sorter/io/base.py`（`BaseDataSource`）和 `src/intan_realtime_sorter/sorting/base.py`（`BaseSpikeSorter`）的方法签名、参数或返回值类型。
+- 新增分选算法必须通过 `sorting/registry.py` 中的 `@register_sorter` 注册，禁止绕过 `BaseSpikeSorter` 在 `ui/` 或 `app.py` 中硬编码算法细节。
 
 ## 3. 实时线程与 TCP 通信安全红线
 

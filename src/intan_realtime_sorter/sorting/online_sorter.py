@@ -1,14 +1,17 @@
-"""两阶段在线 Spike 分选：短时校准（PCA+GMM）+ 毫秒级向量化模板匹配。"""
+"""两阶段在线 Spike 分选实现与内置可插拔分选器。"""
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Sequence
 
 import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 
-from ..core.types import SpikeSnippet, UnitTemplate, WaveformBlock
+from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
+from .base import BaseSpikeSorter
+from .registry import register_sorter
 
 
 def detect_spikes_in_block(
@@ -79,12 +82,18 @@ def compute_isi_violation_rate(
 class ChannelOnlineSorter:
     """单通道两阶段分选器：校准阶段用 PCA + BIC 自动选簇 GMM，在线阶段用向量化距离匹配。"""
 
-    def __init__(self, channel_index: int, n_components: int = 3) -> None:
+    def __init__(
+        self,
+        channel_index: int,
+        n_components: int = 3,
+        sample_rate_hz: float = 30000.0,
+    ) -> None:
         self.channel_index = channel_index
         self.n_components = n_components
+        self.sample_rate_hz = sample_rate_hz
         self._pca: PCA | None = None
         self._templates: list[UnitTemplate] = []
-        self._pca_centers: np.ndarray | None = None  # 形状: (K, D)
+        self._feature_centers: np.ndarray | None = None  # 形状: (K, D)
         self._max_distances: np.ndarray | None = None  # 形状: (K,)
         self._unit_ids: np.ndarray | None = None  # 形状: (K,)
 
@@ -141,28 +150,36 @@ class ChannelOnlineSorter:
         max_dists: list[float] = []
         unit_ids: list[int] = []
 
-        ts_span = max(s.timestamp for s in snippets) - min(s.timestamp for s in snippets)
-        duration_s = max(1e-3, float(ts_span) / 30000.0)
+        all_ts = np.asarray([s.timestamp for s in snippets], dtype=np.int64)
+        ts_span = int(np.max(all_ts) - np.min(all_ts))
+        duration_s = max(1e-3, float(ts_span) / self.sample_rate_hz)
 
         for new_uid, raw_lbl in enumerate(unique_labels, start=1):
             mask = labels == raw_lbl
             cluster_wfs = waveforms[mask]
             cluster_proj = projected[mask]
+            cluster_ts = all_ts[mask]
             center = np.mean(cluster_proj, axis=0).astype(np.float32)
             dists = np.linalg.norm(cluster_proj - center, axis=1)
             dist_mean = float(np.mean(dists))
             dist_std = float(np.std(dists))
             max_dist = max(dist_mean + 3.5 * dist_std, 25.0)
             mean_wf = np.mean(cluster_wfs, axis=0).astype(np.float32)
+            isi_viol = compute_isi_violation_rate(cluster_ts, self.sample_rate_hz)
 
             templates.append(
                 UnitTemplate(
                     channel_index=self.channel_index,
                     unit_id=new_uid,
                     mean_waveform_uv=mean_wf,
-                    pca_center=center,
+                    feature_center=center,
                     max_distance=max_dist,
                     firing_rate_hz=float(np.sum(mask)) / duration_s,
+                    extra={
+                        "algorithm": "pca_gmm_online",
+                        "n_calib_spikes": int(np.sum(mask)),
+                        "isi_violation_rate": isi_viol,
+                    },
                 )
             )
             centers.append(center)
@@ -171,13 +188,13 @@ class ChannelOnlineSorter:
 
         self._pca = pca
         self._templates = templates
-        self._pca_centers = np.vstack(centers).astype(np.float32)
+        self._feature_centers = np.vstack(centers).astype(np.float32)
         self._max_distances = np.asarray(max_dists, dtype=np.float32)
         self._unit_ids = np.asarray(unit_ids, dtype=np.int32)
         return self.templates
 
     def predict_batch(self, snippets: Sequence[SpikeSnippet]) -> list[SpikeSnippet]:
-        """使用向量化 PCA 投影与模板最近邻距离，批量打上 unit_id 标签。"""
+        """使用向量化 PCA 投影与模板最近邻距离，批量打上 unit_id 与通用特征坐标。"""
         if not snippets:
             return []
         if not self.is_calibrated:
@@ -187,20 +204,21 @@ class ChannelOnlineSorter:
                     channel_index=s.channel_index,
                     waveform_uv=s.waveform_uv,
                     unit_id=0,
+                    feature_coords=s.feature_coords,
                 )
                 for s in snippets
             ]
 
         assert self._pca is not None
-        assert self._pca_centers is not None
+        assert self._feature_centers is not None
         assert self._max_distances is not None
         assert self._unit_ids is not None
 
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
         projected = self._pca.transform(waveforms).astype(np.float32)  # (N, D)
-        # 计算每个片段到所有已校准单元中心的欧氏距离 -> (N, K)
+        # 计算每个片段到所有已校准单元特征中心的欧氏距离 -> (N, K)
         dists = np.linalg.norm(
-            projected[:, None, :] - self._pca_centers[None, :, :],
+            projected[:, None, :] - self._feature_centers[None, :, :],
             axis=2,
         )
         nearest_idx = np.argmin(dists, axis=1)
@@ -216,6 +234,159 @@ class ChannelOnlineSorter:
                     channel_index=snippet.channel_index,
                     waveform_uv=snippet.waveform_uv,
                     unit_id=uid,
+                    feature_coords=projected[idx].astype(np.float32, copy=True),
                 )
             )
         return assigned
+
+
+@register_sorter
+class PCAGMMOnlineSorter(BaseSpikeSorter):
+    """内置默认分选器：按通道独立运行的两阶段 PCA + GMM 在线分选插件。"""
+
+    name = "pca_gmm_online"
+    display_name = "两阶段在线分选 (PCA + GMM)"
+    supports_multichannel = False
+
+    def __init__(
+        self,
+        n_components: int = 3,
+        max_units_per_channel: int = 4,
+        min_calib_spikes: int = 12,
+    ) -> None:
+        self._n_components = n_components
+        self._max_units_per_channel = max_units_per_channel
+        self._min_calib_spikes = min_calib_spikes
+        self._sample_rate_hz: float = 30000.0
+        self._thresholds_uv: dict[int, float] | float = -50.0
+        self._probe_geometry: ProbeGeometry | None = None
+        self._sorters: dict[int, ChannelOnlineSorter] = {}
+
+    @property
+    def is_calibrated(self) -> bool:
+        return any(sorter.is_calibrated for sorter in self._sorters.values())
+
+    def configure(
+        self,
+        sample_rate_hz: float,
+        thresholds_uv: dict[int, float] | float = -50.0,
+        probe_geometry: ProbeGeometry | None = None,
+    ) -> None:
+        self._sample_rate_hz = float(sample_rate_hz)
+        self._thresholds_uv = (
+            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+        )
+        if probe_geometry is not None:
+            probe_geometry.validate()
+        self._probe_geometry = probe_geometry
+
+    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
+        if isinstance(self._thresholds_uv, float):
+            default_thr = self._thresholds_uv
+            self._thresholds_uv = defaultdict(lambda: default_thr)
+        self._thresholds_uv[channel_index] = float(threshold_uv)
+
+    def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
+        per_ch: dict[int, list[SpikeSnippet]] = defaultdict(list)
+        for block in blocks:
+            for snip in detect_spikes_in_block(block, thresholds_uv=self._thresholds_uv):
+                per_ch[snip.channel_index].append(snip)
+
+        self._sorters.clear()
+        all_templates: list[UnitTemplate] = []
+        for ch_idx, snips in sorted(per_ch.items()):
+            if len(snips) >= self._min_calib_spikes:
+                ch_sorter = ChannelOnlineSorter(
+                    channel_index=ch_idx,
+                    n_components=self._n_components,
+                    sample_rate_hz=self._sample_rate_hz,
+                )
+                templates = ch_sorter.fit_calibration(
+                    snips,
+                    max_units=self._max_units_per_channel,
+                    min_spikes=self._min_calib_spikes,
+                )
+                self._sorters[ch_idx] = ch_sorter
+                all_templates.extend(templates)
+        return all_templates
+
+    def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
+        raw_snippets = detect_spikes_in_block(block, thresholds_uv=self._thresholds_uv)
+        if not raw_snippets:
+            return []
+
+        per_ch: dict[int, list[SpikeSnippet]] = defaultdict(list)
+        for snip in raw_snippets:
+            per_ch[snip.channel_index].append(snip)
+
+        results: list[SpikeSnippet] = []
+        for ch_idx, snips in per_ch.items():
+            ch_sorter = self._sorters.get(ch_idx)
+            if ch_sorter is not None and ch_sorter.is_calibrated:
+                results.extend(ch_sorter.predict_batch(snips))
+            else:
+                results.extend(snips)
+        results.sort(key=lambda s: (s.timestamp, s.channel_index))
+        return results
+
+    def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
+        if channel_index is not None:
+            sorter = self._sorters.get(channel_index)
+            return sorter.templates if sorter is not None else []
+        templates: list[UnitTemplate] = []
+        for ch_idx in sorted(self._sorters):
+            templates.extend(self._sorters[ch_idx].templates)
+        return templates
+
+    def reset(self) -> None:
+        self._sorters.clear()
+
+
+@register_sorter
+class ThresholdOnlySorter(BaseSpikeSorter):
+    """基线对比插件：仅做负向阈值检波，不做聚类分选（所有 Spike 保留 unit_id=0）。"""
+
+    name = "threshold_only"
+    display_name = "仅阈值检波（不分选基线）"
+    supports_multichannel = False
+
+    def __init__(self) -> None:
+        self._sample_rate_hz: float = 30000.0
+        self._thresholds_uv: dict[int, float] | float = -50.0
+        self._calibrated = False
+
+    @property
+    def is_calibrated(self) -> bool:
+        return self._calibrated
+
+    def configure(
+        self,
+        sample_rate_hz: float,
+        thresholds_uv: dict[int, float] | float = -50.0,
+        probe_geometry: ProbeGeometry | None = None,
+    ) -> None:
+        self._sample_rate_hz = float(sample_rate_hz)
+        self._thresholds_uv = (
+            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+        )
+        if probe_geometry is not None:
+            probe_geometry.validate()
+
+    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
+        if isinstance(self._thresholds_uv, float):
+            default_thr = self._thresholds_uv
+            self._thresholds_uv = defaultdict(lambda: default_thr)
+        self._thresholds_uv[channel_index] = float(threshold_uv)
+
+    def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
+        self._calibrated = True
+        return []
+
+    def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
+        return detect_spikes_in_block(block, thresholds_uv=self._thresholds_uv)
+
+    def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
+        return []
+
+    def reset(self) -> None:
+        self._calibrated = False

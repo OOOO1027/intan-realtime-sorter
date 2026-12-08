@@ -4,6 +4,7 @@ from .ring_buffer import BoundedRingBuffer
 from .types import (
     AcquisitionMetadata,
     ChannelConfig,
+    ProbeGeometry,
     SpikeEvent,
     SpikeSnippet,
     UnitTemplate,
@@ -14,6 +15,7 @@ __all__ = [
     "AcquisitionMetadata",
     "BoundedRingBuffer",
     "ChannelConfig",
+    "ProbeGeometry",
     "SpikeEvent",
     "SpikeSnippet",
     "UnitTemplate",

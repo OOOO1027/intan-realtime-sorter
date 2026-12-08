@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from intan_realtime_sorter.core.ring_buffer import BoundedRingBuffer
-from intan_realtime_sorter.core.types import SpikeSnippet, WaveformBlock
+from intan_realtime_sorter.core.types import ProbeGeometry, SpikeSnippet, WaveformBlock
 from intan_realtime_sorter.io.base import BaseDataSource
 from intan_realtime_sorter.io.mock_source import MockDataSource
 from intan_realtime_sorter.io.rhx_client import (
@@ -31,7 +31,7 @@ def test_ring_buffer_eviction_and_fifo_order() -> None:
     assert buf.size == 0
 
 
-def test_waveform_block_and_snippet_validation() -> None:
+def test_waveform_block_snippet_and_probe_geometry_validation() -> None:
     valid_block = WaveformBlock(
         timestamp_start=0,
         sample_rate_hz=30000.0,
@@ -58,6 +58,14 @@ def test_waveform_block_and_snippet_validation() -> None:
     with pytest.raises(ValueError):
         bad_shape_block.validate()
 
+    good_snippet = SpikeSnippet(
+        timestamp=10,
+        channel_index=0,
+        waveform_uv=np.zeros(60, dtype=np.float32),
+        feature_coords=np.array([1.2, -0.5], dtype=np.float32),
+    )
+    good_snippet.validate()
+
     bad_snippet = SpikeSnippet(
         timestamp=10,
         channel_index=0,
@@ -65,6 +73,29 @@ def test_waveform_block_and_snippet_validation() -> None:
     )
     with pytest.raises(ValueError):
         bad_snippet.validate()
+
+    bad_feat_snippet = SpikeSnippet(
+        timestamp=10,
+        channel_index=0,
+        waveform_uv=np.zeros(60, dtype=np.float32),
+        feature_coords=np.array([1.2, -0.5], dtype=np.float64),
+    )
+    with pytest.raises(ValueError):
+        bad_feat_snippet.validate()
+
+    geom = ProbeGeometry(
+        channel_indices=np.array([0, 1], dtype=np.int32),
+        positions_um=np.array([[0.0, 0.0], [20.0, 25.0]], dtype=np.float32),
+        group_ids=np.array([0, 0], dtype=np.int32),
+    )
+    geom.validate()
+
+    bad_geom = ProbeGeometry(
+        channel_indices=np.array([0, 1], dtype=np.int32),
+        positions_um=np.array([[0.0, 0.0]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError):
+        bad_geom.validate()
 
 
 def test_rhx_client_helpers_and_interface() -> None:
@@ -106,15 +137,14 @@ def test_mock_source_contract_and_channel_switching() -> None:
             blk.validate()
             assert list(blk.channel_indices) == [0, 1, 2, 3]
 
-        # 验证运行中动态切换当前观察通道子集
-        source.set_active_waveform_channels([32, 33, 34, 35])
-        # 先排空切换前遗留的缓冲块
+        # 验证运行中动态切换当前观察通道子集（含跨区域不连续通道）
+        source.set_active_waveform_channels([5, 33, 142, 892])
         time.sleep(0.03)
         source.poll_waveform_blocks(max_blocks=256)
         time.sleep(0.05)
         new_blocks = source.poll_waveform_blocks(max_blocks=16)
         assert len(new_blocks) > 0
-        assert list(new_blocks[-1].channel_indices) == [32, 33, 34, 35]
+        assert list(new_blocks[-1].channel_indices) == [5, 33, 142, 892]
     finally:
         source.disconnect()
         assert source.is_connected() is False
