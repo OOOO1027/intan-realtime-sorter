@@ -584,3 +584,71 @@ def test_hybrid_sorter_low_snr_20khz_real_like_recall_and_artifact_rejection() -
     )
     art_out = sorter.process_block(art_blk)
     assert len(art_out) == 1 and art_out[0].unit_id == 0
+
+
+def test_coincident_artifact_rejection_blocks_r08_style_stim_and_preserves_neural_units() -> None:
+    """验证 32 通道同步刺激伪迹拦截，且独立神经单元与 threshold_only 不受影响。"""
+    rng = np.random.default_rng(88)
+    t1, t2 = _build_synthetic_templates(rng)
+    t_ax = np.arange(60, dtype=np.float32) - 20.0
+    stim_wf = (
+        110.0 * np.exp(-0.5 * ((t_ax + 3.0) / 1.5) ** 2)
+        - 85.0 * np.exp(-0.5 * (t_ax / 1.5) ** 2)
+    ).astype(np.float32)
+
+    num_ch = 32
+    ch_indices = np.arange(num_ch, dtype=np.int32)
+    blocks: list[WaveformBlock] = []
+    for idx in range(90):
+        samples = rng.normal(0.0, 6.0, size=(num_ch, 128)).astype(np.float32)
+        # 通道 0 和 通道 4 注入互相错开时刻的真实神经元 Spike
+        if idx % 2 == 0:
+            samples[0, 10:70] += t1
+        else:
+            samples[4, 45:105] += t2
+        # 每 3 块注入一次跨越 26/32 通道的同步刺激伪迹（微小通道间抖动 ±2 样本）
+        if idx % 3 == 0:
+            for row in range(6, num_ch):
+                shift = row % 3
+                samples[row, 35 + shift : 95 + shift] += stim_wf
+        blocks.append(
+            WaveformBlock(
+                timestamp_start=idx * 128,
+                sample_rate_hz=30000.0,
+                channel_indices=ch_indices.copy(),
+                samples_uv=samples,
+            )
+        )
+
+    calib_blocks = blocks[:60]
+    online_blocks = blocks[60:]
+
+    for name in ("pca_gmm_online", "spatial_pca_gmm", "spikeinterface_hybrid"):
+        sorter = create_sorter(name)
+        sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+        templates = sorter.calibrate(calib_blocks)
+        assert sorter.is_calibrated
+        # 真实单元通道 0/4 保留单元模板，纯同步刺激通道（6..31）不应建出伪迹模板
+        assert any(t.channel_index in (0, 4) for t in templates)
+        assert not any(t.channel_index >= 6 for t in templates), (
+            f"{name} 仍在纯伪迹通道上建出了模板：{templates}"
+        )
+
+        online_out: list[SpikeSnippet] = []
+        for blk in online_blocks:
+            online_out.extend(sorter.process_block(blk))
+        assert sorter.suppressed_artifact_count > 0
+        assert not any(s.channel_index >= 6 and s.unit_id > 0 for s in online_out)
+
+        # 关闭同步伪迹抑制后，同一组纯刺激通道会检出并分类伪迹
+        sorter.set_coincident_artifact_rejection(False)
+        off_out: list[SpikeSnippet] = []
+        for blk in online_blocks:
+            off_out.extend(sorter.process_block(blk))
+        assert any(s.channel_index >= 6 for s in off_out)
+
+    # threshold_only 基线默认关闭伪迹过滤，保持全量原始过阈输出
+    baseline = create_sorter("threshold_only")
+    baseline.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+    base_out = baseline.process_block(blocks[60])
+    assert any(s.channel_index >= 6 for s in base_out)

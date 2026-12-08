@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
@@ -46,9 +48,12 @@ class TDTSnapsWorkbench(QFrame):
         self._last_trace_version = -1
         self._last_channel_version = -1
         self._last_rate_text = ""
+        self._auto_y_updates = 0
+        self._last_auto_y_t = 0.0
         self._x_cache_len = 0
         self._x_cache_sr = 0.0
         self._x_axis = np.empty(0, dtype=np.float32)
+        self._curve_nonempty: dict[str, bool] = {}
 
         self._setup_ui()
 
@@ -282,6 +287,8 @@ class TDTSnapsWorkbench(QFrame):
         if ch != self._channel_index:
             self._channel_index = ch
             self._auto_y_bounds = None
+            self._auto_y_updates = 0
+            self._last_auto_y_t = 0.0
             self._last_trace_version = -1
             self._last_channel_version = -1
 
@@ -295,6 +302,8 @@ class TDTSnapsWorkbench(QFrame):
     def set_y_scale(self, y_scale: str | float) -> None:
         self._y_scale = y_scale
         self._auto_y_bounds = None
+        self._auto_y_updates = 0
+        self._last_auto_y_t = 0.0
         if y_scale == "classic":
             self._apply_y_range(-260.0, 140.0)
         elif isinstance(y_scale, (int, float)):
@@ -316,9 +325,31 @@ class TDTSnapsWorkbench(QFrame):
         trace_bound = max(abs(y_min), abs(y_max), 80.0)
         self.trace_plot.setYRange(-trace_bound, trace_bound, padding=0.05)
 
+    def _set_curve_data(
+        self,
+        key: str,
+        curve: pg.PlotDataItem,
+        x: np.ndarray | list,
+        y: np.ndarray | list,
+        **kw,
+    ) -> None:
+        is_empty = len(x) == 0
+        if is_empty:
+            if self._curve_nonempty.get(key, False):
+                curve.setData([], [])
+                self._curve_nonempty[key] = False
+            return
+        curve.setData(x, y, **kw)
+        self._curve_nonempty[key] = True
+
     def _update_auto_y_range(self, waveforms: list[np.ndarray]) -> None:
         if self._y_scale != "auto" or not waveforms:
             return
+        now = time.monotonic()
+        if self._auto_y_updates >= 3 and (now - self._last_auto_y_t) < 0.5:
+            return
+        self._auto_y_updates += 1
+        self._last_auto_y_t = now
         mat = np.vstack(waveforms)
         neg_p = max(60.0, float(-np.percentile(mat, 2)) * 1.25, abs(self._threshold_uv) * 1.35)
         pos_p = max(45.0, float(np.percentile(mat, 98)) * 1.35)
@@ -373,17 +404,22 @@ class TDTSnapsWorkbench(QFrame):
                 self.trace_curve.setData([], [])
 
         rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
-        snap = state.get_channel_snapshot(ch)
-        detail = state.get_channel_detail_snapshot(ch)
+        version, unit_count = state.get_channel_version_and_unit_count(ch)
+        ch_name = state.get_channel_name(ch)
 
         info_text = (
-            f"当前聚焦：{detail.channel_name} (Ch {ch}) | "
-            f"发放率 {rate:.1f} Hz | 已分选 {snap.unit_count} 单元"
+            f"当前聚焦：{ch_name} (Ch {ch}) | "
+            f"发放率 {rate:.1f} Hz | 已分选 {unit_count} 单元"
         )
         if info_text != self._last_rate_text:
             self._last_rate_text = info_text
             self._info_label.setText(info_text)
 
+        if version == self._last_channel_version:
+            return
+
+        snap = state.get_channel_snapshot(ch)
+        detail = state.get_channel_detail_snapshot(ch)
         if snap.version == self._last_channel_version:
             return
         self._last_channel_version = snap.version
@@ -395,13 +431,13 @@ class TDTSnapsWorkbench(QFrame):
             sample_len = snap.templates[0].mean_waveform_uv.shape[0]
 
         if sample_len <= 0:
-            self.zoom_unsorted_curve.setData([], [])
+            self._set_curve_data("zoom_unsorted", self.zoom_unsorted_curve, [], [])
             for uid in range(1, MAX_SNAP_UNITS + 1):
-                self.zoom_unit_curves[uid].setData([], [])
-                self.zoom_tpl_curves[uid].setData([], [])
+                self._set_curve_data(f"zoom_u{uid}", self.zoom_unit_curves[uid], [], [])
+                self._set_curve_data(f"zoom_t{uid}", self.zoom_tpl_curves[uid], [], [])
             for uid in range(0, MAX_SNAP_UNITS + 1):
-                self.snap_wave_curves[uid].setData([], [])
-                self.snap_tpl_curves[uid].setData([], [])
+                self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
+                self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
                 lbl = "U0 离群" if uid == 0 else f"Unit {uid}"
                 self.snap_headers[uid].setText(f"{lbl} (0)")
         else:
@@ -411,16 +447,20 @@ class TDTSnapsWorkbench(QFrame):
             u0_wfs = snap.unit_waveforms.get(0, [])[-MAX_SNAP_WAVEFORMS:]
             if self._show_unsorted and u0_wfs:
                 ux, uy = build_nan_joined_curves(u0_wfs, x_axis)
-                self.zoom_unsorted_curve.setData(ux, uy, connect="finite")
+                self._set_curve_data(
+                    "zoom_unsorted", self.zoom_unsorted_curve, ux, uy, connect="finite"
+                )
             else:
-                self.zoom_unsorted_curve.setData([], [])
+                self._set_curve_data("zoom_unsorted", self.zoom_unsorted_curve, [], [])
 
             if u0_wfs:
                 s0x, s0y = build_nan_joined_curves(u0_wfs, x_axis)
-                self.snap_wave_curves[0].setData(s0x, s0y, connect="finite")
+                self._set_curve_data(
+                    "snap_u0", self.snap_wave_curves[0], s0x, s0y, connect="finite"
+                )
             else:
-                self.snap_wave_curves[0].setData([], [])
-            self.snap_tpl_curves[0].setData([], [])
+                self._set_curve_data("snap_u0", self.snap_wave_curves[0], [], [])
+            self._set_curve_data("snap_t0", self.snap_tpl_curves[0], [], [])
             self.snap_headers[0].setText(f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})")
 
             tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
@@ -428,19 +468,27 @@ class TDTSnapsWorkbench(QFrame):
                 wfs = snap.unit_waveforms.get(uid, [])[-MAX_SNAP_WAVEFORMS:]
                 if wfs:
                     cx, cy = build_nan_joined_curves(wfs, x_axis)
-                    self.zoom_unit_curves[uid].setData(cx, cy, connect="finite")
-                    self.snap_wave_curves[uid].setData(cx, cy, connect="finite")
+                    self._set_curve_data(
+                        f"zoom_u{uid}", self.zoom_unit_curves[uid], cx, cy, connect="finite"
+                    )
+                    self._set_curve_data(
+                        f"snap_u{uid}", self.snap_wave_curves[uid], cx, cy, connect="finite"
+                    )
                 else:
-                    self.zoom_unit_curves[uid].setData([], [])
-                    self.snap_wave_curves[uid].setData([], [])
+                    self._set_curve_data(f"zoom_u{uid}", self.zoom_unit_curves[uid], [], [])
+                    self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
 
                 tpl = tpl_by_uid.get(uid)
                 if tpl is not None and tpl.mean_waveform_uv.shape[0] == sample_len:
-                    self.zoom_tpl_curves[uid].setData(x_axis, tpl.mean_waveform_uv)
-                    self.snap_tpl_curves[uid].setData(x_axis, tpl.mean_waveform_uv)
+                    self._set_curve_data(
+                        f"zoom_t{uid}", self.zoom_tpl_curves[uid], x_axis, tpl.mean_waveform_uv
+                    )
+                    self._set_curve_data(
+                        f"snap_t{uid}", self.snap_tpl_curves[uid], x_axis, tpl.mean_waveform_uv
+                    )
                 else:
-                    self.zoom_tpl_curves[uid].setData([], [])
-                    self.snap_tpl_curves[uid].setData([], [])
+                    self._set_curve_data(f"zoom_t{uid}", self.zoom_tpl_curves[uid], [], [])
+                    self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
 
                 total_u = len(detail.timestamps_by_unit.get(uid, ()))
                 self.snap_headers[uid].setText(f"Unit {uid} ({total_u})")

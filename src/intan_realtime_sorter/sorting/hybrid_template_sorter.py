@@ -66,6 +66,7 @@ class _ChannelTemplateMatcher:
         self._basis_mean: np.ndarray | None = None
         self._basis_T: np.ndarray | None = None
         self._mean_waveforms: np.ndarray | None = None  # (K, W)
+        self._mean_sq_norms: np.ndarray | None = None  # (K,)
         self._core_norm_waveforms: np.ndarray | None = None  # (K, W_core)
         self._core_start: int = 0
         self._core_end: int = 0
@@ -250,6 +251,7 @@ class _ChannelTemplateMatcher:
         self._basis_mean = b_mean
         self._basis_T = b_T
         self._mean_waveforms = mean_wfs
+        self._mean_sq_norms = np.sum(mean_wfs * mean_wfs, axis=1).astype(np.float32)
         self._core_start = core_start
         self._core_end = core_end
         self._core_norm_waveforms = (core_wfs / core_norms).astype(np.float32)
@@ -266,6 +268,7 @@ class _ChannelTemplateMatcher:
         assert self._basis_mean is not None
         assert self._basis_T is not None
         assert self._mean_waveforms is not None
+        assert self._mean_sq_norms is not None
         assert self._core_norm_waveforms is not None
         assert self._min_cosines is not None
         assert self._max_distances is not None
@@ -274,10 +277,10 @@ class _ChannelTemplateMatcher:
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
         projected = ((waveforms - self._basis_mean) @ self._basis_T).astype(np.float32)
 
-        # 全窗 L2 距离 + 主峰核心窗余弦相似度双门限匹配
-        l2_dists = np.linalg.norm(
-            waveforms[:, None, :] - self._mean_waveforms[None, :, :],
-            axis=2,
+        # 全窗 L2 平方距离（零 3D 分配 BLAS 矩阵乘法）+ 主峰核心窗余弦相似度双门限匹配
+        wf_sq = np.sum(waveforms * waveforms, axis=1, keepdims=True)
+        sq_dists = wf_sq + self._mean_sq_norms[None, :] - 2.0 * (
+            waveforms @ self._mean_waveforms.T
         )
         core_wfs = waveforms[:, self._core_start : self._core_end]
         core_norms = np.maximum(
@@ -285,9 +288,9 @@ class _ChannelTemplateMatcher:
         )
         cos_sims = (core_wfs / core_norms) @ self._core_norm_waveforms.T
 
-        nearest_idx = np.argmin(l2_dists, axis=1)
+        nearest_idx = np.argmin(sq_dists, axis=1)
         row_ids = np.arange(len(snippets))
-        best_l2 = l2_dists[row_ids, nearest_idx]
+        best_l2 = np.sqrt(np.maximum(sq_dists[row_ids, nearest_idx], np.float32(0.0)))
         best_cos = cos_sims[row_ids, nearest_idx]
         accepted = (best_l2 <= self._max_distances[nearest_idx]) & (
             best_cos >= self._min_cosines[nearest_idx]
@@ -332,6 +335,10 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         refractory_ms: float = 1.0,
         use_spikeinterface: bool = True,
         external_calibrator: ExternalCalibratorFn | None = None,
+        reject_coincident_artifacts: bool = True,
+        coincidence_artifact_ratio: float = 0.6,
+        coincidence_min_channels: int = 8,
+        coincidence_window_ms: float = 0.3,
     ) -> None:
         if auto_threshold_mode not in ("manual", "mad", "rms"):
             raise ValueError(f"不支持的 auto_threshold_mode：{auto_threshold_mode!r}")
@@ -349,6 +356,10 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         self._refractory_ms = float(refractory_ms)
         self._use_spikeinterface = bool(use_spikeinterface)
         self._external_calibrator = external_calibrator
+        self._reject_coincident_artifacts = bool(reject_coincident_artifacts)
+        self._coincidence_artifact_ratio = float(coincidence_artifact_ratio)
+        self._coincidence_min_channels = int(coincidence_min_channels)
+        self._coincidence_window_ms = float(coincidence_window_ms)
 
         self._sample_rate_hz: float = 30000.0
         self._thresholds_uv: dict[int, float] | float = -50.0
@@ -360,14 +371,29 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
     def is_calibrated(self) -> bool:
         return any(m.is_ready for m in self._matchers.values())
 
+    @property
+    def suppressed_artifact_count(self) -> int:
+        return self._detector.suppressed_artifact_count
+
+    def set_coincident_artifact_rejection(self, enabled: bool) -> None:
+        self._reject_coincident_artifacts = bool(enabled)
+        self._detector.reject_coincident_artifacts = self._reject_coincident_artifacts
+
     def _refractory_samples(self) -> int:
         return max(1, int(round(self._refractory_ms * self._sample_rate_hz / 1000.0)))
+
+    def _coincidence_window_samples(self) -> int:
+        return max(2, int(round(2.0 * self._coincidence_window_ms * self._sample_rate_hz / 1000.0)))
 
     def _make_detector(self) -> _StreamingBlockDetector:
         return _StreamingBlockDetector(
             pre_samples=self._pre_samples,
             post_samples=self._post_samples,
             refractory_samples=self._refractory_samples(),
+            reject_coincident_artifacts=self._reject_coincident_artifacts,
+            coincidence_artifact_ratio=self._coincidence_artifact_ratio,
+            coincidence_min_channels=self._coincidence_min_channels,
+            coincidence_window_samples=self._coincidence_window_samples(),
         )
 
     def configure(

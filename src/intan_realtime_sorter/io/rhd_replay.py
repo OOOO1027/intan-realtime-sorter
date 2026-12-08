@@ -354,21 +354,22 @@ class RHDReplaySource(BaseDataSource):
         hdr = self._header
         num_amp = len(hdr.channels)
         spb = hdr.samples_per_block
-        block_duration = spb / hdr.sample_rate_hz
         ts_bytes = spb * 4
         amp_bytes = spb * num_amp * 2
         tail_bytes = hdr.bytes_per_block - ts_bytes - amp_bytes
 
         loop_offset = 0
+        stream_start_t = time.perf_counter()
+        emitted_samples = 0
         with self._path.open("rb") as fid:
             while not self._stop_event.is_set():
                 fid.seek(hdr.header_bytes)
                 self._reset_filter_state()
+                prev_last: np.ndarray | None = None
                 last_ts_end = 0
                 for blk_idx in range(hdr.num_data_blocks):
                     if self._stop_event.is_set():
                         return
-                    t0 = time.perf_counter()
                     ts_raw = fid.read(ts_bytes)
                     amp_raw = fid.read(amp_bytes)
                     if len(ts_raw) < ts_bytes or len(amp_raw) < amp_bytes:
@@ -389,7 +390,14 @@ class RHDReplaySource(BaseDataSource):
                             dtype=np.float32,
                         )
 
-                    # 全通道轻量过阈值检测（驱动全局热图发放率）
+                    # 全通道轻量过阈值检测（补齐跨块边界 index 0，驱动全局热图发放率）
+                    if prev_last is not None:
+                        boundary_cross = (filtered[:, 0] <= thresholds) & (prev_last > thresholds)
+                        for ch_idx in np.nonzero(boundary_cross)[0].tolist():
+                            self._spike_buffer.push(
+                                SpikeEvent(timestamp=ts_start, channel_index=ch_idx)
+                            )
+
                     crossings = (filtered[:, 1:] <= thresholds[:, None]) & (
                         filtered[:, :-1] > thresholds[:, None]
                     )
@@ -398,6 +406,7 @@ class RHDReplaySource(BaseDataSource):
                         self._spike_buffer.push(
                             SpikeEvent(timestamp=ts_start + s_idx + 1, channel_index=ch_idx)
                         )
+                    prev_last = filtered[:, -1].copy()
 
                     if active:
                         ch_arr = np.asarray(active, dtype=np.int32)
@@ -410,10 +419,16 @@ class RHDReplaySource(BaseDataSource):
                             )
                         )
 
+                    emitted_samples += spb
                     if self._realtime:
-                        sleep_s = block_duration - (time.perf_counter() - t0)
-                        if sleep_s > 0:
+                        target_t = stream_start_t + (emitted_samples / hdr.sample_rate_hz)
+                        now = time.perf_counter()
+                        sleep_s = target_t - now
+                        if sleep_s > 0.001:
                             time.sleep(sleep_s)
+                        elif sleep_s < -0.5:
+                            # 防止休眠或长时间挂起恢复后瞬间突发追赶
+                            stream_start_t = now - (emitted_samples / hdr.sample_rate_hz)
                     else:
                         time.sleep(0.0002)
 

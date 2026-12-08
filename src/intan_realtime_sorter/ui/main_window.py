@@ -102,6 +102,12 @@ class MainWindow(QMainWindow):
         self._detail_dialogs: dict[int, ChannelDetailDialog] = {}
         self._last_tick_t: float | None = None
         self._fps_ema: float = 0.0
+        self._last_heatmap_t: float = 0.0
+        self._last_heatmap_active: tuple[int, ...] = ()
+        self._last_hidden_tab_t: float = 0.0
+        self._last_total_units: int = 0
+        self._last_calib_style_key: str = ""
+        self._last_dropped_warn: bool | None = None
 
         self.setWindowTitle("Intan 1024 通道实时 Spike 分选监控系统")
         self.resize(1360, 840)
@@ -110,9 +116,10 @@ class MainWindow(QMainWindow):
         self._setup_ui(available_sorters, default_source, initial_sorter)
         self._sync_controls_state()
 
-        # 固定 25 FPS（40 ms）UI 刷新定时器
+        # 目标 ~33 FPS（30 ms 精确定时器），在 Windows 时钟粒度下仍留足 >=20 FPS 余量
         self._ui_timer = QTimer(self)
-        self._ui_timer.setInterval(40)
+        self._ui_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._ui_timer.setInterval(30)
         self._ui_timer.timeout.connect(self._on_ui_tick)
         self._ui_timer.start()
 
@@ -231,6 +238,14 @@ class MainWindow(QMainWindow):
         self.show_unsorted_check.toggled.connect(self._on_show_unsorted_toggled)
         row2.addWidget(self.show_unsorted_check)
 
+        self.artifact_reject_check = QCheckBox("抑制同步伪迹")
+        self.artifact_reject_check.setChecked(True)
+        self.artifact_reject_check.setToolTip(
+            "默认开启：屏蔽 ±0.3 ms 内跨越 ≥60% 观测通道（至少 8 通道）的同步电刺激/共模伪迹"
+        )
+        self.artifact_reject_check.toggled.connect(self._on_artifact_rejection_toggled)
+        row2.addWidget(self.artifact_reject_check)
+
         row2.addWidget(QLabel("网格通道："))
         self.grid_size_combo = QComboBox()
         self.grid_size_combo.addItem("16 通道", 16)
@@ -292,6 +307,7 @@ class MainWindow(QMainWindow):
         self.raster_panel = JointRasterPanel()
         self.bottom_tabs.addTab(self.snaps_panel, "TDT 分选工作台 (Snaps)")
         self.bottom_tabs.addTab(self.raster_panel, "多通道联合时间轴 Raster")
+        self.bottom_tabs.currentChanged.connect(self._on_bottom_tab_changed)
         right_splitter.addWidget(self.bottom_tabs)
         right_splitter.setStretchFactor(0, 3)
         right_splitter.setStretchFactor(1, 2)
@@ -429,6 +445,22 @@ class MainWindow(QMainWindow):
     def _on_show_unsorted_toggled(self, checked: bool) -> None:
         self.channel_grid.set_show_unsorted_in_sort(checked)
         self.snaps_panel.set_show_unsorted(checked)
+
+    def _on_artifact_rejection_toggled(self, checked: bool) -> None:
+        self._worker.set_artifact_rejection(checked)
+        hint = (
+            "已开启跨通道同步伪迹屏蔽（±0.3 ms / ≥60% 通道）"
+            if checked
+            else "已关闭跨通道同步伪迹屏蔽"
+        )
+        self.heatmap_panel.set_filter_hint(hint)
+
+    def _on_bottom_tab_changed(self, _index: int) -> None:
+        current = self.bottom_tabs.currentWidget()
+        if current is self.snaps_panel:
+            self.snaps_panel.refresh_from_state(self._state, self._state.get_firing_rates())
+        elif current is self.raster_panel:
+            self.raster_panel.refresh_from_state(self._state, self._state.get_active_channels())
 
     def _on_y_scale_changed(self) -> None:
         y_scale = self.yscale_combo.currentData()
@@ -568,15 +600,31 @@ class MainWindow(QMainWindow):
 
         rates = self._state.get_firing_rates()
         active = self._state.get_active_channels()
+        active_tuple = tuple(active)
         unit_counts = self._state.get_channel_unit_counts()
 
-        self.heatmap_panel.update_heatmap(rates, active, unit_counts)
-        self.channel_grid.refresh_from_state(self._state, rates)
-        self.snaps_panel.refresh_from_state(self._state, rates)
-        self.raster_panel.refresh_from_state(self._state, active)
-        self._refresh_open_dialogs()
+        if active_tuple != self._last_heatmap_active or (now - self._last_heatmap_t) >= 0.10:
+            self.heatmap_panel.update_heatmap(rates, active, unit_counts)
+            self._last_heatmap_t = now
+            self._last_heatmap_active = active_tuple
 
         status = self._state.get_status_snapshot()
+        if status.total_unit_count != self._last_total_units:
+            self._last_total_units = status.total_unit_count
+            self._last_hidden_tab_t = 0.0
+
+        self.channel_grid.refresh_from_state(self._state, rates, unit_counts=unit_counts)
+        current_tab = self.bottom_tabs.currentWidget()
+        refresh_hidden = (now - self._last_hidden_tab_t) >= 0.25
+        if refresh_hidden:
+            self._last_hidden_tab_t = now
+        if current_tab is self.snaps_panel or refresh_hidden:
+            self.snaps_panel.refresh_from_state(self._state, rates)
+        if current_tab is self.raster_panel or refresh_hidden:
+            self.raster_panel.refresh_from_state(self._state, active)
+        if self._detail_dialogs:
+            self._refresh_open_dialogs()
+
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
         self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms/块")
         self.dropped_label.setText(f"丢帧数: {status.dropped_count}")
@@ -585,23 +633,54 @@ class MainWindow(QMainWindow):
         )
 
         self.calib_progress.setValue(status.calib_progress)
-        self.calib_progress.setFormat(
-            f"{status.calib_progress}%" if status.calibrating else status.calib_message
-        )
-        self.calib_status_label.setText(f"校准状态: {status.calib_message}")
+        self.calib_progress.setFormat(self._format_calib_progress_text(status))
+        self.calib_progress.setToolTip(status.calib_message)
+
+        status_text = f"校准状态: {status.calib_message}"
+        if status.suppressed_artifact_count > 0:
+            status_text = f"{status_text} | 已屏蔽伪迹: {status.suppressed_artifact_count}"
+        self.calib_status_label.setText(status_text)
+
         if status.calibrating:
-            self.calib_status_label.setStyleSheet(f"color: {ACCENT_WARNING};")
+            style_key = "calibrating"
+            calib_color = ACCENT_WARNING
         elif status.is_calibrated:
-            self.calib_status_label.setStyleSheet(f"color: {ACCENT_SUCCESS};")
+            style_key = "calibrated"
+            calib_color = ACCENT_SUCCESS
         elif status.last_error:
-            self.calib_status_label.setStyleSheet(f"color: {ACCENT_DANGER};")
+            style_key = "error"
+            calib_color = ACCENT_DANGER
         else:
-            self.calib_status_label.setStyleSheet(f"color: {TEXT_MUTED};")
-        self.dropped_label.setStyleSheet(
-            f"color: {ACCENT_WARNING};" if status.dropped_count > 0 else f"color: {ACCENT_PRIMARY};"
-        )
+            style_key = "idle"
+            calib_color = TEXT_MUTED
+
+        if style_key != self._last_calib_style_key:
+            self._last_calib_style_key = style_key
+            self.calib_status_label.setStyleSheet(f"color: {calib_color};")
+
+        dropped_warn = status.dropped_count > 0
+        if dropped_warn != self._last_dropped_warn:
+            self._last_dropped_warn = dropped_warn
+            drop_color = ACCENT_WARNING if dropped_warn else ACCENT_PRIMARY
+            self.dropped_label.setStyleSheet(f"color: {drop_color};")
 
         self._sync_controls_state()
+
+    @staticmethod
+    def _format_calib_progress_text(status) -> str:
+        if status.calibrating:
+            return f"校准 {status.calib_progress}%"
+        if status.is_calibrated and status.total_unit_count > 0:
+            return f"已校准 {status.total_unit_count}U/{status.calibrated_channel_count}Ch"
+        if status.is_calibrated:
+            return "已校准 (基线)"
+        if "失败" in status.calib_message:
+            return "校准失败"
+        if "不足" in status.calib_message:
+            return "样本不足"
+        if "已切换" in status.calib_message:
+            return "未校准"
+        return status.calib_message
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._ui_timer.stop()
