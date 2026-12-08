@@ -117,6 +117,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="列出所有已注册的可插拔分选算法并退出",
     )
+    parser.add_argument(
+        "--source",
+        choices=["mock", "rhx"],
+        default="mock",
+        help="图形界面默认数据源（mock 或 rhx，默认 mock）",
+    )
+    parser.add_argument(
+        "--auto-start",
+        action="store_true",
+        help="启动图形界面后自动开始实时采集",
+    )
+    parser.add_argument(
+        "--no-auto-connect",
+        action="store_true",
+        help="启动图形界面时不自动连接数据源",
+    )
     args = parser.parse_args(argv)
 
     if args.list_sorters:
@@ -133,8 +149,20 @@ def main(argv: list[str] | None = None) -> int:
             sorter_name=args.sorter,
         )
 
-    print("交互式图形界面正在 Issue #4 中开发。可先使用 `--mock` 运行全链路模拟验证。")
-    return 0
+    try:
+        from .ui.main_window import launch_gui
+    except ImportError as exc:
+        print(f"缺少图形界面依赖（{exc}）。请运行 `uv sync --extra ui` 安装 PySide6 与 pyqtgraph。")
+        return 1
+
+    grid_size = 32 if args.channels >= 32 else 16
+    return launch_gui(
+        default_source=args.source,
+        default_sorter=args.sorter,
+        default_grid_size=grid_size,
+        auto_connect=not args.no_auto_connect,
+        auto_start=args.auto_start,
+    )
 
 
 if __name__ == "__main__":
