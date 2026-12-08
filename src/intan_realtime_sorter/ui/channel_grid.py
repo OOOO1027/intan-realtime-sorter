@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -49,6 +49,8 @@ class ChannelTileWidget(QFrame):
         self._y_scale: str | float = "auto"
         self._auto_y_bounds: tuple[float, float] | None = None
         self._show_unsorted_in_sort = False
+        self._is_calibrated = False
+        self._max_render_waveforms = MAX_RENDER_WAVEFORMS
         self._last_version = -1
         self._last_rate_text = ""
         self._last_unit_count = -1
@@ -258,6 +260,15 @@ class ChannelTileWidget(QFrame):
             self._show_unsorted_in_sort = flag
             self._last_version = -1
 
+    def set_calibrated(self, is_calibrated: bool) -> None:
+        flag = bool(is_calibrated)
+        if self._is_calibrated != flag:
+            self._is_calibrated = flag
+            self._empty_sort_text.setText("无单元" if flag else "待校准")
+
+    def set_max_render_waveforms(self, limit: int) -> None:
+        self._max_render_waveforms = max(8, int(limit))
+
     def set_threshold_uv(self, threshold_uv: float) -> None:
         self._threshold_uv = float(threshold_uv)
         self.raw_thr_line.setValue(self._threshold_uv)
@@ -379,7 +390,8 @@ class ChannelTileWidget(QFrame):
             return True
 
         x_axis = self._get_x_axis(sample_len, snap.sample_rate_hz)
-        render_raw = snap.raw_waveforms[-MAX_RENDER_WAVEFORMS:]
+        max_wf = self._max_render_waveforms
+        render_raw = snap.raw_waveforms[-max_wf:]
         self._update_auto_y_range(render_raw)
 
         # 1. 原始波形曲线（split 模式更新 raw_plot，overlay 模式只更新底层，tdt 模式隐藏）
@@ -398,7 +410,7 @@ class ChannelTileWidget(QFrame):
         if self._show_unsorted_in_sort and not (
             self._display_mode == "overlay" and snap.unit_count == 0
         ):
-            unsorted_wfs = snap.unit_waveforms.get(0, [])[-MAX_RENDER_WAVEFORMS:]
+            unsorted_wfs = snap.unit_waveforms.get(0, [])[-max_wf:]
             ux, uy = build_nan_joined_curves(unsorted_wfs, x_axis)
             self._set_curve_data("unsorted", self.unsorted_curve, ux, uy, connect="finite")
         else:
@@ -407,7 +419,7 @@ class ChannelTileWidget(QFrame):
         # 3. 各分选单元波形曲线
         has_sorted_traces = False
         for uid, curve in self.unit_curves.items():
-            wfs = snap.unit_waveforms.get(uid, [])[-MAX_RENDER_WAVEFORMS:]
+            wfs = snap.unit_waveforms.get(uid, [])[-max_wf:]
             if wfs:
                 has_sorted_traces = True
                 cx, cy = build_nan_joined_curves(wfs, x_axis)
@@ -456,8 +468,15 @@ class ChannelComparisonGrid(QScrollArea):
         self._threshold_uv = -50.0
         self._y_scale: str | float = "auto"
         self._show_unsorted_in_sort = False
+        self._is_calibrated = False
         self._columns = 4
         self._rr_cursor = 0
+        self._last_state: UIStateStore | None = None
+        self._last_rates: np.ndarray | None = None
+        self._last_unit_counts: Mapping[int, int] | None = None
+
+        self.verticalScrollBar().valueChanged.connect(self._on_viewport_changed)
+        self.horizontalScrollBar().valueChanged.connect(self._on_viewport_changed)
 
         self.set_channels(self._active_channels)
 
@@ -484,11 +503,14 @@ class ChannelComparisonGrid(QScrollArea):
             tile.set_threshold_uv(self._threshold_uv)
             tile.set_y_scale(self._y_scale)
             tile.set_show_unsorted_in_sort(self._show_unsorted_in_sort)
+            tile.set_calibrated(self._is_calibrated)
             tile.clicked.connect(self._on_tile_clicked)
             tile.doubleClicked.connect(self.channelDoubleClicked.emit)
             self._tiles.append(tile)
 
+        per_tile_limit = 32 if target > 16 else MAX_RENDER_WAVEFORMS
         for idx, tile in enumerate(self._tiles):
+            tile.set_max_render_waveforms(per_tile_limit)
             if idx < target:
                 ch_idx = self._active_channels[idx]
                 tile.set_channel(ch_idx, self._channel_name(ch_idx))
@@ -529,29 +551,81 @@ class ChannelComparisonGrid(QScrollArea):
         for tile in self._tiles:
             tile.set_y_scale(y_scale)
 
+    def set_calibrated(self, is_calibrated: bool) -> None:
+        flag = bool(is_calibrated)
+        if self._is_calibrated != flag:
+            self._is_calibrated = flag
+            for tile in self._tiles:
+                tile.set_calibrated(flag)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._on_viewport_changed()
+
+    def _on_viewport_changed(self, *_args) -> None:
+        if self._last_state is not None and self._last_rates is not None:
+            self.refresh_from_state(
+                self._last_state, self._last_rates, unit_counts=self._last_unit_counts
+            )
+
+    def _visible_viewport_rect(self) -> QRect | None:
+        if (
+            not self.isVisible()
+            or self.viewport().width() <= 0
+            or self.viewport().height() <= 0
+            or self._container.height() <= 0
+        ):
+            return None
+        top_left = self._container.mapFrom(self.viewport(), QPoint(0, 0))
+        return QRect(top_left, self.viewport().size())
+
+    @staticmethod
+    def _is_tile_visible_in_viewport(tile: ChannelTileWidget, vis_rect: QRect | None) -> bool:
+        if vis_rect is None:
+            return True
+        geom = tile.geometry()
+        if geom.isEmpty():
+            return True
+        return vis_rect.intersects(geom)
+
     def refresh_from_state(
         self,
         state: UIStateStore,
         rates_hz: np.ndarray,
         unit_counts: Mapping[int, int] | None = None,
     ) -> None:
+        self._last_state = state
+        self._last_rates = rates_hz
+        self._last_unit_counts = unit_counts
+
         visible_count = len(self._active_channels)
         if visible_count == 0:
             return
 
-        # 超过 16 通道时采用轮询预算（每帧最多重绘 10 个脏小窗，其余仅刷新率/徽标）以稳住 >=20 FPS
-        max_dirty = 10 if visible_count > 16 else visible_count
+        vis_rect = self._visible_viewport_rect()
+        visible_indices = [
+            i
+            for i in range(visible_count)
+            if self._is_tile_visible_in_viewport(self._tiles[i], vis_rect)
+        ]
+        if not visible_indices:
+            return
+
+        # 仅刷新滚入当前视口的小窗（跳过视口外 16 路），并在 32 通道下保持适度轮询上限
+        max_dirty = 12 if visible_count > 16 else len(visible_indices)
         repainted = 0
-        start = self._rr_cursor % visible_count
-        for offset in range(visible_count):
-            idx = (start + offset) % visible_count
+        n_vis = len(visible_indices)
+        start_pos = self._rr_cursor % n_vis
+        for offset in range(n_vis):
+            vis_pos = (start_pos + offset) % n_vis
+            idx = visible_indices[vis_pos]
             tile = self._tiles[idx]
             ch = tile.channel_index
             rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
             if repainted < max_dirty:
                 if tile.refresh(state, rate):
                     repainted += 1
-                    self._rr_cursor = (idx + 1) % visible_count
+                    self._rr_cursor = (vis_pos + 1) % n_vis
             else:
                 u_cnt = unit_counts.get(ch, 0) if unit_counts is not None else None
                 tile.refresh_header_only(state, rate, unit_count=u_cnt)

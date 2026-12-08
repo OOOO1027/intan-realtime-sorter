@@ -250,7 +250,7 @@ class _StreamingBlockDetector:
         peak_search_window: int = 12,
         max_abs_artifact_uv: float | None = None,
         reject_coincident_artifacts: bool = False,
-        coincidence_artifact_ratio: float = 0.6,
+        coincidence_artifact_ratio: float = 0.5,
         coincidence_min_channels: int = 8,
         coincidence_window_samples: int = 18,
     ) -> None:
@@ -672,7 +672,7 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
         min_rejection_distance: float = 25.0,
         max_abs_artifact_uv: float | None = None,
         reject_coincident_artifacts: bool = True,
-        coincidence_artifact_ratio: float = 0.6,
+        coincidence_artifact_ratio: float = 0.5,
         coincidence_min_channels: int = 8,
         coincidence_window_ms: float = 0.3,
     ) -> None:

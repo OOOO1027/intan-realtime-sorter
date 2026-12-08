@@ -281,7 +281,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         rejection_sigma: float = 4.0,
         min_rejection_distance: float = 18.0,
         reject_coincident_artifacts: bool = True,
-        coincidence_artifact_ratio: float = 0.6,
+        coincidence_artifact_ratio: float = 0.5,
         coincidence_min_channels: int = 8,
         coincidence_window_ms: float = 0.3,
     ) -> None:

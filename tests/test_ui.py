@@ -153,9 +153,11 @@ class _SpyMockSource(MockDataSource):
 
 
 def _pump_events_until(app, predicate, timeout_s: float = 4.0) -> bool:
+    from PySide6.QtCore import QEventLoop
+
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        app.processEvents()
+        app.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 20)
         if predicate():
             return True
         time.sleep(0.02)
@@ -703,4 +705,117 @@ def test_calib_progress_compact_format_and_artifact_toggle(qapp) -> None:
         assert win.worker._sorter._reject_coincident_artifacts is True
     finally:
         win.close()
+        qapp.processEvents()
+
+
+def test_heatmap_click_syncs_snaps_focus_and_calibrated_empty_shows_no_unit(qapp) -> None:
+    from PySide6.QtCore import QPointF, Qt
+
+    from intan_realtime_sorter.core.types import AcquisitionMetadata
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    class _DummyClickEvent:
+        def __init__(self, scene_pos) -> None:
+            self._pos = scene_pos
+
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def scenePos(self):  # noqa: N802
+            return self._pos
+
+        def modifiers(self):
+            return Qt.KeyboardModifier.NoModifier
+
+    win = MainWindow(
+        default_source="mock",
+        default_sorter="pca_gmm_online",
+        default_grid_size=32,
+        auto_connect=False,
+        auto_start=False,
+    )
+    try:
+        channels = _make_1024_channels()[:64]
+        win.state.set_metadata(
+            AcquisitionMetadata(
+                sample_rate_hz=30000.0,
+                num_channels=64,
+                channels=channels,
+                source_name="Test64",
+            )
+        )
+        win.heatmap_panel.set_channels_metadata(channels)
+        win.channel_grid.set_channels_metadata(channels)
+        win.resize(1360, 840)
+        win.show()
+        qapp.processEvents()
+
+        # 未校准时零单元小窗提示「待校准」
+        assert win.channel_grid._tiles[1]._empty_sort_text.toPlainText() == "待校准"
+
+        # 校准完成后有模板但当前通道未建出模板（零单元）应显示「无单元」
+        tpls = [
+            UnitTemplate(
+                channel_index=0,
+                unit_id=1,
+                mean_waveform_uv=np.zeros(60, dtype=np.float32),
+            )
+        ]
+        win.state.set_templates(tpls, is_calibrated=True)
+        win.state.set_calibration_status(
+            calibrating=False,
+            progress=100,
+            message="校准完成：已发现 1 个单元（1 通道）",
+            is_calibrated=True,
+        )
+        win._on_ui_tick()
+        assert win.channel_grid._tiles[1]._empty_sort_text.toPlainText() == "无单元"
+
+        # 单击热图任意电极（0, 7, 56, 63）时，Snaps 聚焦应直接同步至该电极而非停留在组首
+        for ch in (0, 7, 56, 63):
+            col, row = ch % 8, ch // 8
+            scene_pt = win.heatmap_panel._plot.vb.mapViewToScene(QPointF(col + 0.5, row + 0.5))
+            win.heatmap_panel._on_scene_clicked(_DummyClickEvent(scene_pt))
+            assert win.state.focused_channel == ch
+            assert win.snaps_panel.focused_channel == ch
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_channel_grid_skips_offscreen_tiles_and_repaints_on_scroll(qapp) -> None:
+    from intan_realtime_sorter.ui.channel_grid import ChannelComparisonGrid
+
+    state = UIStateStore(num_channels=64, sample_rate_hz=30000.0)
+    grid = ChannelComparisonGrid()
+    try:
+        grid.set_channels(list(range(32)))
+        grid.resize(840, 320)
+        grid.show()
+        qapp.processEvents()
+
+        assert grid.verticalScrollBar().maximum() > 0
+
+        wf = np.full(60, -80.0, dtype=np.float32)
+        state.record_snippets(
+            [
+                SpikeSnippet(timestamp=100 + ch * 10, channel_index=ch, waveform_uv=wf, unit_id=0)
+                for ch in range(32)
+            ]
+        )
+        rates = np.zeros(64, dtype=np.float32)
+        grid.refresh_from_state(state, rates)
+
+        top_x, _ = grid._tiles[0].raw_curve.getData()
+        bottom_x, _ = grid._tiles[31].raw_curve.getData()
+        assert top_x is not None and len(top_x) > 0
+        assert bottom_x is None or len(bottom_x) == 0, "视口外第 31 通道小窗应被跳过绘制"
+
+        # 滚动到底部后应立即补绘原视口外通道
+        grid.verticalScrollBar().setValue(grid.verticalScrollBar().maximum())
+        qapp.processEvents()
+        bottom_after_x, _ = grid._tiles[31].raw_curve.getData()
+        assert bottom_after_x is not None and len(bottom_after_x) > 0
+    finally:
+        grid.close()
         qapp.processEvents()

@@ -336,7 +336,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         use_spikeinterface: bool = True,
         external_calibrator: ExternalCalibratorFn | None = None,
         reject_coincident_artifacts: bool = True,
-        coincidence_artifact_ratio: float = 0.6,
+        coincidence_artifact_ratio: float = 0.5,
         coincidence_min_channels: int = 8,
         coincidence_window_ms: float = 0.3,
     ) -> None:

@@ -606,9 +606,9 @@ def test_coincident_artifact_rejection_blocks_r08_style_stim_and_preserves_neura
             samples[0, 10:70] += t1
         else:
             samples[4, 45:105] += t2
-        # 每 3 块注入一次跨越 26/32 通道的同步刺激伪迹（微小通道间抖动 ±2 样本）
+        # 每 3 块注入一次跨越 17/32 通道（~53%，处于 0.50 门限附近）的同步刺激伪迹
         if idx % 3 == 0:
-            for row in range(6, num_ch):
+            for row in range(15, num_ch):
                 shift = row % 3
                 samples[row, 35 + shift : 95 + shift] += stim_wf
         blocks.append(
@@ -628,9 +628,9 @@ def test_coincident_artifact_rejection_blocks_r08_style_stim_and_preserves_neura
         sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
         templates = sorter.calibrate(calib_blocks)
         assert sorter.is_calibrated
-        # 真实单元通道 0/4 保留单元模板，纯同步刺激通道（6..31）不应建出伪迹模板
+        # 真实单元通道 0/4 保留单元模板，纯同步刺激通道（15..31）不应建出伪迹模板
         assert any(t.channel_index in (0, 4) for t in templates)
-        assert not any(t.channel_index >= 6 for t in templates), (
+        assert not any(t.channel_index >= 15 for t in templates), (
             f"{name} 仍在纯伪迹通道上建出了模板：{templates}"
         )
 
@@ -638,17 +638,17 @@ def test_coincident_artifact_rejection_blocks_r08_style_stim_and_preserves_neura
         for blk in online_blocks:
             online_out.extend(sorter.process_block(blk))
         assert sorter.suppressed_artifact_count > 0
-        assert not any(s.channel_index >= 6 and s.unit_id > 0 for s in online_out)
+        assert not any(s.channel_index >= 15 and s.unit_id > 0 for s in online_out)
 
         # 关闭同步伪迹抑制后，同一组纯刺激通道会检出并分类伪迹
         sorter.set_coincident_artifact_rejection(False)
         off_out: list[SpikeSnippet] = []
         for blk in online_blocks:
             off_out.extend(sorter.process_block(blk))
-        assert any(s.channel_index >= 6 for s in off_out)
+        assert any(s.channel_index >= 15 for s in off_out)
 
     # threshold_only 基线默认关闭伪迹过滤，保持全量原始过阈输出
     baseline = create_sorter("threshold_only")
     baseline.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
     base_out = baseline.process_block(blocks[60])
-    assert any(s.channel_index >= 6 for s in base_out)
+    assert any(s.channel_index >= 15 for s in base_out)
