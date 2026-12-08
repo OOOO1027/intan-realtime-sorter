@@ -87,8 +87,11 @@ _DEFAULT_NUM_SPI_PORTS = 8
 #: 命令端口按块发送：每条命令独立成段，避免 RHX 端按 ``;`` 切分时截断命令。
 _COMMAND_CHUNK = 16
 _COMMAND_PAUSE_S = 0.0005
-_COMMAND_READ_TIMEOUT_MIN_S = 2.0
-_COMMAND_READ_TIMEOUT_PER_PARAM_S = 0.002
+#: 单次问询最多携带多少个参数；1024 通道的批量 ``get`` 会拆成多个子批次下发。
+_COMMAND_BATCH_SIZE = 256
+#: 单批回执超时：1024 通道真机上 RHX 在 Qt 主循环里串行处理命令，需要留足余量。
+_COMMAND_READ_TIMEOUT_MIN_S = 3.0
+_COMMAND_READ_TIMEOUT_PER_PARAM_S = 0.01
 
 _RECV_CHUNK_BYTES = 1 << 18
 _RECV_TIMEOUT_S = 0.02
@@ -283,18 +286,20 @@ class RHXClient(BaseDataSource):
         self._metadata: AcquisitionMetadata | None = None
         self._last_error: str | None = None
 
-        # 命令通道
+        # 命令通道：RLock 让 _send_commands() 可以安全地嵌套在 _query_batch() 的锁内，
+        # 保证“下发 + 读回执 + 清缓冲”整段原子完成，不会被其它线程串包。
         self._command_sock: socket.socket | None = None
-        self._command_lock = threading.Lock()
+        self._command_lock = threading.RLock()
         self._command_rx = bytearray()
 
         # 采集配置与布局
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.RLock()
         self._controller_type = ""
         self._num_channels = 0
         self._sample_rate_hz = 0.0
         self._native_names: list[str] = []
         self._name_to_index: dict[str, int] = {}
+        self._raw_name_to_index: dict[bytes, int] = {}
         self._thresholds_uv: dict[int, float] = {}
         self._band_flags: dict[int, dict[str, bool]] = {}
         self._active_channels: list[int] = []
@@ -303,7 +308,7 @@ class RHXClient(BaseDataSource):
         self._resync_warning_time = 0.0
         self._waveform_resync_bytes = 0
         self._spike_resync_bytes = 0
-        self._unknown_spike_names: set[str] = set()
+        self._unknown_spike_names: set[bytes] = set()
         self._waveform_resync_streak = 0
         # 接收线程内绝不写日志（AGENTS.md 红线），异常与告警先入队，由消费线程输出。
         self._pending_warnings: list[str] = []
@@ -405,37 +410,41 @@ class RHXClient(BaseDataSource):
                 "再启动本程序的实时接收。"
             )
 
-        # 1) 探测 RHX 当前实际的频段开关，得到 5001 流的真实字序。
-        self._discover_band_flags()
+        # 整个“探测 → 下发 → 落库”过程持锁，避免与并发的切通道/改阈值请求交错。
+        with self._command_lock, self._state_lock:
+            # 1) 探测 RHX 当前实际的频段开关，得到 5001 流的真实字序。
+            self._discover_band_flags()
 
-        # 2) 按需接管：只保留观察通道的 HIGH，其余通道的 HIGH 全部关闭，并开启全通道 Spike。
-        commands: list[str] = []
-        with self._state_lock:
+            # 2) 计算差异命令：只保留观察通道的 HIGH，其余通道 HIGH 全部关闭，
+            #    并开启全通道 Spike。发送成功前不改动本地状态。
             active = list(self._active_channels)
-        active_set = set(active)
-        for index, name in enumerate(self._native_names):
-            flags = self._band_flags.get(index)
-            if flags is None:
-                continue
-            if index in active_set:
-                if not flags["high"]:
-                    commands.append(format_enable_high_command(name, True))
-                    flags["high"] = True
-            elif flags["high"]:
-                commands.append(format_enable_high_command(name, False))
-                flags["high"] = False
-            if not flags["spike"]:
-                commands.append(format_enable_spike_command(name, True))
-                flags["spike"] = True
-        self._send_commands(commands)
-        # 用一次同步查询把命令队列排空，确保 RHX 已按新开关重建流布局。
-        self._query_one("runmode")
+            active_set = set(active)
+            commands: list[str] = []
+            plan: list[tuple[int, str, bool]] = []
+            for index, name in enumerate(self._native_names):
+                flags = self._band_flags.get(index)
+                if flags is None:
+                    continue
+                want_high = index in active_set
+                if bool(flags.get("high")) != want_high:
+                    commands.append(format_enable_high_command(name, want_high))
+                    plan.append((index, "high", want_high))
+                if not flags.get("spike"):
+                    commands.append(format_enable_spike_command(name, True))
+                    plan.append((index, "spike", True))
 
-        # 3) 依据最终开关重建布局，再打开数据端口。
-        self._rebuild_layout()
+            # 3) 下发并排空；确认无异常后才把计划落的开关写回本地状态。
+            self._send_commands(commands)
+            self._query_one("runmode")
+            for index, flag, value in plan:
+                self._band_flags[index][flag] = value
+            self._rebuild_layout()
+
+        # 4) 依据最终开关打开数据端口并启动接收线程。
         self._waveform_buffer.clear()
         self._spike_buffer.clear()
         self._last_error = None
+        self._waveform_resync_streak = 0
         try:
             self._open_data_sockets()
         except Exception:
@@ -483,30 +492,31 @@ class RHXClient(BaseDataSource):
                     f"通道索引 {index} 越界，合法范围为 [0, {self._num_channels})"
                 )
 
-        previous = set(self._active_channels)
-        wanted = set(validated)
-        commands: list[str] = []
-        for index in sorted(previous - wanted):
-            if self._band_flags.get(index, {}).get("high"):
-                commands.append(format_enable_high_command(self._native_names[index], False))
-        for index in sorted(wanted):
-            if not self._band_flags.get(index, {}).get("high"):
-                commands.append(format_enable_high_command(self._native_names[index], True))
+        # 通信与本地状态更新整段持锁：既防止命令串包，也保证 _band_flags /
+        # _active_channels / _layout 三者一起切换，读取方不会看到半更新状态。
+        with self._command_lock, self._state_lock:
+            previous = set(self._active_channels)
+            wanted = set(validated)
+            commands: list[str] = []
+            plan: list[tuple[int, bool]] = []
+            for index in sorted(previous | wanted):
+                want_high = index in wanted
+                if bool(self._band_flags.get(index, {}).get("high")) != want_high:
+                    commands.append(
+                        format_enable_high_command(self._native_names[index], want_high)
+                    )
+                    plan.append((index, want_high))
 
-        self._send_commands(commands)
-        if commands:
-            # 等待 RHX 处理完切换指令，再让接收线程切到新布局（过渡期间靠魔数重同步）。
-            self._query_one("runmode")
+            self._send_commands(commands)
+            if commands:
+                # 等待 RHX 处理完切换指令，再让接收线程切到新布局（过渡期靠魔数重同步）。
+                self._query_one("runmode")
 
-        for index in previous - wanted:
-            if self._band_flags.get(index, {}).get("high"):
-                self._band_flags[index]["high"] = False
-        for index in wanted:
-            if not self._band_flags.get(index, {}).get("high"):
-                self._band_flags[index]["high"] = True
-        with self._state_lock:
+            # 发送成功后才落库，避免网络半途失败导致本地状态与 RHX 实际状态不一致。
+            for index, want_high in plan:
+                self._band_flags.setdefault(index, {})["high"] = want_high
             self._active_channels = validated
-        self._rebuild_layout()
+            self._rebuild_layout()
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
         """更新指定通道的 Spike 检测阈值（µV），立即通过 5000 端口下发。"""
@@ -604,13 +614,25 @@ class RHXClient(BaseDataSource):
             self._command_rx += chunk
 
     def _query_batch(self, params: Sequence[str]) -> list[str | None]:
-        """批量 ``get``；在参数列表末尾追加 ``get runmode`` 作为终止标记。
+        """批量 ``get``：按 ``_COMMAND_BATCH_SIZE`` 拆批，整段持锁保证收发原子完成。
 
-        终止标记保证最后一个待取值也一定被下一个 ``Return:`` 截断，从而不会读到
-        半截回执。回执里的参数名是 RHX 内部项名，不含端口/通道前缀（例如阈值回执统一是
+        每个子批次都在参数列表末尾追加 ``get runmode`` 作为终止标记。终止标记保证最后
+        一个待取值也一定被下一个 ``Return:`` 截断，从而不会读到半截回执。回执里的参数名
+        是 RHX 内部项名，不含端口/通道前缀（例如阈值回执统一是
         ``Return: SpikeThresholdMicroVolts -70``），因此按“参数末段名 + 发送顺序”对齐；
         数量不符时抛错而不是静默错位。
         """
+        batch = list(params)
+        if not batch:
+            return []
+        values: list[str | None] = []
+        with self._command_lock:
+            for start in range(0, len(batch), _COMMAND_BATCH_SIZE):
+                values.extend(self._query_batch_once(batch[start : start + _COMMAND_BATCH_SIZE]))
+        return values
+
+    def _query_batch_once(self, params: Sequence[str]) -> list[str | None]:
+        """单个子批次的收发；调用方必须已持有 ``self._command_lock``。"""
         expected = [param.rsplit(".", 1)[-1].lower() for param in params]
         commands = [f"get {param}" for param in params]
         commands.append("get runmode")
@@ -662,6 +684,9 @@ class RHXClient(BaseDataSource):
         self._native_names = native_names
         self._num_channels = len(native_names)
         self._name_to_index = {name: index for index, name in enumerate(native_names)}
+        self._raw_name_to_index = {
+            name.encode("ascii"): index for index, name in enumerate(native_names)
+        }
         self._band_flags = {
             index: {flag: False for flag in _ITEM_BY_FLAG} for index in range(len(native_names))
         }
@@ -844,9 +869,10 @@ class RHXClient(BaseDataSource):
                 continue
             if len(buffer) < block_bytes:
                 return
-            record = np.frombuffer(bytes(buffer[:block_bytes]), dtype=dtype, count=1)
-            frames = record["frames"][0]
-            if not _timestamps_plausible(frames["timestamp"]):
+            plausible, timestamp_start, counts = self._decode_waveform_block(
+                buffer, block_bytes, dtype, layout
+            )
+            if not plausible:
                 # 布局切换、半截数据或其它来源的字干扰：丢弃当前魔数后重新对齐。
                 self._waveform_resync_streak += 1
                 if self._waveform_resync_streak >= _MAX_WAVEFORM_RESYNC_STREAK:
@@ -859,11 +885,9 @@ class RHXClient(BaseDataSource):
                 continue
             self._waveform_resync_streak = 0
 
-            if layout.high_slots.size:
-                words = frames["words"]  # (128, words_per_frame)
-                counts = np.ascontiguousarray(words[:, layout.high_slots].T)  # (C, 128)
+            if counts is not None:
                 block = WaveformBlock(
-                    timestamp_start=int(frames["timestamp"][0]),
+                    timestamp_start=timestamp_start,
                     sample_rate_hz=self._sample_rate_hz,
                     channel_indices=np.array(layout.active_channels, dtype=np.int32),
                     samples_uv=adc_counts_to_uv(
@@ -872,6 +896,24 @@ class RHXClient(BaseDataSource):
                 )
                 self._waveform_buffer.push(block)
             del buffer[:block_bytes]
+
+    @staticmethod
+    def _decode_waveform_block(
+        buffer: bytearray, block_bytes: int, dtype: np.dtype, layout: _WaveformLayout
+    ) -> tuple[bool, int, np.ndarray | None]:
+        """在 ``memoryview`` 上零拷贝解包单个数据块，返回的对象不引用原缓冲。"""
+        view = memoryview(buffer)
+        record = np.frombuffer(view[:block_bytes], dtype=dtype, count=1)
+        frames = record["frames"][0]
+        timestamps = frames["timestamp"]
+        timestamp_start = int(timestamps[0])
+        if not _timestamps_plausible(timestamps):
+            return False, timestamp_start, None
+        if not layout.high_slots.size:
+            return True, timestamp_start, None
+        # ascontiguousarray 会产生独立副本，函数返回后缓冲即可安全缩容。
+        counts = np.ascontiguousarray(frames["words"][:, layout.high_slots].T)
+        return True, timestamp_start, counts
 
     def _resync_waveform(self, buffer: bytearray) -> None:
         """丢掉当前对齐错误的字节，定位下一个波形魔数（保留 3 字节以防魔数被切断）。"""
@@ -891,40 +933,49 @@ class RHXClient(BaseDataSource):
             if not buffer.startswith(RHX_SPIKE_MAGIC_BYTES):
                 self._resync_spikes(buffer)
                 continue
-            count = len(buffer) // RHX_SPIKE_CHUNK_BYTES
-            chunks = np.frombuffer(
-                bytes(buffer[: count * RHX_SPIKE_CHUNK_BYTES]),
-                dtype=_SPIKE_CHUNK_DTYPE,
-                count=count,
+            consumed, events = self._decode_spike_chunks(
+                buffer, len(buffer) // RHX_SPIKE_CHUNK_BYTES
             )
-            valid = chunks["magic"] == RHX_SPIKE_MAGIC_NUMBER
-            if not valid.all():
-                count = int(np.argmax(~valid))
-                if count == 0:
-                    self._resync_spikes(buffer)
-                    continue
-                chunks = chunks[:count]
-
-            for chunk in chunks:
-                spike_id = int(chunk["spike_id"])
-                if spike_id == RHX_SPIKE_ID_NONE:
-                    continue
-                raw_name = bytes(chunk["native_name"]).split(b"\x00", 1)[0]
-                native_name = raw_name.decode("ascii", "replace")
-                channel_index = self._name_to_index.get(native_name)
-                if channel_index is None:
-                    if native_name not in self._unknown_spike_names:
-                        self._unknown_spike_names.add(native_name)
-                        self._queue_warning(f"收到未知通道的 Spike 事件并已丢弃：{native_name!r}")
-                    continue
+            if consumed == 0:
+                self._resync_spikes(buffer)
+                continue
+            for timestamp, channel_index, spike_id in events:
                 self._spike_buffer.push(
                     SpikeEvent(
-                        timestamp=int(chunk["timestamp"]),
-                        channel_index=channel_index,
-                        spike_id=spike_id,
+                        timestamp=timestamp, channel_index=channel_index, spike_id=spike_id
                     )
                 )
-            del buffer[: count * RHX_SPIKE_CHUNK_BYTES]
+            del buffer[:consumed]
+
+    def _decode_spike_chunks(
+        self, buffer: bytearray, count: int
+    ) -> tuple[int, list[tuple[int, int, int]]]:
+        """在 ``memoryview`` 上零拷贝解析事件块，返回 ``(已消费字节数, 事件列表)``。"""
+        view = memoryview(buffer)
+        chunks = np.frombuffer(
+            view[: count * RHX_SPIKE_CHUNK_BYTES], dtype=_SPIKE_CHUNK_DTYPE, count=count
+        )
+        valid = chunks["magic"] == RHX_SPIKE_MAGIC_NUMBER
+        if not valid.all():
+            count = int(np.argmax(~valid))
+            if count == 0:
+                return 0, []
+            chunks = chunks[:count]
+
+        events: list[tuple[int, int, int]] = []
+        for chunk in chunks:
+            spike_id = int(chunk["spike_id"])
+            if spike_id == RHX_SPIKE_ID_NONE:
+                continue
+            raw_name = bytes(chunk["native_name"]).split(b"\x00", 1)[0]
+            channel_index = self._raw_name_to_index.get(raw_name)
+            if channel_index is None:
+                if raw_name not in self._unknown_spike_names:
+                    self._unknown_spike_names.add(raw_name)
+                    self._queue_warning(f"收到未知通道的 Spike 事件并已丢弃：{raw_name!r}")
+                continue
+            events.append((int(chunk["timestamp"]), channel_index, spike_id))
+        return count * RHX_SPIKE_CHUNK_BYTES, events
 
     def _resync_spikes(self, buffer: bytearray) -> None:
         index = buffer.find(RHX_SPIKE_MAGIC_BYTES, 1)
