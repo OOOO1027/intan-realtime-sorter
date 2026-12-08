@@ -35,8 +35,11 @@ jobs:
       - name: Smoke test Windows executable
         shell: pwsh
         run: |
+          $env:PYTHONUTF8 = "1"
           .\dist\IntanRealtimeSorter\IntanRealtimeSorter.exe --list-sorters
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\IntanRealtimeSorter\IntanRealtimeSorter.exe --mock --seconds 0.8 --channels 4 --sorter pca_gmm_online
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Create distributable zip archive
         shell: pwsh

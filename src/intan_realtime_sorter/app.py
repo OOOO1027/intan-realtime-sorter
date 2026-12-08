@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from collections import defaultdict
 
@@ -165,7 +166,15 @@ def run_rhd_benchmark(
     return 0
 
 
+def _ensure_utf8_streams() -> None:
+    """在非 UTF-8 控制台（如英文 Windows cp1252）下安全重配标准流编码。"""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_streams()
     parser = argparse.ArgumentParser(
         prog="intan-realtime-sorter",
         description="面向 Intan RHX 的实时多通道 Spike 分选伴侣程序",
