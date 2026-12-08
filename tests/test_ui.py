@@ -624,3 +624,83 @@ def test_tdt_snaps_workbench_and_clean_sort_hides_u0_by_default(qapp) -> None:
     finally:
         win.close()
         qapp.processEvents()
+
+
+def test_heatmap_64ch_narrow_panel_all_64_cells_visible_and_clickable(qapp) -> None:
+    from PySide6.QtCore import QPointF
+
+    from intan_realtime_sorter.ui.heatmap_panel import HeatmapOverviewPanel
+
+    panel = HeatmapOverviewPanel()
+    try:
+        channels = _make_1024_channels()[:64]
+        panel.set_channels_metadata(channels)
+        panel.resize(320, 620)
+        panel.show()
+        qapp.processEvents()
+
+        x_rng, y_rng = panel._plot.viewRange()
+        assert x_rng[0] <= 0.05 and x_rng[1] >= 7.95, f"X 视口裁切：{x_rng}"
+        assert y_rng[0] <= 0.05 and y_rng[1] >= 7.95, f"Y 视口裁切：{y_rng}"
+
+        resolved: list[int] = []
+        for ch in range(64):
+            col = ch % 8
+            row = ch // 8
+            scene_pt = panel._plot.vb.mapViewToScene(QPointF(col + 0.5, row + 0.5))
+            hit = panel._channel_from_scene_pos(scene_pt)
+            assert hit == ch, f"格子 ({row}, {col}) 应命中 Ch {ch}，实际={hit}"
+            resolved.append(hit)
+        assert len(set(resolved)) == 64
+    finally:
+        panel.close()
+        qapp.processEvents()
+
+
+def test_calib_progress_compact_format_and_artifact_toggle(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(
+        default_source="mock",
+        default_sorter="pca_gmm_online",
+        default_grid_size=16,
+        auto_connect=False,
+        auto_start=False,
+    )
+    try:
+        win.show()
+        qapp.processEvents()
+
+        # 校准进度条采用紧凑格式，不因最大宽度 220px 被截断，完整文案写入 Tooltip
+        full_msg = "校准完成：已发现 93 个单元（32 通道）"
+        tpls = [
+            UnitTemplate(
+                channel_index=ch,
+                unit_id=1,
+                mean_waveform_uv=np.zeros(60, dtype=np.float32),
+            )
+            for ch in range(32)
+        ]
+        win.state.set_templates(tpls, is_calibrated=True)
+        win.state.set_calibration_status(
+            calibrating=False, progress=100, message=full_msg, is_calibrated=True
+        )
+        win.state.set_suppressed_artifact_count(18)
+        win._on_ui_tick()
+
+        fmt = win.calib_progress.format()
+        assert len(fmt) <= 18
+        assert "32U/32Ch" in fmt
+        assert win.calib_progress.toolTip() == full_msg
+        assert "已屏蔽伪迹: 18" in win.calib_status_label.text()
+
+        # 伪迹抑制复选框默认开启，切换后实时同步分选器状态
+        assert win.artifact_reject_check.isChecked() is True
+        assert win.worker._sorter._reject_coincident_artifacts is True
+        win.artifact_reject_check.setChecked(False)
+        assert win.worker._sorter._reject_coincident_artifacts is False
+        win.artifact_reject_check.setChecked(True)
+        assert win.worker._sorter._reject_coincident_artifacts is True
+    finally:
+        win.close()
+        qapp.processEvents()

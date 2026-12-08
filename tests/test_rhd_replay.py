@@ -21,7 +21,12 @@ def _write_qstring(buf: bytearray, text: str) -> None:
     buf.extend(encoded)
 
 
-def _build_synthetic_rhd(path: Path, num_channels: int = 4, num_blocks: int = 8) -> None:
+def _build_synthetic_rhd(
+    path: Path,
+    num_channels: int = 4,
+    num_blocks: int = 8,
+    spike_slices: list[tuple[int, int, int]] | None = None,
+) -> None:
     buf = bytearray()
     buf.extend(struct.pack("<I", 0xC6912702))
     buf.extend(struct.pack("<hh", 3, 2))
@@ -48,14 +53,21 @@ def _build_synthetic_rhd(path: Path, num_channels: int = 4, num_blocks: int = 8)
 
     spb = 128
     rng = np.random.default_rng(11)
+    injections = (
+        spike_slices
+        if spike_slices is not None
+        else [(blk, 45, 51) for blk in range(num_blocks)]
+    )
     for blk in range(num_blocks):
         ts = np.arange(blk * spb, (blk + 1) * spb, dtype="<i4")
         buf.extend(ts.tobytes())
         amp = np.full((num_channels, spb), 32768, dtype="<u2")
         noise = rng.integers(-25, 25, size=(num_channels, spb))
         amp = (amp.astype(np.int32) + noise).astype("<u2")
-        # 通道 0 注入明显的负向尖峰 (~ -200 uV -> ~ -1025 counts)
-        amp[0, 45:51] = (32768 - 1025)
+        for b_idx, start_i, end_i in injections:
+            if b_idx == blk:
+                # 通道 0 注入明显的负向尖峰 (~ -200 uV -> ~ -1025 counts)
+                amp[0, start_i:end_i] = 32768 - 1025
         buf.extend(amp.tobytes())
 
     path.write_bytes(bytes(buf))
@@ -108,3 +120,75 @@ def test_read_rhd_header_and_replay_source_contract(tmp_path: Path) -> None:
     finally:
         source.disconnect()
         assert source.is_connected() is False
+
+
+def test_rhd_replay_catches_block_boundary_sample_zero_crossing(tmp_path: Path) -> None:
+    # 通过扫描不同跨块偏移，构造一个滤波后恰好在块 2 首样点（index 0）发生向下过阈的 .rhd 文件
+    target_rhd: Path | None = None
+    expected_boundary_ts: list[int] = []
+    for raw_start in range(120, 129):
+        cand_path = tmp_path / f"boundary_{raw_start}.rhd"
+        injections = []
+        if raw_start + 6 <= 128:
+            injections.append((1, raw_start, raw_start + 6))
+        else:
+            injections.append((1, raw_start, 128))
+            injections.append((2, 0, raw_start + 6 - 128))
+        _build_synthetic_rhd(cand_path, num_channels=2, num_blocks=4, spike_slices=injections)
+        probe = RHDReplaySource(rhd_path=cand_path, active_channels=[0], realtime=False, loop=False)
+        probe.connect()
+        blks = list(probe.iter_filtered_blocks())
+        probe.disconnect()
+
+        all_ch0 = np.concatenate([b.samples_uv[0] for b in blks])
+        crossings = np.nonzero((all_ch0[1:] <= -50.0) & (all_ch0[:-1] > -50.0))[0] + 1
+        boundary_hits = [int(ts) for ts in crossings.tolist() if ts % 128 == 0]
+        if boundary_hits:
+            target_rhd = cand_path
+            expected_boundary_ts = boundary_hits
+            break
+
+    assert target_rhd is not None and expected_boundary_ts
+
+    source = RHDReplaySource(rhd_path=target_rhd, active_channels=[0], realtime=False, loop=False)
+    source.connect()
+    source.start_acquisition()
+    try:
+        collected_ts: set[int] = set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            for ev in source.poll_spike_events(max_events=256):
+                if ev.channel_index == 0:
+                    collected_ts.add(ev.timestamp)
+            if all(ts in collected_ts for ts in expected_boundary_ts):
+                break
+            time.sleep(0.01)
+        assert all(ts in collected_ts for ts in expected_boundary_ts), (
+            f"未检出块边界首样点过阈 {expected_boundary_ts}，实收={sorted(collected_ts)}"
+        )
+    finally:
+        source.disconnect()
+
+
+def test_rhd_replay_realtime_clock_accuracy(tmp_path: Path) -> None:
+    rhd_file = tmp_path / "timing_test.rhd"
+    # 60 块 * 128 样本 / 20000 Hz = 0.384 s
+    _build_synthetic_rhd(rhd_file, num_channels=2, num_blocks=60, spike_slices=[])
+
+    source = RHDReplaySource(rhd_path=rhd_file, realtime=True, loop=False)
+    source.connect()
+    t0 = time.perf_counter()
+    source.start_acquisition()
+    try:
+        received = 0
+        deadline = t0 + 2.0
+        while received < 60 and time.perf_counter() < deadline:
+            blks = source.poll_waveform_blocks(max_blocks=64)
+            received += len(blks)
+            if received < 60:
+                time.sleep(0.005)
+        elapsed_s = time.perf_counter() - t0
+        assert received == 60
+        assert 0.33 <= elapsed_s <= 0.50, f"实时回放速度异常：耗时 {elapsed_s:.3f}s（理论 0.384s）"
+    finally:
+        source.disconnect()

@@ -362,6 +362,7 @@ class StatusSnapshot:
     total_channels: int = 1024
     calibrated_channel_count: int = 0
     total_unit_count: int = 0
+    suppressed_artifact_count: int = 0
     last_error: str = ""
 
 
@@ -647,17 +648,30 @@ class UIStateStore:
                 self._trace_version += 1
 
     def record_focused_trace(self, block: WaveformBlock) -> None:
+        self.record_focused_trace_blocks((block,))
+
+    def record_focused_trace_blocks(self, blocks: Sequence[WaveformBlock]) -> None:
+        if not blocks:
+            return
         with self._lock:
-            matches = np.nonzero(block.channel_indices == self._focused_channel)[0]
-            if matches.size == 0:
-                return
-            row = block.samples_uv[int(matches[0])].astype(np.float32, copy=True)
-            self._trace_chunks.append(row)
-            self._trace_total_samples += int(row.shape[0])
-            while self._trace_total_samples > self._trace_maxlen and len(self._trace_chunks) > 1:
-                dropped = self._trace_chunks.popleft()
-                self._trace_total_samples -= int(dropped.shape[0])
-            self._trace_version += 1
+            focused = self._focused_channel
+            appended = False
+            for block in blocks:
+                matches = np.nonzero(block.channel_indices == focused)[0]
+                if matches.size == 0:
+                    continue
+                row = block.samples_uv[int(matches[0])].astype(np.float32, copy=True)
+                self._trace_chunks.append(row)
+                self._trace_total_samples += int(row.shape[0])
+                appended = True
+            if appended:
+                while (
+                    self._trace_total_samples > self._trace_maxlen
+                    and len(self._trace_chunks) > 1
+                ):
+                    dropped = self._trace_chunks.popleft()
+                    self._trace_total_samples -= int(dropped.shape[0])
+                self._trace_version += 1
 
     def get_focused_trace_snapshot(self, max_points: int = 2400) -> FocusedTraceSnapshot:
         with self._lock:
@@ -734,6 +748,32 @@ class UIStateStore:
     def set_error(self, message: str) -> None:
         with self._lock:
             self._status.last_error = message
+
+    def set_suppressed_artifact_count(self, count: int) -> None:
+        with self._lock:
+            self._status.suppressed_artifact_count = max(0, int(count))
+
+    def get_channel_name(self, channel_index: int) -> str:
+        with self._lock:
+            if 0 <= channel_index < len(self._channels):
+                return self._channels[channel_index].native_name
+            return f"Ch-{channel_index:03d}"
+
+    def get_channel_version_and_unit_count(self, channel_index: int) -> tuple[int, int]:
+        """O(1) 获取通道渲染版本号与单元数，避免版本号未变时拷贝全量波形。"""
+        with self._lock:
+            tpls = self._templates_by_channel.get(channel_index)
+            buf = self._channel_buffers.get(channel_index)
+            tpl_ver = self._template_version << 24
+            if buf is None:
+                return tpl_ver, (len(tpls) if tpls else 0)
+            if not tpls:
+                return buf.version + tpl_ver, len(buf.observed_units)
+            unit_ids = {t.unit_id for t in tpls}
+            for u in buf.observed_units:
+                if u > 0:
+                    unit_ids.add(u)
+            return buf.version + tpl_ver, len(unit_ids)
 
     def get_firing_rates(self, now_s: float | None = None) -> np.ndarray:
         with self._lock:
@@ -934,5 +974,6 @@ class UIStateStore:
                 total_channels=s.total_channels,
                 calibrated_channel_count=s.calibrated_channel_count,
                 total_unit_count=s.total_unit_count,
+                suppressed_artifact_count=s.suppressed_artifact_count,
                 last_error=s.last_error,
             )

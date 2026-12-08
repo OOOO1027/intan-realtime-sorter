@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import pyqtgraph as pg
@@ -51,6 +52,8 @@ class ChannelTileWidget(QFrame):
         self._last_version = -1
         self._last_rate_text = ""
         self._last_unit_count = -1
+        self._auto_y_updates = 0
+        self._last_auto_y_t = 0.0
 
         self._x_cache_len = 0
         self._x_cache_sr = 0.0
@@ -225,6 +228,8 @@ class ChannelTileWidget(QFrame):
             self._last_version = -1
             self._last_unit_count = -1
             self._auto_y_bounds = None
+            self._auto_y_updates = 0
+            self._last_auto_y_t = 0.0
             self.title_label.setText(f"{channel_name} (Ch {channel_index})")
 
     def set_display_mode(self, mode: str) -> None:
@@ -267,6 +272,8 @@ class ChannelTileWidget(QFrame):
     def set_y_scale(self, y_scale: str | float) -> None:
         self._y_scale = y_scale
         self._auto_y_bounds = None
+        self._auto_y_updates = 0
+        self._last_auto_y_t = 0.0
         if y_scale == "classic":
             self._apply_y_range(-260.0, 140.0)
         elif isinstance(y_scale, (int, float)):
@@ -280,6 +287,11 @@ class ChannelTileWidget(QFrame):
     def _update_auto_y_range(self, render_wfs: Sequence[np.ndarray]) -> None:
         if self._y_scale != "auto" or not render_wfs:
             return
+        now = time.monotonic()
+        if self._auto_y_updates >= 3 and (now - self._last_auto_y_t) < 0.5:
+            return
+        self._auto_y_updates += 1
+        self._last_auto_y_t = now
         mat = np.vstack(render_wfs)
         neg_p = max(60.0, float(-np.percentile(mat, 2)) * 1.25, abs(self._threshold_uv) * 1.35)
         pos_p = max(45.0, float(np.percentile(mat, 98)) * 1.35)
@@ -310,18 +322,20 @@ class ChannelTileWidget(QFrame):
             self._empty_sort_text.setPos(x_max * 0.5, 0.0)
         return self._x_axis
 
-    def refresh_header_only(self, state: UIStateStore, rate_hz: float) -> int:
-        """仅更新标题栏速率与单元数徽标（低开销），并返回当前版本号。"""
+    def refresh_header_only(
+        self, state: UIStateStore, rate_hz: float, unit_count: int | None = None
+    ) -> None:
+        """仅更新标题栏速率与单元数徽标（低开销）。"""
         rate_text = f"{rate_hz:.1f} Hz"
         if rate_text != self._last_rate_text:
             self._last_rate_text = rate_text
             self.rate_label.setText(rate_text)
 
-        snap = state.get_channel_snapshot(self._channel_index)
-        if snap.unit_count != self._last_unit_count:
-            self._last_unit_count = snap.unit_count
-            self.unit_badge.setText(f"{snap.unit_count} 单元")
-        return snap.version
+        if unit_count is None:
+            _, unit_count = state.get_channel_version_and_unit_count(self._channel_index)
+        if unit_count != self._last_unit_count:
+            self._last_unit_count = unit_count
+            self.unit_badge.setText(f"{unit_count} 单元")
 
     def refresh(self, state: UIStateStore, rate_hz: float) -> bool:
         """刷新标题与曲线；若版本号未变返回 False，否则完成重绘并返回 True。"""
@@ -329,6 +343,13 @@ class ChannelTileWidget(QFrame):
         if rate_text != self._last_rate_text:
             self._last_rate_text = rate_text
             self.rate_label.setText(rate_text)
+
+        version, unit_count = state.get_channel_version_and_unit_count(self._channel_index)
+        if unit_count != self._last_unit_count:
+            self._last_unit_count = unit_count
+            self.unit_badge.setText(f"{unit_count} 单元")
+        if version == self._last_version:
+            return False
 
         snap = state.get_channel_snapshot(self._channel_index)
         if snap.unit_count != self._last_unit_count:
@@ -508,13 +529,18 @@ class ChannelComparisonGrid(QScrollArea):
         for tile in self._tiles:
             tile.set_y_scale(y_scale)
 
-    def refresh_from_state(self, state: UIStateStore, rates_hz: np.ndarray) -> None:
+    def refresh_from_state(
+        self,
+        state: UIStateStore,
+        rates_hz: np.ndarray,
+        unit_counts: Mapping[int, int] | None = None,
+    ) -> None:
         visible_count = len(self._active_channels)
         if visible_count == 0:
             return
 
-        # 超过 16 通道时采用轮询预算（每帧最多重绘 16 个脏小窗，其余仅刷新率/徽标）以稳住 >=20 FPS
-        max_dirty = 16 if visible_count > 16 else visible_count
+        # 超过 16 通道时采用轮询预算（每帧最多重绘 10 个脏小窗，其余仅刷新率/徽标）以稳住 >=20 FPS
+        max_dirty = 10 if visible_count > 16 else visible_count
         repainted = 0
         start = self._rr_cursor % visible_count
         for offset in range(visible_count):
@@ -527,7 +553,8 @@ class ChannelComparisonGrid(QScrollArea):
                     repainted += 1
                     self._rr_cursor = (idx + 1) % visible_count
             else:
-                tile.refresh_header_only(state, rate)
+                u_cnt = unit_counts.get(ch, 0) if unit_counts is not None else None
+                tile.refresh_header_only(state, rate, unit_count=u_cnt)
 
     def _sync_tile_labels(self) -> None:
         for tile in self._tiles[: len(self._active_channels)]:

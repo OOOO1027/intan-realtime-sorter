@@ -64,6 +64,8 @@ class HeatmapOverviewPanel(QFrame):
         self._active_channels: list[int] = list(range(16))
         self._last_rates = np.zeros(1024, dtype=np.float32)
         self._last_unit_counts: dict[int, int] = {}
+        self._last_active_tuple: tuple[int, ...] = ()
+        self._last_max_rate: float = 10.0
         self._port_sep_lines: list[pg.InfiniteLine] = []
 
         self._setup_ui()
@@ -87,9 +89,10 @@ class HeatmapOverviewPanel(QFrame):
         self._graphics = pg.GraphicsLayoutWidget()
         self._graphics.setBackground(BG_INPUT)
         self._plot = self._graphics.addPlot()
-        self._plot.setAspectLocked(True)
+        self._plot.setAspectLocked(False)
         self._plot.invertY(True)
         self._plot.setMouseEnabled(x=False, y=False)
+        self._plot.vb.disableAutoRange()
         self._plot.hideButtons()
         self._plot.setMenuEnabled(False)
 
@@ -157,8 +160,14 @@ class HeatmapOverviewPanel(QFrame):
         layout.addWidget(self.filter_hint_label)
 
     def _rebuild_grid_axes(self) -> None:
-        self._plot.setXRange(0, self._cols, padding=0.02)
-        self._plot.setYRange(0, self._rows, padding=0.02)
+        self._plot.vb.setRange(
+            xRange=(0.0, float(self._cols)),
+            yRange=(0.0, float(self._rows)),
+            padding=0.02,
+            disableAutoRange=True,
+        )
+        self._last_active_tuple = ()
+        self._last_max_rate = 10.0
 
         for line in self._port_sep_lines:
             self._plot.removeItem(line)
@@ -266,20 +275,24 @@ class HeatmapOverviewPanel(QFrame):
 
         max_rate = max(10.0, float(np.max(mat)) if mat.size else 10.0)
         self._image_item.setImage(mat, autoLevels=False)
-        self._image_item.setLevels([0.0, max_rate])
+        if abs(max_rate - self._last_max_rate) > 1e-3:
+            self._image_item.setLevels([0.0, max_rate])
+            self._last_max_rate = max_rate
 
-        if self._active_channels:
-            xs = np.asarray(
-                [ch % self._cols + 0.5 for ch in self._active_channels], dtype=np.float32
-            )
-            ys = np.asarray(
-                [ch // self._cols + 0.5 for ch in self._active_channels], dtype=np.float32
-            )
-            self._active_scatter.setData(x=xs, y=ys)
-        else:
-            self._active_scatter.setData(x=[], y=[])
-
-        self._summary_label.setText(f"激活: {len(self._active_channels)} 通道")
+        active_tuple = tuple(self._active_channels)
+        if active_tuple != self._last_active_tuple:
+            self._last_active_tuple = active_tuple
+            if self._active_channels:
+                xs = np.asarray(
+                    [ch % self._cols + 0.5 for ch in self._active_channels], dtype=np.float32
+                )
+                ys = np.asarray(
+                    [ch // self._cols + 0.5 for ch in self._active_channels], dtype=np.float32
+                )
+                self._active_scatter.setData(x=xs, y=ys)
+            else:
+                self._active_scatter.setData(x=[], y=[])
+            self._summary_label.setText(f"激活: {len(self._active_channels)} 通道")
 
     def _channel_from_scene_pos(self, scene_pos) -> int | None:
         if not self._plot.sceneBoundingRect().contains(scene_pos):

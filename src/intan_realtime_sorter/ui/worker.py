@@ -35,9 +35,11 @@ class AcquisitionWorker:
         self._metadata: AcquisitionMetadata | None = None
         self._active_channels: list[int] = list(state.get_active_channels())
         self._global_threshold_uv: float = float(global_threshold_uv)
+        self._reject_coincident_artifacts: bool = True
 
         self._sorter: BaseSpikeSorter = create_sorter(sorter_name)
         self._sorter.configure(sample_rate_hz=state.sample_rate_hz, thresholds_uv=-50.0)
+        self._apply_artifact_rejection_locked(self._sorter)
         self._state.set_sorter_info(
             self._sorter.name,
             self._sorter.display_name or self._sorter.name,
@@ -211,6 +213,19 @@ class AcquisitionWorker:
                 for ch in active:
                     self._sorter.set_channel_threshold(ch, thr)
 
+    def set_artifact_rejection(self, enabled: bool) -> None:
+        """动态开启或关闭分选器的跨通道同步伪迹屏蔽。"""
+        flag = bool(enabled)
+        with self._control_lock:
+            self._reject_coincident_artifacts = flag
+            with self._sorter_lock:
+                self._apply_artifact_rejection_locked(self._sorter)
+
+    def _apply_artifact_rejection_locked(self, sorter: BaseSpikeSorter) -> None:
+        setter = getattr(sorter, "set_coincident_artifact_rejection", None)
+        if callable(setter):
+            setter(self._reject_coincident_artifacts)
+
     def switch_sorter(self, sorter_name: str) -> BaseSpikeSorter:
         """运行中热切换 BaseSpikeSorter 插件并清空旧分选状态。"""
         with self._control_lock:
@@ -226,11 +241,13 @@ class AcquisitionWorker:
 
             with self._sorter_lock:
                 new_sorter.configure(sample_rate_hz=sr, thresholds_uv=thr)
+                self._apply_artifact_rejection_locked(new_sorter)
                 for ch in active:
                     new_sorter.set_channel_threshold(ch, thr)
                 self._sorter = new_sorter
 
             self._state.clear_sorting_state()
+            self._state.set_suppressed_artifact_count(0)
             self._state.reset_latency_metrics()
             self._state.set_sorter_info(
                 new_sorter.name,
@@ -302,8 +319,7 @@ class AcquisitionWorker:
                     self._state.update_metrics(None, source.get_dropped_count())
                 continue
 
-            for block in blocks[-16:]:
-                self._state.record_focused_trace(block)
+            self._state.record_focused_trace_blocks(blocks[-16:])
 
             t_start = time.perf_counter()
             collected_snippets = []
@@ -311,10 +327,12 @@ class AcquisitionWorker:
                 sorter = self._sorter
                 for block in blocks:
                     collected_snippets.extend(sorter.process_block(block))
+                suppressed = int(getattr(sorter, "suppressed_artifact_count", 0))
             per_block_ms = ((time.perf_counter() - t_start) * 1000.0) / max(1, len(blocks))
 
             if collected_snippets:
                 self._state.record_snippets(collected_snippets)
+            self._state.set_suppressed_artifact_count(suppressed)
             self._state.update_metrics(per_block_ms, source.get_dropped_count())
 
     def _handle_calibration_step(self, blocks: Sequence[WaveformBlock]) -> None:
