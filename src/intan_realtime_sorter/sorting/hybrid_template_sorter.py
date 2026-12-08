@@ -29,6 +29,20 @@ def is_spikeinterface_available() -> bool:
     return importlib.util.find_spec("spikeinterface") is not None
 
 
+def _compute_core_window(mean_waveforms: np.ndarray, sample_rate_hz: float) -> tuple[int, int]:
+    """计算围绕动作电位主负峰的 ±0.5 ms 核心窗口，避免长尾背景噪声拉低余弦相似度。"""
+    n_samples = int(mean_waveforms.shape[1])
+    if n_samples <= 0:
+        return 0, 0
+    trough_idx = int(np.median(np.argmin(mean_waveforms, axis=1)))
+    half_w = max(6, int(round(0.0005 * float(sample_rate_hz))))
+    core_start = max(0, trough_idx - half_w)
+    core_end = min(n_samples, trough_idx + half_w + 1)
+    if core_end <= core_start:
+        return 0, n_samples
+    return core_start, core_end
+
+
 class _ChannelTemplateMatcher:
     """单通道 SVD 特征投影 + L2/余弦相似度混合模板匹配器。"""
 
@@ -52,7 +66,10 @@ class _ChannelTemplateMatcher:
         self._basis_mean: np.ndarray | None = None
         self._basis_T: np.ndarray | None = None
         self._mean_waveforms: np.ndarray | None = None  # (K, W)
-        self._norm_waveforms: np.ndarray | None = None  # (K, W)
+        self._core_norm_waveforms: np.ndarray | None = None  # (K, W_core)
+        self._core_start: int = 0
+        self._core_end: int = 0
+        self._min_cosines: np.ndarray | None = None  # (K,)
         self._max_distances: np.ndarray | None = None  # (K,)
         self._unit_ids: np.ndarray | None = None  # (K,)
 
@@ -99,8 +116,14 @@ class _ChannelTemplateMatcher:
         ts_span = int(np.max(all_ts) - np.min(all_ts))
         duration_s = max(1e-3, float(ts_span) / self.sample_rate_hz)
 
+        unique_labels = sorted(set(int(x) for x in labels))
+        raw_means = np.vstack(
+            [np.mean(waveforms[labels == lbl], axis=0) for lbl in unique_labels]
+        ).astype(np.float32)
+        core_start, core_end = _compute_core_window(raw_means, self.sample_rate_hz)
+
         templates: list[UnitTemplate] = []
-        for new_uid, raw_lbl in enumerate(sorted(set(int(x) for x in labels)), start=1):
+        for new_uid, raw_lbl in enumerate(unique_labels, start=1):
             mask = labels == raw_lbl
             cluster_wfs = waveforms[mask]
             cluster_proj = projected[mask]
@@ -114,6 +137,19 @@ class _ChannelTemplateMatcher:
                 self.min_rejection_distance, 0.25 * float(np.linalg.norm(mean_wf))
             )
             max_dist = max(med_d + self.rejection_sigma * max(mad_d, 1e-3), scale_floor)
+
+            # 在主峰核心窗内计算类内余弦下限，避免低信噪比条件下全窗背景噪声导致误拒识
+            core_tpl = mean_wf[core_start:core_end]
+            core_tpl_norm = core_tpl / max(float(np.linalg.norm(core_tpl)), 1e-6)
+            core_cluster = cluster_wfs[:, core_start:core_end]
+            c_norms = np.maximum(
+                np.linalg.norm(core_cluster, axis=1, keepdims=True), np.float32(1e-6)
+            )
+            cluster_cos = (core_cluster / c_norms) @ core_tpl_norm
+            unit_min_cos = max(
+                0.35, min(self.min_cosine_similarity, float(np.percentile(cluster_cos, 5)) - 0.12)
+            )
+
             center = np.mean(cluster_proj, axis=0).astype(np.float32)
             isi_viol = compute_isi_violation_rate(cluster_ts, self.sample_rate_hz)
             snr = abs(float(np.min(mean_wf))) / max(float(noise_std_uv), 1e-3)
@@ -132,6 +168,7 @@ class _ChannelTemplateMatcher:
                         "spikeinterface_available": is_spikeinterface_available(),
                         "n_calib_spikes": int(np.sum(mask)),
                         "isi_violation_rate": isi_viol,
+                        "min_cosine_similarity": float(unit_min_cos),
                         "snr": snr,
                     },
                 )
@@ -168,12 +205,17 @@ class _ChannelTemplateMatcher:
             b_mean = np.asarray(basis_mean, dtype=np.float32)
             b_T = np.asarray(basis_T, dtype=np.float32)
 
-        norms = np.linalg.norm(mean_wfs, axis=1, keepdims=True)
-        norms = np.maximum(norms, np.float32(1e-6))
+        core_start, core_end = _compute_core_window(mean_wfs, self.sample_rate_hz)
+        core_wfs = mean_wfs[:, core_start:core_end]
+        core_norms = np.maximum(
+            np.linalg.norm(core_wfs, axis=1, keepdims=True), np.float32(1e-6)
+        )
 
         enriched: list[UnitTemplate] = []
         max_dists: list[float] = []
+        min_cosines: list[float] = []
         unit_ids: list[int] = []
+        default_cos = min(self.min_cosine_similarity, 0.55)
         for tpl in sorted_tpls:
             max_d = float(tpl.max_distance)
             if max_d <= 0.0:
@@ -201,13 +243,17 @@ class _ChannelTemplateMatcher:
                 )
             )
             max_dists.append(max_d)
+            min_cosines.append(float(extra.get("min_cosine_similarity", default_cos)))
             unit_ids.append(tpl.unit_id)
 
         self._templates = enriched
         self._basis_mean = b_mean
         self._basis_T = b_T
         self._mean_waveforms = mean_wfs
-        self._norm_waveforms = (mean_wfs / norms).astype(np.float32)
+        self._core_start = core_start
+        self._core_end = core_end
+        self._core_norm_waveforms = (core_wfs / core_norms).astype(np.float32)
+        self._min_cosines = np.asarray(min_cosines, dtype=np.float32)
         self._max_distances = np.asarray(max_dists, dtype=np.float32)
         self._unit_ids = np.asarray(unit_ids, dtype=np.int32)
 
@@ -220,27 +266,31 @@ class _ChannelTemplateMatcher:
         assert self._basis_mean is not None
         assert self._basis_T is not None
         assert self._mean_waveforms is not None
-        assert self._norm_waveforms is not None
+        assert self._core_norm_waveforms is not None
+        assert self._min_cosines is not None
         assert self._max_distances is not None
         assert self._unit_ids is not None
 
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
         projected = ((waveforms - self._basis_mean) @ self._basis_T).astype(np.float32)
 
-        # 计算各片段到各模板的 L2 距离与余弦相似度 -> (N, K)
+        # 全窗 L2 距离 + 主峰核心窗余弦相似度双门限匹配
         l2_dists = np.linalg.norm(
             waveforms[:, None, :] - self._mean_waveforms[None, :, :],
             axis=2,
         )
-        wf_norms = np.maximum(np.linalg.norm(waveforms, axis=1, keepdims=True), np.float32(1e-6))
-        cos_sims = (waveforms / wf_norms) @ self._norm_waveforms.T
+        core_wfs = waveforms[:, self._core_start : self._core_end]
+        core_norms = np.maximum(
+            np.linalg.norm(core_wfs, axis=1, keepdims=True), np.float32(1e-6)
+        )
+        cos_sims = (core_wfs / core_norms) @ self._core_norm_waveforms.T
 
         nearest_idx = np.argmin(l2_dists, axis=1)
         row_ids = np.arange(len(snippets))
         best_l2 = l2_dists[row_ids, nearest_idx]
         best_cos = cos_sims[row_ids, nearest_idx]
         accepted = (best_l2 <= self._max_distances[nearest_idx]) & (
-            best_cos >= self.min_cosine_similarity
+            best_cos >= self._min_cosines[nearest_idx]
         )
 
         matched: list[SpikeSnippet] = []

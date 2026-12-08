@@ -327,6 +327,7 @@ class RasterSnapshot:
     point_unit_ids: np.ndarray
     window_start_s: float
     window_end_s: float
+    version: int = 0
 
 
 @dataclass(slots=True)
@@ -486,6 +487,7 @@ class UIStateStore:
         self._channel_buffers: dict[int, ChannelSnippetBuffer] = {}
         self._templates_by_channel: dict[int, list[UnitTemplate]] = {}
         self._template_version: int = 0
+        self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
         self._latency_window: deque[float] = deque(maxlen=30)
@@ -556,6 +558,7 @@ class UIStateStore:
                 self._raster_events.append((snip.timestamp, snip.channel_index, snip.unit_id))
                 if snip.timestamp > self._latest_timestamp:
                     self._latest_timestamp = snip.timestamp
+            self._raster_version += 1
 
     def set_templates(self, templates: Sequence[UnitTemplate], is_calibrated: bool) -> None:
         with self._lock:
@@ -566,6 +569,7 @@ class UIStateStore:
                 ch_list.sort(key=lambda t: t.unit_id)
             self._templates_by_channel = dict(grouped)
             self._template_version += 1
+            self._raster_version += 1
             for ch_idx in grouped:
                 buf = self._channel_buffers.get(ch_idx)
                 if buf is not None:
@@ -578,6 +582,7 @@ class UIStateStore:
         with self._lock:
             self._templates_by_channel.clear()
             self._template_version += 1
+            self._raster_version += 1
             for buf in self._channel_buffers.values():
                 buf.clear_sorting_labels()
             self._raster_events = deque(
@@ -597,6 +602,17 @@ class UIStateStore:
                     sum(self._latency_window) / len(self._latency_window)
                 )
             self._status.dropped_count = int(dropped_count)
+
+    def reset_latency_metrics(self) -> None:
+        with self._lock:
+            self._latency_window.clear()
+            self._status.last_batch_latency_ms = 0.0
+            self._status.avg_batch_latency_ms = 0.0
+
+    @property
+    def raster_version(self) -> int:
+        with self._lock:
+            return self._raster_version
 
     def set_connection_state(self, connected: bool, running: bool) -> None:
         with self._lock:
@@ -732,12 +748,14 @@ class UIStateStore:
         active_channels: Sequence[int],
         window_seconds: float = 5.0,
         include_unsorted: bool = True,
+        max_points: int = 2400,
     ) -> RasterSnapshot:
         with self._lock:
             sr = max(1.0, self._sample_rate_hz)
             win_samples = int(round(window_seconds * sr))
             end_ts = self._latest_timestamp
             start_ts = max(0, end_ts - win_samples)
+            cutoff_ts = start_ts - (win_samples // 10)
             active_set = set(int(ch) for ch in active_channels)
 
             row_keys_set: set[tuple[int, int]] = set()
@@ -751,7 +769,9 @@ class UIStateStore:
                             row_keys_set.add((ch, uid))
 
             filtered_events: list[tuple[int, int, int]] = []
-            for ts, ch, uid in self._raster_events:
+            for ts, ch, uid in reversed(self._raster_events):
+                if ts < cutoff_ts:
+                    break
                 if ch not in active_set:
                     continue
                 if ts < start_ts:
@@ -760,6 +780,9 @@ class UIStateStore:
                     continue
                 filtered_events.append((ts, ch, uid))
                 row_keys_set.add((ch, uid))
+                if len(filtered_events) >= max_points:
+                    break
+            filtered_events.reverse()
 
             if not row_keys_set and active_channels:
                 for ch in active_channels[: min(8, len(active_channels))]:
@@ -780,6 +803,7 @@ class UIStateStore:
                     point_unit_ids=np.empty(0, dtype=np.int32),
                     window_start_s=start_ts / sr,
                     window_end_s=max(end_ts / sr, window_seconds),
+                    version=self._raster_version,
                 )
 
             x_sec = np.asarray([ts / sr for ts, _, _ in filtered_events], dtype=np.float64)
@@ -798,6 +822,7 @@ class UIStateStore:
                 point_unit_ids=p_uids,
                 window_start_s=win_start_s,
                 window_end_s=win_end_s,
+                version=self._raster_version,
             )
 
     def get_status_snapshot(self) -> StatusSnapshot:

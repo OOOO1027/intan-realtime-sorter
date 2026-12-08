@@ -388,3 +388,139 @@ def test_parse_channel_query_gracefully_ignores_out_of_range_channels() -> None:
 
     with pytest.raises(ValueError):
         parse_channel_query_with_warnings("33, 64", ch32)
+
+
+def test_channel_tile_y_scale_modes_and_auto_fit(qapp) -> None:
+    from intan_realtime_sorter.ui.channel_grid import ChannelTileWidget
+
+    state = UIStateStore(num_channels=32, sample_rate_hz=20000.0)
+    tile = ChannelTileWidget(channel_index=0)
+    try:
+        # 注入 ±75 µV 真实幅值范围波形，验证自适应 Y 轴紧贴波形而非固定 [-260, 140]
+        t_axis = np.arange(60, dtype=np.float32) - 20.0
+        wf = (-58.0 * np.exp(-0.5 * (t_axis / 2.5) ** 2) + 22.0).astype(np.float32)
+        snips = [
+            SpikeSnippet(
+                timestamp=1000 + i * 200,
+                channel_index=0,
+                waveform_uv=wf.copy(),
+                unit_id=1,
+            )
+            for i in range(20)
+        ]
+        state.record_snippets(snips)
+        tile.set_threshold_uv(-35.0)
+        tile.set_y_scale("auto")
+        tile.refresh(state, rate_hz=20.0)
+        y_lo, y_hi = tile.current_y_range
+        assert -120.0 <= y_lo < -55.0 and 35.0 < y_hi <= 100.0
+
+        tile.set_y_scale(100.0)
+        y_lo_100, y_hi_100 = tile.current_y_range
+        assert y_lo_100 < -90.0 and y_hi_100 > 90.0 and abs(y_lo_100 + y_hi_100) < 1e-3
+
+        tile.set_y_scale("classic")
+        y_lo_c, y_hi_c = tile.current_y_range
+        assert y_lo_c < -240.0 and y_hi_c > 130.0
+    finally:
+        tile.close()
+
+
+def test_raster_panel_high_rate_batched_rendering_fast(qapp) -> None:
+    from intan_realtime_sorter.ui.raster_panel import JointRasterPanel
+
+    state = UIStateStore(num_channels=32, sample_rate_hz=20000.0)
+    panel = JointRasterPanel()
+    try:
+        snips = [
+            SpikeSnippet(
+                timestamp=20000 + i * 25,
+                channel_index=i % 16,
+                waveform_uv=np.zeros(60, dtype=np.float32),
+                unit_id=(i % 3) + 1,
+            )
+            for i in range(3000)
+        ]
+        state.record_snippets(snips)
+
+        t0 = time.perf_counter()
+        panel.refresh_from_state(state, list(range(16)))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 250.0
+        assert len(panel._last_row_labels) >= 16
+        # 第二次无变化刷新应直接命中版本号缓存跳过
+        t1 = time.perf_counter()
+        panel.refresh_from_state(state, list(range(16)))
+        assert (time.perf_counter() - t1) * 1000.0 < 10.0
+    finally:
+        panel.close()
+
+
+def test_worker_reports_per_block_latency() -> None:
+    from intan_realtime_sorter.core.types import AcquisitionMetadata, WaveformBlock
+    from intan_realtime_sorter.io.base import BaseDataSource
+    from intan_realtime_sorter.ui.worker import AcquisitionWorker
+
+    class _BatchBurstSource(BaseDataSource):
+        def __init__(self) -> None:
+            self._connected = False
+            self._sent = False
+
+        def connect(self) -> AcquisitionMetadata:
+            self._connected = True
+            return AcquisitionMetadata(sample_rate_hz=20000.0, num_channels=4, source_name="Burst")
+
+        def disconnect(self) -> None:
+            self._connected = False
+
+        def is_connected(self) -> bool:
+            return self._connected
+
+        def start_acquisition(self) -> None:
+            pass
+
+        def stop_acquisition(self) -> None:
+            pass
+
+        def set_active_waveform_channels(self, channel_indices) -> None:
+            pass
+
+        def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
+            pass
+
+        def poll_waveform_blocks(self, max_blocks: int = 32) -> list[WaveformBlock]:
+            if self._sent:
+                return []
+            self._sent = True
+            ch = np.array([0, 1, 2, 3], dtype=np.int32)
+            return [
+                WaveformBlock(
+                    timestamp_start=i * 128,
+                    sample_rate_hz=20000.0,
+                    channel_indices=ch,
+                    samples_uv=np.zeros((4, 128), dtype=np.float32),
+                )
+                for i in range(10)
+            ]
+
+        def poll_spike_events(self, max_events: int = 4096) -> list[SpikeEvent]:
+            return []
+
+        def get_dropped_count(self) -> int:
+            return 0
+
+    state = UIStateStore(num_channels=4, sample_rate_hz=20000.0)
+    worker = AcquisitionWorker(state=state, sorter_name="threshold_only")
+    worker.connect(_BatchBurstSource())
+    worker.start_acquisition()
+    try:
+        deadline = time.monotonic() + 2.0
+        while (
+            time.monotonic() < deadline
+            and state.get_status_snapshot().last_batch_latency_ms <= 0
+        ):
+            time.sleep(0.01)
+        snap = state.get_status_snapshot()
+        assert 0.0 < snap.last_batch_latency_ms < 5.0
+    finally:
+        worker.disconnect()

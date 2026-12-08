@@ -225,9 +225,19 @@ class MainWindow(QMainWindow):
         self.grid_size_combo.currentIndexChanged.connect(self._on_grid_size_changed)
         row2.addWidget(self.grid_size_combo)
 
+        row2.addWidget(QLabel("Y 轴："))
+        self.yscale_combo = QComboBox()
+        self.yscale_combo.addItem("自动适应", "auto")
+        self.yscale_combo.addItem("±100 µV", 100.0)
+        self.yscale_combo.addItem("±200 µV", 200.0)
+        self.yscale_combo.addItem("±400 µV", 400.0)
+        self.yscale_combo.addItem("经典 (-260~140)", "classic")
+        self.yscale_combo.currentIndexChanged.connect(self._on_y_scale_changed)
+        row2.addWidget(self.yscale_combo)
+
         row2.addWidget(self._make_vsep())
         legend_label = QLabel(
-            "图例：灰白=原始波形  彩色=分选单元  粗线=均值模板  双击通道小窗=2D聚类与ISI详情"
+            "图例：灰白=原始  彩色=分选单元  粗线=模板  双击=聚类与ISI"
         )
         legend_label.setObjectName("MutedLabel")
         row2.addWidget(legend_label)
@@ -386,6 +396,12 @@ class MainWindow(QMainWindow):
         mode = str(self.display_mode_combo.currentData() or "split")
         self.channel_grid.set_display_mode(mode)
 
+    def _on_y_scale_changed(self) -> None:
+        y_scale = self.yscale_combo.currentData()
+        if y_scale is None:
+            y_scale = "auto"
+        self.channel_grid.set_y_scale(y_scale)
+
     def _on_grid_size_changed(self) -> None:
         new_size = int(self.grid_size_combo.currentData() or 16)
         self._grid_size = new_size
@@ -518,7 +534,7 @@ class MainWindow(QMainWindow):
 
         status = self._state.get_status_snapshot()
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
-        self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms")
+        self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms/块")
         self.dropped_label.setText(f"丢帧数: {status.dropped_count}")
         self.active_ch_label.setText(
             f"激活通道: {status.active_channel_count} / {status.total_channels}"
