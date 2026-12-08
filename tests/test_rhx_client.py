@@ -54,6 +54,7 @@ _SAMPLE_RATE = 30000.0
 _WAVE_MAGIC = 0x2EF07A08
 _SPIKE_MAGIC = 0x3AE2710F
 _TCP_SOCKET_NAMES = {
+    "tcpcommandsocket": "TCPCommandSocket",
     "tcpwaveformdatasocket": "TCPWaveformDataSocket",
     "tcpspikedatasocket": "TCPSpikeDataSocket",
 }
@@ -79,6 +80,10 @@ class _FakeRHX:
         self.data_port_status = {
             "TCPWaveformDataSocket": data_port_status,
             "TCPSpikeDataSocket": data_port_status,
+        }
+        # RHX 三个 TCP 通信项的断线策略默认都是 Disconnected。
+        self.status_on_disconnect = {
+            name: "Disconnected" for name in _TCP_SOCKET_NAMES.values()
         }
 
         offsets: list[int] = []
@@ -208,7 +213,9 @@ class _FakeRHX:
             socket_name, _, attribute = param.partition(".")
             key = _TCP_SOCKET_NAMES.get(socket_name)
             if key is not None and attribute == "status":
-                return f"Return: {key}.status {self.data_port_status[key]}"
+                return f"Return: {key}.status {self.data_port_status.get(key, 'Pending')}"
+            if key is not None and attribute == "statusonclientdisconnect":
+                return f"Return: {key}.StatusOnClientDisconnect {self.status_on_disconnect[key]}"
         if len(param) > 2 and param[1] == "." and param[0].isalpha():
             return self._reply_for_port(param[0], param[2:])
         if "-" in param and "." in param:
@@ -248,6 +255,11 @@ class _FakeRHX:
             if key is not None and attribute == "status":
                 self.data_port_status[key] = (
                     "Disconnected" if value == "disconnected" else "Pending"
+                )
+                return
+            if key is not None and attribute == "statusonclientdisconnect":
+                self.status_on_disconnect[key] = (
+                    "Pending" if value == "pending" else "Disconnected"
                 )
                 return
         if "." not in param or "-" not in param.split(".", 1)[0]:
@@ -491,6 +503,22 @@ def test_auto_enables_data_ports_when_disconnected() -> None:
             _assert_block_mapping(_wait_block_for(client, [0, 1]), [0, 1])
         finally:
             client.stop_acquisition()
+
+
+def test_connect_arms_status_on_client_disconnect() -> None:
+    """connect() 应把三个 TCP 通信项的断线策略改成 Pending。
+
+    RHX 默认 ``StatusOnClientDisconnect=Disconnected``，客户端一断就关监听，
+    下次必须人工点 Connect；改成 Pending 后断开会自动重新 listen。
+    """
+    with _running_client(channels_per_port=(16,)) as (server, client):
+        assert server.status_on_disconnect == {
+            name: "Disconnected" for name in _TCP_SOCKET_NAMES.values()
+        }
+        client.connect()
+        assert server.status_on_disconnect == {
+            name: "Pending" for name in _TCP_SOCKET_NAMES.values()
+        }
 
 
 def test_waveform_blocks_and_spike_events() -> None:

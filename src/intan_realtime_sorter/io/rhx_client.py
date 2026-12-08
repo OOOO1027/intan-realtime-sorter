@@ -347,6 +347,8 @@ class RHXClient(BaseDataSource):
             self._command_sock = self._connect_socket(self.config.command_port, "命令")
             self._command_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._command_sock.settimeout(self.config.socket_timeout_s)
+            # 先把自己的断线策略改成 Pending，避免本次会话结束后 RHX 把端口关成 Disconnected。
+            self._configure_socket_persistence()
 
             self._controller_type = (self._query_one("type") or "").strip()
             sample_rate = _parse_number(self._query_one("sampleratehertz"))
@@ -827,6 +829,22 @@ class RHXClient(BaseDataSource):
             f"（重试 {_CONNECT_RETRIES} 次仍失败：{last_error}）。"
             "请确认 RHX 已启动并在 Network → Remote TCP Control 中打开该端口。"
         ) from last_error
+
+    def _configure_socket_persistence(self) -> None:
+        """让 RHX 在客户端断开后回到 Pending（继续监听），免去手工点 Connect。
+
+        RHX 三个 TCP 通信项的 ``StatusOnClientDisconnect`` 默认是 ``Disconnected``：
+        客户端一断，RHX 就关闭监听，下一次必须人工在 Remote TCP Control 里点 Connect。
+        这里在连接成功时立即改成 ``Pending``，会话结束后端口会自动 ``listen()``。
+        """
+        sockets = ("TCPCommandSocket", "TCPWaveformDataSocket", "TCPSpikeDataSocket")
+        self._send_commands(
+            [f"set {name}.StatusOnClientDisconnect Pending" for name in sockets]
+        )
+        replies = self._query_batch([f"{name}.StatusOnClientDisconnect" for name in sockets])
+        for name, reply in zip(sockets, replies):
+            if (reply or "").strip().lower() != "pending":
+                logger.warning("RHX %s 未能切到 Pending（当前返回 %r）", name, reply)
 
     def _ensure_data_ports_listening(self) -> None:
         """确保 RHX 的 5001/5002 数据端口处于监听状态（等价于 GUI 里的 Connect 按钮）。
