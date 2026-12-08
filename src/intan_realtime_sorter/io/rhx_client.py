@@ -75,14 +75,11 @@ _ITEM_BY_FLAG: dict[str, str] = {**_BAND_ITEM_BY_NAME, _SPIKE_FLAG: _SPIKE_ITEM_
 #: 只有 RHS 刺激/记录控制器才存在 DC 与 STIM 两个频段。
 _STIM_ONLY_BANDS: tuple[str, ...] = ("dc", "stim")
 
-#: 控制器类型（``get type`` 的返回）决定 SPI 端口数量，见 RHX maxNumSPIPorts()。
-_NUM_SPI_PORTS_BY_CONTROLLER: dict[str, int] = {
-    "ControllerRecordUSB2": 4,
-    "ControllerRecordUSB3": 8,
-    "ControllerStimRecord": 4,
-}
+#: RHX 最多 8 个 SPI 端口（RHD Recording Controller）；实际端口数靠逐个探测，
+#: 因为 Playback / Synthetic / 少端口控制器只会创建实际存在的端口状态项。
+_MAX_SPI_PORTS = 8
+_PORT_PROBE_TIMEOUT_S = 2.0
 _STIM_CONTROLLER_TYPE = "ControllerStimRecord"
-_DEFAULT_NUM_SPI_PORTS = 8
 
 #: 命令端口按块发送：每条命令独立成段，避免 RHX 端按 ``;`` 切分时截断命令。
 _COMMAND_CHUNK = 16
@@ -97,6 +94,10 @@ _RECV_CHUNK_BYTES = 1 << 18
 _RECV_TIMEOUT_S = 0.02
 _RECV_BUFFER_BYTES = 1 << 20
 _RESYNC_WARNING_INTERVAL_S = 2.0
+#: RHX 在客户端断开后要过一小会儿才会重新监听；连接失败时按这个节奏重试。
+_CONNECT_RETRIES = 6
+_CONNECT_RETRY_DELAY_S = 0.2
+_CONNECT_ATTEMPT_TIMEOUT_S = 1.0
 #: 连续多少个数据块都无法对齐就判定为“布局未知”，停止波形解析并给出可操作提示。
 _MAX_WAVEFORM_RESYNC_STREAK = 100
 
@@ -209,6 +210,16 @@ def _parse_number(raw: str | None) -> float | None:
     if match is None:
         return None
     return float(match.group(0))
+
+
+def _marker_matches(marker_name: str, expected: str) -> bool:
+    """判断回执里的参数名是否对应期望参数。
+
+    TCP 通信项的回执会把子参数拼进参数名（如 ``TCPWaveformDataSocket.status``），
+    因此除完全相等外还接受 ``.<expected>`` 后缀。
+    """
+    lowered = marker_name.lower()
+    return lowered == expected or lowered.endswith("." + expected)
 
 
 # ---------------------------------------------------------------------------
@@ -331,12 +342,11 @@ class RHXClient(BaseDataSource):
             return self._metadata
 
         try:
-            self._command_sock = socket.create_connection(
-                (self.config.host, self.config.command_port),
-                timeout=self.config.socket_timeout_s,
-            )
+            self._command_sock = self._connect_socket(self.config.command_port, "命令")
             self._command_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._command_sock.settimeout(self.config.socket_timeout_s)
+            # 先把自己的断线策略改成 Pending，避免本次会话结束后 RHX 把端口关成 Disconnected。
+            self._configure_socket_persistence()
 
             self._controller_type = (self._query_one("type") or "").strip()
             sample_rate = _parse_number(self._query_one("sampleratehertz"))
@@ -373,12 +383,6 @@ class RHXClient(BaseDataSource):
                 self._sample_rate_hz,
             )
             return self._metadata
-        except OSError as exc:
-            self._close_command_socket()
-            raise RHXConnectionError(
-                f"无法连接 Intan RHX 命令端口 {self.config.host}:{self.config.command_port}"
-                "（请确认 RHX 已启动，且 Network → Remote TCP Control 已打开）"
-            ) from exc
         except Exception:
             self._close_command_socket()
             raise
@@ -439,6 +443,8 @@ class RHXClient(BaseDataSource):
             for index, flag, value in plan:
                 self._band_flags[index][flag] = value
             self._rebuild_layout()
+            # RHX 的 5001/5002 只有在 GUI 里点过 Connect 才监听；这里用 5000 端口代劳。
+            self._ensure_data_ports_listening()
 
         # 4) 依据最终开关打开数据端口并启动接收线程。
         self._waveform_buffer.clear()
@@ -650,7 +656,7 @@ class RHXClient(BaseDataSource):
             values: list[str | None] = []
             cursor = 0
             for name in expected:
-                while cursor < len(matches) and matches[cursor][0].lower() != name:
+                while cursor < len(matches) and not _marker_matches(matches[cursor][0], name):
                     cursor += 1
                 if cursor >= len(matches):
                     values.append(None)
@@ -669,13 +675,18 @@ class RHXClient(BaseDataSource):
     # ------------------------------------------------------------------
 
     def _read_channel_table(self) -> None:
-        """用 ``get <端口字母>.numberamplifierchannels`` 逐个 SPI 端口枚举放大器通道。"""
-        num_ports = _NUM_SPI_PORTS_BY_CONTROLLER.get(
-            self._controller_type, _DEFAULT_NUM_SPI_PORTS
-        )
-        params = [f"{chr(ord('a') + i)}.numberamplifierchannels" for i in range(num_ports)]
-        replies = self._query_batch(params)
-        counts = [int(_parse_number(reply) or 0) for reply in replies]
+        """逐个 SPI 端口探测放大器通道数，遇到不存在的端口即停止。
+
+        RHX 在 Playback / Synthetic / 少端口控制器下只为实际存在的端口创建状态项，
+        查询不存在的端口会返回 ``Unrecognized parameter``（没有 ``Return:`` 标记）。
+        因此这里不能按控制器类型盲目批量查询，否则回执数量不足会误判为协议错误。
+        """
+        counts: list[int] = []
+        for offset in range(_MAX_SPI_PORTS):
+            count = self._probe_port_count(chr(ord("a") + offset))
+            if count is None:
+                break
+            counts.append(count)
 
         native_names: list[str] = []
         for port, count in enumerate(counts):
@@ -694,6 +705,43 @@ class RHXClient(BaseDataSource):
             raise RHXProtocolError(
                 "RHX 报出的放大器通道数为 0：请确认 RHD 头级已连接且 RHX 中已识别到通道。"
             )
+
+    def _probe_port_count(self, port_letter: str) -> int | None:
+        """探测单个 SPI 端口是否存在及其放大器通道数；端口不存在时返回 ``None``。"""
+        param = f"{port_letter}.numberamplifierchannels"
+        expected_name = "numberamplifierchannels"
+        with self._command_lock:
+            self._send_commands([f"get {param}", "get runmode"])
+            deadline = time.monotonic() + _PORT_PROBE_TIMEOUT_S
+            try:
+                while True:
+                    text = self._command_rx.decode("latin-1")
+                    matches = _RETURN_MARKER_RE.findall(text)
+                    if any(
+                        _marker_matches(name, "runmode") and value.strip()
+                        for name, value in matches
+                    ):
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        chunk = self._require_command_socket().recv(65536)
+                    except socket.timeout:
+                        continue
+                    except OSError as exc:
+                        raise RHXConnectionError(f"读取 RHX 命令端口失败：{exc}") from exc
+                    if not chunk:
+                        raise RHXConnectionError("RHX 命令端口连接已被对端关闭。")
+                    self._command_rx += chunk
+
+                text = self._command_rx.decode("latin-1")
+                for name, value in _RETURN_MARKER_RE.findall(text):
+                    if _marker_matches(name, expected_name):
+                        return int(_parse_number(value) or 0)
+                return None
+            finally:
+                # 哨兵 runmode 已在上方循环中收齐并随缓冲清空，避免残留在 socket 污染后续批量查询。
+                self._command_rx.clear()
 
     def _read_thresholds(self) -> None:
         """读取全通道当前 Spike 检测阈值（每个通道一条 ``get``，批量下发按序对齐）。"""
@@ -765,20 +813,72 @@ class RHXClient(BaseDataSource):
     # 数据端口与接收线程
     # ------------------------------------------------------------------
 
+    def _connect_socket(self, port: int, label: str) -> socket.socket:
+        """带退避重试地连接 RHX 端口。
+
+        RHX 的数据/命令端口都是单客户端：上一个客户端断开后，GUI 事件循环要过一会儿
+        才会重新 ``listen()``。若立即重连会撞上这个空窗，因此按固定节奏重试几次。
+        """
+        last_error: OSError | None = None
+        for attempt in range(_CONNECT_RETRIES):
+            try:
+                return socket.create_connection(
+                    (self.config.host, port),
+                    timeout=min(self.config.socket_timeout_s, _CONNECT_ATTEMPT_TIMEOUT_S),
+                )
+            except OSError as exc:
+                last_error = exc
+                if attempt + 1 < _CONNECT_RETRIES:
+                    time.sleep(_CONNECT_RETRY_DELAY_S)
+        raise RHXConnectionError(
+            f"无法连接 Intan RHX {label}端口 {self.config.host}:{port}"
+            f"（重试 {_CONNECT_RETRIES} 次仍失败：{last_error}）。"
+            "请确认 RHX 已启动并在 Network → Remote TCP Control 中打开该端口。"
+        ) from last_error
+
+    def _configure_socket_persistence(self) -> None:
+        """让 RHX 在客户端断开后回到 Pending（继续监听），免去手工点 Connect。
+
+        RHX 三个 TCP 通信项的 ``StatusOnClientDisconnect`` 默认是 ``Disconnected``：
+        客户端一断，RHX 就关闭监听，下一次必须人工在 Remote TCP Control 里点 Connect。
+        这里在连接成功时立即改成 ``Pending``，会话结束后端口会自动 ``listen()``。
+        """
+        sockets = ("TCPCommandSocket", "TCPWaveformDataSocket", "TCPSpikeDataSocket")
+        self._send_commands(
+            [f"set {name}.StatusOnClientDisconnect Pending" for name in sockets]
+        )
+        replies = self._query_batch([f"{name}.StatusOnClientDisconnect" for name in sockets])
+        for name, reply in zip(sockets, replies):
+            if (reply or "").strip().lower() != "pending":
+                logger.warning("RHX %s 未能切到 Pending（当前返回 %r）", name, reply)
+
+    def _ensure_data_ports_listening(self) -> None:
+        """确保 RHX 的 5001/5002 数据端口处于监听状态（等价于 GUI 里的 Connect 按钮）。
+
+        ``set <socket>.status Pending`` 在 RHX 内部就是 ``attemptNewConnection()``；
+        很多实验员只记得开 Command 端口，忘了点数据端口的 Connect，这里自动补上。
+        """
+        changed = False
+        for socket_name in ("TCPWaveformDataSocket", "TCPSpikeDataSocket"):
+            status = (self._query_one(f"{socket_name}.status") or "").strip().lower()
+            if status == "disconnected":
+                self._send_commands([f"set {socket_name}.status pending"])
+                changed = True
+                logger.info("RHX %s 原本未监听，已自动切到 Pending", socket_name)
+            elif status == "connected":
+                logger.warning(
+                    "RHX %s 当前处于 Connected 状态，可能已被其它客户端或残留连接占用",
+                    socket_name,
+                )
+        if changed:
+            self._query_one("runmode")
+
     def _open_data_sockets(self) -> None:
         for port, label in (
             (self.config.waveform_port, "波形"),
             (self.config.spike_port, "Spike"),
         ):
-            try:
-                sock = socket.create_connection(
-                    (self.config.host, port), timeout=self.config.socket_timeout_s
-                )
-            except OSError as exc:
-                raise RHXConnectionError(
-                    f"无法连接 Intan RHX {label}端口 {self.config.host}:{port}（请在 RHX 的"
-                    " Network → Remote TCP Control 中确认该端口处于 Pending/Listening）"
-                ) from exc
+            sock = self._connect_socket(port, label)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _RECV_BUFFER_BYTES)
             sock.settimeout(_RECV_TIMEOUT_S)
             if label == "波形":

@@ -53,6 +53,11 @@ _FRAMES = 128
 _SAMPLE_RATE = 30000.0
 _WAVE_MAGIC = 0x2EF07A08
 _SPIKE_MAGIC = 0x3AE2710F
+_TCP_SOCKET_NAMES = {
+    "tcpcommandsocket": "TCPCommandSocket",
+    "tcpwaveformdatasocket": "TCPWaveformDataSocket",
+    "tcpspikedatasocket": "TCPSpikeDataSocket",
+}
 
 
 class _FakeRHX:
@@ -66,11 +71,22 @@ class _FakeRHX:
         extra_words_per_frame: int = 0,
         pre_enable: tuple[tuple[int, str], ...] = (),
         thresholds: dict[int, float] | None = None,
+        data_port_status: str = "Pending",
+        split_command_replies: bool = False,
     ) -> None:
         self.channels_per_port = list(channels_per_port)
         self.controller_type = controller_type
         self.sample_rate = sample_rate
         self.extra_words_per_frame = extra_words_per_frame
+        self.split_command_replies = split_command_replies
+        self.data_port_status = {
+            "TCPWaveformDataSocket": data_port_status,
+            "TCPSpikeDataSocket": data_port_status,
+        }
+        # RHX 三个 TCP 通信项的断线策略默认都是 Disconnected。
+        self.status_on_disconnect = {
+            name: "Disconnected" for name in _TCP_SOCKET_NAMES.values()
+        }
 
         offsets: list[int] = []
         offset = 0
@@ -165,7 +181,7 @@ class _FakeRHX:
             self._connections.append(conn)
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         buffer = ""
-        with conn:
+        with contextlib.suppress(OSError), conn:
             while not self.stop.is_set():
                 try:
                     data = conn.recv(65536)
@@ -184,7 +200,20 @@ class _FakeRHX:
             return
         verb = words[0].lower()
         if verb == "get" and len(words) == 2:
-            conn.sendall(self._reply_for_get(words[1].lower()).encode("latin-1"))
+            param = words[1].lower()
+            reply = self._reply_for_get(param).encode("latin-1")
+            if self.split_command_replies and len(reply) > 2:
+                if param == "runmode":
+                    # 哨兵延迟到达，确保客户端不能只靠前一条回执提前返回。
+                    time.sleep(0.01)
+                    conn.sendall(reply)
+                else:
+                    conn.sendall(reply[:-1])
+                    time.sleep(0.01)
+                    conn.sendall(reply[-1:])
+                    time.sleep(0.01)
+            else:
+                conn.sendall(reply)
         elif verb == "set" and len(words) == 3:
             self._apply_set(words[1].lower(), words[2].lower())
 
@@ -195,6 +224,13 @@ class _FakeRHX:
             return f"Return: SampleRateHertz {self.sample_rate:g}"
         if param == "runmode":
             return "Return: RunMode RunMode Run"
+        if "." in param:
+            socket_name, _, attribute = param.partition(".")
+            key = _TCP_SOCKET_NAMES.get(socket_name)
+            if key is not None and attribute == "status":
+                return f"Return: {key}.status {self.data_port_status.get(key, 'Pending')}"
+            if key is not None and attribute == "statusonclientdisconnect":
+                return f"Return: {key}.StatusOnClientDisconnect {self.status_on_disconnect[key]}"
         if len(param) > 2 and param[1] == "." and param[0].isalpha():
             return self._reply_for_port(param[0], param[2:])
         if "-" in param and "." in param:
@@ -210,8 +246,10 @@ class _FakeRHX:
         if item != "numberamplifierchannels":
             return "Unrecognized parameter"
         port = ord(port_letter.upper()) - ord("A")
-        count = self.channels_per_port[port] if port < len(self.channels_per_port) else 0
-        return f"Return: NumberAmplifierChannels {count}"
+        if port >= len(self.channels_per_port):
+            # 与真实 RHX 一致：只创建实际存在的端口状态项，其余端口报“未识别参数”。
+            return "Unrecognized parameter"
+        return f"Return: NumberAmplifierChannels {self.channels_per_port[port]}"
 
     def _reply_for_channel(self, channel: int, item: str) -> str:
         if channel >= self.num_channels:
@@ -226,6 +264,19 @@ class _FakeRHX:
         return f"Return: {_BAND_REPLY_NAME[item]} {'True' if value else 'False'}"
 
     def _apply_set(self, param: str, value: str) -> None:
+        if "." in param:
+            socket_name, _, attribute = param.partition(".")
+            key = _TCP_SOCKET_NAMES.get(socket_name)
+            if key is not None and attribute == "status":
+                self.data_port_status[key] = (
+                    "Disconnected" if value == "disconnected" else "Pending"
+                )
+                return
+            if key is not None and attribute == "statusonclientdisconnect":
+                self.status_on_disconnect[key] = (
+                    "Pending" if value == "pending" else "Disconnected"
+                )
+                return
         if "." not in param or "-" not in param.split(".", 1)[0]:
             return
         channel_part, item = param.split(".", 1)
@@ -428,6 +479,76 @@ def test_connect_metadata_thresholds_and_pure_helpers() -> None:
         assert native_channel_name(892) == "G-124"
         assert channel_index_from_native_name("G-124") == 892
         assert waveform_block_dtype(3).itemsize == 4 + _FRAMES * (4 + 2 * 3)
+
+
+def test_playback_mode_with_fewer_ports_is_discovered() -> None:
+    """Playback / 少端口控制器下只存在 A 端口，且采样率来自文件（20 kHz）。"""
+    with _running_client(
+        channels_per_port=(32,),
+        controller_type="ControllerRecordUSB3",
+        sample_rate=20000.0,
+    ) as (server, client):
+        meta = client.connect()
+        assert meta.num_channels == 32
+        assert meta.sample_rate_hz == pytest.approx(20000.0)
+        assert meta.channels[31].native_name == "A-031"
+        assert client.is_connected() is True
+
+        client.set_active_waveform_channels([0, 31])
+        client.start_acquisition()
+        try:
+            _assert_block_mapping(_wait_block_for(client, [0, 31]), [0, 31])
+        finally:
+            client.stop_acquisition()
+
+
+def test_port_probe_handles_split_tcp_packets_and_drains_sentinel() -> None:
+    """端口探测必须等待哨兵 runmode 到达，防止分包截断数字或残留回执污染阈值读取。"""
+    with _running_client(
+        channels_per_port=(32,),
+        controller_type="ControllerRecordUSB3",
+        sample_rate=20000.0,
+        thresholds={0: -70.0, 31: -65.0},
+        split_command_replies=True,
+    ) as (server, client):
+        meta = client.connect()
+        assert meta.num_channels == 32
+        assert meta.channels[0].threshold_uv == pytest.approx(-70.0)
+        assert meta.channels[31].threshold_uv == pytest.approx(-65.0)
+
+
+def test_auto_enables_data_ports_when_disconnected() -> None:
+    """RHX 的 5001/5002 未点 Connect 时，start_acquisition() 应通过 5000 端口自动切到 Pending。"""
+    with _running_client(
+        channels_per_port=(16,),
+        data_port_status="Disconnected",
+    ) as (server, client):
+        client.connect()
+        assert server.data_port_status["TCPWaveformDataSocket"] == "Disconnected"
+        client.set_active_waveform_channels([0, 1])
+        client.start_acquisition()
+        try:
+            assert server.data_port_status["TCPWaveformDataSocket"] == "Pending"
+            assert server.data_port_status["TCPSpikeDataSocket"] == "Pending"
+            _assert_block_mapping(_wait_block_for(client, [0, 1]), [0, 1])
+        finally:
+            client.stop_acquisition()
+
+
+def test_connect_arms_status_on_client_disconnect() -> None:
+    """connect() 应把三个 TCP 通信项的断线策略改成 Pending。
+
+    RHX 默认 ``StatusOnClientDisconnect=Disconnected``，客户端一断就关监听，
+    下次必须人工点 Connect；改成 Pending 后断开会自动重新 listen。
+    """
+    with _running_client(channels_per_port=(16,)) as (server, client):
+        assert server.status_on_disconnect == {
+            name: "Disconnected" for name in _TCP_SOCKET_NAMES.values()
+        }
+        client.connect()
+        assert server.status_on_disconnect == {
+            name: "Pending" for name in _TCP_SOCKET_NAMES.values()
+        }
 
 
 def test_waveform_blocks_and_spike_events() -> None:
