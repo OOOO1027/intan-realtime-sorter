@@ -11,6 +11,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStatusBar,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,6 +34,7 @@ from .channel_detail_dialog import ChannelDetailDialog
 from .channel_grid import ChannelComparisonGrid
 from .heatmap_panel import HeatmapOverviewPanel
 from .raster_panel import JointRasterPanel
+from .snaps_panel import TDTSnapsWorkbench
 from .state import (
     UIStateStore,
     select_sorted_channels,
@@ -186,6 +189,13 @@ class MainWindow(QMainWindow):
         self.calibrate_btn.clicked.connect(self._on_calibrate_clicked)
         row1.addWidget(self.calibrate_btn)
 
+        self.calib_duration_combo = QComboBox()
+        self.calib_duration_combo.addItem("2.5 秒", 2.5)
+        self.calib_duration_combo.addItem("5 秒", 5.0)
+        self.calib_duration_combo.addItem("10 秒", 10.0)
+        self.calib_duration_combo.currentIndexChanged.connect(self._on_calib_duration_changed)
+        row1.addWidget(self.calib_duration_combo)
+
         self.calib_progress = QProgressBar()
         self.calib_progress.setRange(0, 100)
         self.calib_progress.setValue(0)
@@ -211,9 +221,15 @@ class MainWindow(QMainWindow):
         row2.addWidget(QLabel("显示模式："))
         self.display_mode_combo = QComboBox()
         self.display_mode_combo.addItem("分栏对比：原始 vs Sort", "split")
+        self.display_mode_combo.addItem("TDT 单格彩色Sort", "tdt")
         self.display_mode_combo.addItem("同框叠加", "overlay")
         self.display_mode_combo.currentIndexChanged.connect(self._on_display_mode_changed)
         row2.addWidget(self.display_mode_combo)
+
+        self.show_unsorted_check = QCheckBox("Sort含离群U0")
+        self.show_unsorted_check.setChecked(False)
+        self.show_unsorted_check.toggled.connect(self._on_show_unsorted_toggled)
+        row2.addWidget(self.show_unsorted_check)
 
         row2.addWidget(QLabel("网格通道："))
         self.grid_size_combo = QComboBox()
@@ -263,15 +279,23 @@ class MainWindow(QMainWindow):
         self.channel_grid = ChannelComparisonGrid()
         self.channel_grid.set_channels_metadata(self._state.channels)
         self.channel_grid.set_channels(self._state.get_active_channels())
+        self.channel_grid.set_selected_channel(self._state.focused_channel)
         self.channel_grid.set_threshold_uv(self.threshold_spin.value())
+        self.channel_grid.channelSelected.connect(self._select_focused_channel)
         self.channel_grid.channelDoubleClicked.connect(self._open_channel_detail)
         right_splitter.addWidget(self.channel_grid)
 
+        self.bottom_tabs = QTabWidget()
+        self.snaps_panel = TDTSnapsWorkbench()
+        self.snaps_panel.set_channel(self._state.focused_channel)
+        self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
         self.raster_panel = JointRasterPanel()
-        right_splitter.addWidget(self.raster_panel)
+        self.bottom_tabs.addTab(self.snaps_panel, "TDT 分选工作台 (Snaps)")
+        self.bottom_tabs.addTab(self.raster_panel, "多通道联合时间轴 Raster")
+        right_splitter.addWidget(self.bottom_tabs)
         right_splitter.setStretchFactor(0, 3)
-        right_splitter.setStretchFactor(1, 1)
-        right_splitter.setSizes([500, 250])
+        right_splitter.setStretchFactor(1, 2)
+        right_splitter.setSizes([430, 320])
 
         main_splitter.addWidget(right_splitter)
         main_splitter.setStretchFactor(0, 1)
@@ -388,19 +412,36 @@ class MainWindow(QMainWindow):
             return
         self._sync_controls_state()
 
+    def _on_calib_duration_changed(self) -> None:
+        dur = self.calib_duration_combo.currentData()
+        if dur is not None:
+            self._calib_duration_s = float(dur)
+
     def _on_threshold_changed(self, value: float) -> None:
         self._worker.set_global_threshold(value)
         self.channel_grid.set_threshold_uv(value)
+        self.snaps_panel.set_threshold_uv(value)
 
     def _on_display_mode_changed(self) -> None:
         mode = str(self.display_mode_combo.currentData() or "split")
         self.channel_grid.set_display_mode(mode)
+
+    def _on_show_unsorted_toggled(self, checked: bool) -> None:
+        self.channel_grid.set_show_unsorted_in_sort(checked)
+        self.snaps_panel.set_show_unsorted(checked)
 
     def _on_y_scale_changed(self) -> None:
         y_scale = self.yscale_combo.currentData()
         if y_scale is None:
             y_scale = "auto"
         self.channel_grid.set_y_scale(y_scale)
+        self.snaps_panel.set_y_scale(y_scale)
+
+    def _select_focused_channel(self, channel_index: int) -> None:
+        ch = int(channel_index)
+        self._state.set_focused_channel(ch)
+        self.channel_grid.set_selected_channel(ch)
+        self.snaps_panel.set_channel(ch)
 
     def _on_grid_size_changed(self) -> None:
         new_size = int(self.grid_size_combo.currentData() or 16)
@@ -432,6 +473,8 @@ class MainWindow(QMainWindow):
             self._report_error("切换通道失败", str(exc))
             return
         self.channel_grid.set_channels(selected)
+        if self._state.focused_channel not in selected:
+            self._select_focused_channel(selected[0])
         self._sync_controls_state()
 
     def _on_top_n_requested(self, top_n: int) -> None:
@@ -529,6 +572,7 @@ class MainWindow(QMainWindow):
 
         self.heatmap_panel.update_heatmap(rates, active, unit_counts)
         self.channel_grid.refresh_from_state(self._state, rates)
+        self.snaps_panel.refresh_from_state(self._state, rates)
         self.raster_panel.refresh_from_state(self._state, active)
         self._refresh_open_dialogs()
 

@@ -524,3 +524,103 @@ def test_worker_reports_per_block_latency() -> None:
         assert 0.0 < snap.last_batch_latency_ms < 5.0
     finally:
         worker.disconnect()
+
+
+def test_tdt_snaps_workbench_and_clean_sort_hides_u0_by_default(qapp) -> None:
+    from intan_realtime_sorter.core.types import WaveformBlock
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(
+        default_source="mock",
+        auto_connect=False,
+        auto_start=False,
+    )
+    try:
+        state = win.state
+        ch = np.arange(16, dtype=np.int32)
+        samples = np.random.default_rng(7).normal(0.0, 8.0, size=(16, 128)).astype(np.float32)
+        state.record_focused_trace(
+            WaveformBlock(
+                timestamp_start=0,
+                sample_rate_hz=30000.0,
+                channel_indices=ch,
+                samples_uv=samples,
+            )
+        )
+
+        # 未校准仅有 U0 时，Sort 图默认不重复绘制 U0 杂波，而是显示「待校准」提示
+        t_axis = np.arange(60, dtype=np.float32) - 20.0
+        wf_u1 = (-120.0 * np.exp(-0.5 * (t_axis / 2.8) ** 2)).astype(np.float32)
+        wf_u2 = (-190.0 * np.exp(-0.5 * (t_axis / 4.5) ** 2)).astype(np.float32)
+        wf_u0 = (-55.0 * np.exp(-0.5 * (t_axis / 1.5) ** 2)).astype(np.float32)
+
+        state.record_snippets(
+            [
+                SpikeSnippet(
+                    timestamp=100 + i * 50,
+                    channel_index=0,
+                    waveform_uv=wf_u0,
+                    unit_id=0,
+                    feature_coords=np.array([-5.0, -5.0], dtype=np.float32),
+                )
+                for i in range(6)
+            ]
+        )
+        win._on_ui_tick()
+        tile0 = win.channel_grid._tiles[0]
+        ux, _ = tile0.unsorted_curve.getData()
+        assert ux is None or len(ux) == 0
+
+        # 注入校准模板与 Unit 1/2 脉冲后，Snaps 各独立单元框、叠加图与 PCA 簇应同步亮起
+        tpls = [
+            UnitTemplate(
+                channel_index=0,
+                unit_id=1,
+                mean_waveform_uv=wf_u1,
+                feature_center=np.array([10.0, 2.0], dtype=np.float32),
+            ),
+            UnitTemplate(
+                channel_index=0,
+                unit_id=2,
+                mean_waveform_uv=wf_u2,
+                feature_center=np.array([-10.0, 8.0], dtype=np.float32),
+            ),
+        ]
+        state.set_templates(tpls, is_calibrated=True)
+        state.record_snippets(
+            [
+                SpikeSnippet(
+                    timestamp=1000 + i * 80,
+                    channel_index=0,
+                    waveform_uv=wf_u1 if i % 2 == 0 else wf_u2,
+                    unit_id=1 if i % 2 == 0 else 2,
+                    feature_coords=np.array(
+                        [10.0, 2.0] if i % 2 == 0 else [-10.0, 8.0], dtype=np.float32
+                    ),
+                )
+                for i in range(12)
+            ]
+        )
+        win._on_ui_tick()
+
+        u1_x, _ = win.snaps_panel.snap_wave_curves[1].getData()
+        u2_x, _ = win.snaps_panel.snap_wave_curves[2].getData()
+        trace_x, _ = win.snaps_panel.trace_curve.getData()
+        assert u1_x is not None and len(u1_x) > 0
+        assert u2_x is not None and len(u2_x) > 0
+        assert trace_x is not None and len(trace_x) > 0
+        assert "Unit 1 (6)" in win.snaps_panel.snap_headers[1].text()
+        assert "Unit 2 (6)" in win.snaps_panel.snap_headers[2].text()
+
+        # 切换 TDT 单格彩色Sort 模式与点击切换聚焦通道
+        tdt_idx = win.display_mode_combo.findData("tdt")
+        assert tdt_idx >= 0
+        win.display_mode_combo.setCurrentIndex(tdt_idx)
+        assert tile0.display_mode == "tdt"
+
+        win.channel_grid.channelSelected.emit(3)
+        assert win.state.focused_channel == 3
+        assert win.snaps_panel.focused_channel == 3
+    finally:
+        win.close()
+        qapp.processEvents()

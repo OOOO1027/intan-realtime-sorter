@@ -1,0 +1,471 @@
+"""TDT Synapse 风格单通道 Snaps 分选工作台：连续波形 + 放大叠加 + 2D 特征簇 + 分单元 Snaps。"""
+
+from __future__ import annotations
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .state import UIStateStore, build_nan_joined_curves
+from .theme import (
+    ACCENT_PRIMARY,
+    BG_PLOT,
+    BORDER_COLOR,
+    TEXT_MUTED,
+    get_unit_color_hex,
+    get_unit_color_rgba,
+)
+
+MAX_SNAP_UNITS = 4
+MAX_SNAP_WAVEFORMS = 80
+
+
+class TDTSnapsWorkbench(QFrame):
+    """仿 TDT Synapse 的选中通道四联动深黑高对比度工作台。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("PanelCard")
+
+        self._channel_index = 0
+        self._threshold_uv = -50.0
+        self._y_scale: str | float = "auto"
+        self._auto_y_bounds: tuple[float, float] | None = None
+        self._show_unsorted = False
+        self._collapsed = False
+
+        self._last_trace_version = -1
+        self._last_channel_version = -1
+        self._last_rate_text = ""
+        self._x_cache_len = 0
+        self._x_cache_sr = 0.0
+        self._x_axis = np.empty(0, dtype=np.float32)
+
+        self._setup_ui()
+
+    @property
+    def focused_channel(self) -> int:
+        return self._channel_index
+
+    def _setup_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 6, 8, 6)
+        root.setSpacing(6)
+
+        # 标题栏
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        title = QLabel("TDT 单通道分选工作台 (Snaps)")
+        title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        header.addWidget(title)
+
+        self._info_label = QLabel("当前聚焦：Ch 0 | 发放率 0.0 Hz | 已分选 0 单元")
+        self._info_label.setStyleSheet(f"color: {ACCENT_PRIMARY}; font-size: 12px;")
+        header.addWidget(self._info_label)
+        header.addStretch(1)
+
+        self.collapse_btn = QPushButton("收起")
+        self.collapse_btn.clicked.connect(self.toggle_collapsed)
+        header.addWidget(self.collapse_btn)
+        root.addLayout(header)
+
+        self._body = QWidget()
+        body_layout = QVBoxLayout(self._body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(5)
+
+        axis_font = QFont()
+        axis_font.setPointSize(8)
+
+        # 1. 上方：聚焦通道实时连续高通波形条
+        self.trace_plot = pg.PlotWidget()
+        self.trace_plot.setBackground(BG_PLOT)
+        self.trace_plot.setFixedHeight(78)
+        self.trace_plot.setMouseEnabled(x=False, y=False)
+        self.trace_plot.hideButtons()
+        self.trace_plot.setMenuEnabled(False)
+        self.trace_plot.hideAxis("bottom")
+        t_left = self.trace_plot.getAxis("left")
+        t_left.setWidth(46)
+        t_left.setTickFont(axis_font)
+        t_left.setPen(pg.mkPen(BORDER_COLOR))
+        self.trace_plot.setYRange(-120.0, 120.0, padding=0.05)
+
+        self.trace_curve = self.trace_plot.plot(pen=pg.mkPen("#F8FAFC", width=1.0))
+        self.trace_thr_line = pg.InfiniteLine(
+            pos=self._threshold_uv,
+            angle=0,
+            pen=pg.mkPen("#F59E0B", width=1.0, style=Qt.PenStyle.DashLine),
+        )
+        self.trace_plot.addItem(self.trace_thr_line)
+        body_layout.addWidget(self.trace_plot)
+
+        # 2. 下方三栏：左侧放大叠加 | 中左 2D 特征簇 | 右侧 U0 + Unit 1..4 独立 Snaps
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(6)
+
+        # 2A. 放大叠加图
+        self.zoom_plot = pg.PlotWidget()
+        self.zoom_plot.setBackground(BG_PLOT)
+        self.zoom_plot.setMinimumHeight(175)
+        self.zoom_plot.setTitle("叠加波形", color=TEXT_MUTED, size="9pt")
+        self.zoom_plot.setMouseEnabled(x=False, y=False)
+        self.zoom_plot.hideButtons()
+        self.zoom_plot.setMenuEnabled(False)
+        z_left = self.zoom_plot.getAxis("left")
+        z_bot = self.zoom_plot.getAxis("bottom")
+        z_left.setWidth(46)
+        z_left.setTickFont(axis_font)
+        z_bot.setTickFont(axis_font)
+        z_left.setPen(pg.mkPen(BORDER_COLOR))
+        z_bot.setPen(pg.mkPen(BORDER_COLOR))
+
+        self.zoom_unsorted_curve = self.zoom_plot.plot(
+            pen=pg.mkPen(get_unit_color_rgba(0, 95), width=0.9),
+            connect="finite",
+        )
+        self.zoom_unit_curves: dict[int, pg.PlotDataItem] = {}
+        self.zoom_tpl_curves: dict[int, pg.PlotDataItem] = {}
+        for uid in range(1, MAX_SNAP_UNITS + 1):
+            wc = self.zoom_plot.plot(
+                pen=pg.mkPen(get_unit_color_rgba(uid, 150), width=1.0),
+                connect="finite",
+            )
+            wc.setZValue(2 + uid)
+            self.zoom_unit_curves[uid] = wc
+
+            tc = self.zoom_plot.plot(
+                pen=pg.mkPen("#FFFFFF", width=2.0),
+            )
+            tc.setZValue(10 + uid)
+            self.zoom_tpl_curves[uid] = tc
+
+        self.zoom_thr_line = pg.InfiniteLine(
+            pos=self._threshold_uv,
+            angle=0,
+            pen=pg.mkPen("#E2E8F0", width=1.0, style=Qt.PenStyle.DashLine),
+        )
+        self.zoom_plot.addItem(self.zoom_thr_line)
+        bottom_row.addWidget(self.zoom_plot, stretch=24)
+
+        # 2B. 2D PCA 特征空间散点图
+        self.pca_plot = pg.PlotWidget()
+        self.pca_plot.setBackground(BG_PLOT)
+        self.pca_plot.setMinimumHeight(175)
+        self.pca_plot.setTitle("2D 特征簇", color=TEXT_MUTED, size="9pt")
+        self.pca_plot.setMouseEnabled(x=False, y=False)
+        self.pca_plot.hideButtons()
+        self.pca_plot.setMenuEnabled(False)
+        self.pca_plot.hideAxis("left")
+        self.pca_plot.hideAxis("bottom")
+        self.pca_plot.showGrid(x=True, y=True, alpha=0.18)
+
+        self.pca_scatters: dict[int, pg.ScatterPlotItem] = {}
+        for uid in range(0, MAX_SNAP_UNITS + 1):
+            alpha = 110 if uid == 0 else 220
+            sc = pg.ScatterPlotItem(
+                size=5 if uid == 0 else 6,
+                pxMode=True,
+                brush=pg.mkBrush(*get_unit_color_rgba(uid, alpha)),
+                pen=pg.mkPen(None),
+            )
+            sc.setZValue(1 if uid == 0 else (2 + uid))
+            self.pca_plot.addItem(sc)
+            self.pca_scatters[uid] = sc
+
+        self.pca_centers = pg.ScatterPlotItem(size=12, symbol="+", pxMode=True)
+        self.pca_centers.setZValue(15)
+        self.pca_plot.addItem(self.pca_centers)
+
+        self.pca_empty_text = pg.TextItem(
+            text="等待校准生成特征簇",
+            color=TEXT_MUTED,
+            anchor=(0.5, 0.5),
+        )
+        self.pca_plot.addItem(self.pca_empty_text)
+        self.pca_empty_text.setPos(0.0, 0.0)
+        bottom_row.addWidget(self.pca_plot, stretch=22)
+
+        # 2C. 右侧：U0 + Unit 1..4 逐单元分格 Snaps 视图
+        snaps_strip = QFrame()
+        snaps_strip.setStyleSheet(
+            f"background-color: {BG_PLOT}; border: 1px solid {BORDER_COLOR}; border-radius: 4px;"
+        )
+        snaps_layout = QHBoxLayout(snaps_strip)
+        snaps_layout.setContentsMargins(4, 4, 4, 4)
+        snaps_layout.setSpacing(4)
+
+        self.snap_plots: dict[int, pg.PlotWidget] = {}
+        self.snap_wave_curves: dict[int, pg.PlotDataItem] = {}
+        self.snap_tpl_curves: dict[int, pg.PlotDataItem] = {}
+        self.snap_headers: dict[int, QLabel] = {}
+        self.snap_thr_lines: dict[int, pg.InfiniteLine] = {}
+
+        for uid in range(0, MAX_SNAP_UNITS + 1):
+            box = QFrame()
+            box.setStyleSheet(f"border: 1px solid #1F2937; background-color: {BG_PLOT};")
+            box_layout = QVBoxLayout(box)
+            box_layout.setContentsMargins(2, 2, 2, 2)
+            box_layout.setSpacing(1)
+
+            hdr_color = TEXT_MUTED if uid == 0 else get_unit_color_hex(uid)
+            hdr_title = "U0 离群" if uid == 0 else f"Unit {uid}"
+            hdr = QLabel(f"{hdr_title} (0)")
+            hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            hdr.setStyleSheet(
+                f"color: {hdr_color}; font-size: 10px; font-weight: 600; border: none;"
+            )
+            box_layout.addWidget(hdr)
+            self.snap_headers[uid] = hdr
+
+            p = pg.PlotWidget()
+            p.setBackground(BG_PLOT)
+            p.hideAxis("left")
+            p.hideAxis("bottom")
+            p.setMouseEnabled(x=False, y=False)
+            p.hideButtons()
+            p.setMenuEnabled(False)
+            p.setXRange(0.0, 2.0, padding=0.02)
+
+            w_alpha = 115 if uid == 0 else 185
+            w_curve = p.plot(
+                pen=pg.mkPen(get_unit_color_rgba(uid, w_alpha), width=1.0),
+                connect="finite",
+            )
+            w_curve.setZValue(2)
+            t_curve = p.plot(pen=pg.mkPen("#FFFFFF", width=1.8))
+            t_curve.setZValue(10)
+
+            thr_line = pg.InfiniteLine(
+                pos=self._threshold_uv,
+                angle=0,
+                pen=pg.mkPen("#475569", width=0.9, style=Qt.PenStyle.DashLine),
+            )
+            p.addItem(thr_line)
+
+            box_layout.addWidget(p, stretch=1)
+            snaps_layout.addWidget(box, stretch=1)
+
+            self.snap_plots[uid] = p
+            self.snap_wave_curves[uid] = w_curve
+            self.snap_tpl_curves[uid] = t_curve
+            self.snap_thr_lines[uid] = thr_line
+
+        bottom_row.addWidget(snaps_strip, stretch=54)
+        body_layout.addLayout(bottom_row, stretch=1)
+        root.addWidget(self._body, stretch=1)
+
+        self._apply_y_range(-100.0, 80.0)
+
+    def toggle_collapsed(self) -> None:
+        self._collapsed = not self._collapsed
+        self._body.setVisible(not self._collapsed)
+        self.collapse_btn.setText("展开" if self._collapsed else "收起")
+        if self._collapsed:
+            self.setMaximumHeight(40)
+        else:
+            self.setMaximumHeight(16777215)
+            self._last_trace_version = -1
+            self._last_channel_version = -1
+
+    def set_channel(self, channel_index: int) -> None:
+        ch = int(channel_index)
+        if ch != self._channel_index:
+            self._channel_index = ch
+            self._auto_y_bounds = None
+            self._last_trace_version = -1
+            self._last_channel_version = -1
+
+    def set_threshold_uv(self, threshold_uv: float) -> None:
+        self._threshold_uv = float(threshold_uv)
+        self.trace_thr_line.setValue(self._threshold_uv)
+        self.zoom_thr_line.setValue(self._threshold_uv)
+        for line in self.snap_thr_lines.values():
+            line.setValue(self._threshold_uv)
+
+    def set_y_scale(self, y_scale: str | float) -> None:
+        self._y_scale = y_scale
+        self._auto_y_bounds = None
+        if y_scale == "classic":
+            self._apply_y_range(-260.0, 140.0)
+        elif isinstance(y_scale, (int, float)):
+            bound = max(20.0, abs(float(y_scale)))
+            self._apply_y_range(-bound, bound)
+        else:
+            neg_b = max(80.0, abs(self._threshold_uv) * 1.4)
+            self._apply_y_range(-neg_b, 65.0)
+        self._last_channel_version = -1
+
+    def set_show_unsorted(self, show: bool) -> None:
+        self._show_unsorted = bool(show)
+        self._last_channel_version = -1
+
+    def _apply_y_range(self, y_min: float, y_max: float) -> None:
+        self.zoom_plot.setYRange(y_min, y_max, padding=0.05)
+        for p in self.snap_plots.values():
+            p.setYRange(y_min, y_max, padding=0.05)
+        trace_bound = max(abs(y_min), abs(y_max), 80.0)
+        self.trace_plot.setYRange(-trace_bound, trace_bound, padding=0.05)
+
+    def _update_auto_y_range(self, waveforms: list[np.ndarray]) -> None:
+        if self._y_scale != "auto" or not waveforms:
+            return
+        mat = np.vstack(waveforms)
+        neg_p = max(60.0, float(-np.percentile(mat, 2)) * 1.25, abs(self._threshold_uv) * 1.35)
+        pos_p = max(45.0, float(np.percentile(mat, 98)) * 1.35)
+        if self._auto_y_bounds is None:
+            self._auto_y_bounds = (neg_p, pos_p)
+            self._apply_y_range(-neg_p, pos_p)
+            return
+        cur_neg, cur_pos = self._auto_y_bounds
+        if (
+            abs(neg_p - cur_neg) / max(cur_neg, 1.0) > 0.15
+            or abs(pos_p - cur_pos) / max(cur_pos, 1.0) > 0.15
+        ):
+            self._auto_y_bounds = (neg_p, pos_p)
+            self._apply_y_range(-neg_p, pos_p)
+
+    def _get_x_axis(self, n_samples: int, sample_rate_hz: float) -> np.ndarray:
+        if (
+            n_samples != self._x_cache_len
+            or sample_rate_hz != self._x_cache_sr
+            or self._x_axis.size != n_samples
+        ):
+            self._x_cache_len = n_samples
+            self._x_cache_sr = sample_rate_hz
+            self._x_axis = np.arange(n_samples, dtype=np.float32) * (1000.0 / sample_rate_hz)
+            x_max = max(1.0, float(self._x_axis[-1]))
+            self.zoom_plot.setXRange(0.0, x_max, padding=0.02)
+            for p in self.snap_plots.values():
+                p.setXRange(0.0, x_max, padding=0.02)
+        return self._x_axis
+
+    def refresh_from_state(self, state: UIStateStore, rates_hz: np.ndarray) -> None:
+        if self._collapsed:
+            return
+
+        ch = state.focused_channel
+        if ch != self._channel_index:
+            self.set_channel(ch)
+
+        trace_snap = state.get_focused_trace_snapshot(max_points=2000)
+        if trace_snap.version != self._last_trace_version:
+            self._last_trace_version = trace_snap.version
+            if trace_snap.samples_uv.size > 0:
+                tx = np.linspace(
+                    0.0,
+                    max(1e-3, trace_snap.duration_s),
+                    trace_snap.samples_uv.size,
+                    dtype=np.float32,
+                )
+                self.trace_curve.setData(tx, trace_snap.samples_uv)
+                self.trace_plot.setXRange(0.0, float(tx[-1]), padding=0.01)
+            else:
+                self.trace_curve.setData([], [])
+
+        rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
+        snap = state.get_channel_snapshot(ch)
+        detail = state.get_channel_detail_snapshot(ch)
+
+        info_text = (
+            f"当前聚焦：{detail.channel_name} (Ch {ch}) | "
+            f"发放率 {rate:.1f} Hz | 已分选 {snap.unit_count} 单元"
+        )
+        if info_text != self._last_rate_text:
+            self._last_rate_text = info_text
+            self._info_label.setText(info_text)
+
+        if snap.version == self._last_channel_version:
+            return
+        self._last_channel_version = snap.version
+
+        sample_len = 0
+        if snap.raw_waveforms:
+            sample_len = snap.raw_waveforms[0].shape[0]
+        elif snap.templates:
+            sample_len = snap.templates[0].mean_waveform_uv.shape[0]
+
+        if sample_len <= 0:
+            self.zoom_unsorted_curve.setData([], [])
+            for uid in range(1, MAX_SNAP_UNITS + 1):
+                self.zoom_unit_curves[uid].setData([], [])
+                self.zoom_tpl_curves[uid].setData([], [])
+            for uid in range(0, MAX_SNAP_UNITS + 1):
+                self.snap_wave_curves[uid].setData([], [])
+                self.snap_tpl_curves[uid].setData([], [])
+                lbl = "U0 离群" if uid == 0 else f"Unit {uid}"
+                self.snap_headers[uid].setText(f"{lbl} (0)")
+        else:
+            x_axis = self._get_x_axis(sample_len, snap.sample_rate_hz)
+            self._update_auto_y_range(snap.raw_waveforms[-MAX_SNAP_WAVEFORMS:])
+
+            u0_wfs = snap.unit_waveforms.get(0, [])[-MAX_SNAP_WAVEFORMS:]
+            if self._show_unsorted and u0_wfs:
+                ux, uy = build_nan_joined_curves(u0_wfs, x_axis)
+                self.zoom_unsorted_curve.setData(ux, uy, connect="finite")
+            else:
+                self.zoom_unsorted_curve.setData([], [])
+
+            if u0_wfs:
+                s0x, s0y = build_nan_joined_curves(u0_wfs, x_axis)
+                self.snap_wave_curves[0].setData(s0x, s0y, connect="finite")
+            else:
+                self.snap_wave_curves[0].setData([], [])
+            self.snap_tpl_curves[0].setData([], [])
+            self.snap_headers[0].setText(f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})")
+
+            tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
+            for uid in range(1, MAX_SNAP_UNITS + 1):
+                wfs = snap.unit_waveforms.get(uid, [])[-MAX_SNAP_WAVEFORMS:]
+                if wfs:
+                    cx, cy = build_nan_joined_curves(wfs, x_axis)
+                    self.zoom_unit_curves[uid].setData(cx, cy, connect="finite")
+                    self.snap_wave_curves[uid].setData(cx, cy, connect="finite")
+                else:
+                    self.zoom_unit_curves[uid].setData([], [])
+                    self.snap_wave_curves[uid].setData([], [])
+
+                tpl = tpl_by_uid.get(uid)
+                if tpl is not None and tpl.mean_waveform_uv.shape[0] == sample_len:
+                    self.zoom_tpl_curves[uid].setData(x_axis, tpl.mean_waveform_uv)
+                    self.snap_tpl_curves[uid].setData(x_axis, tpl.mean_waveform_uv)
+                else:
+                    self.zoom_tpl_curves[uid].setData([], [])
+                    self.snap_tpl_curves[uid].setData([], [])
+
+                total_u = len(detail.timestamps_by_unit.get(uid, ()))
+                self.snap_headers[uid].setText(f"Unit {uid} ({total_u})")
+
+        # 更新 2D 特征簇散点图
+        has_pts = False
+        for uid in range(0, MAX_SNAP_UNITS + 1):
+            coords = detail.feature_coords_by_unit.get(uid)
+            if coords is not None and coords.size >= 2:
+                self.pca_scatters[uid].setData(x=coords[:, 0], y=coords[:, 1])
+                has_pts = True
+            else:
+                self.pca_scatters[uid].setData(x=[], y=[])
+
+        center_spots: list[dict] = []
+        for tpl in detail.templates:
+            if tpl.feature_center is not None and tpl.feature_center.size >= 2:
+                rgba = get_unit_color_rgba(tpl.unit_id, 255)
+                center_spots.append(
+                    {
+                        "pos": (float(tpl.feature_center[0]), float(tpl.feature_center[1])),
+                        "pen": pg.mkPen("#FFFFFF", width=1.8),
+                        "brush": pg.mkBrush(*rgba),
+                    }
+                )
+                has_pts = True
+        self.pca_centers.setData(center_spots)
+        self.pca_empty_text.setVisible(not has_pts)
