@@ -1,0 +1,39 @@
+name: Release Windows Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install UI and build dependencies
+        run: uv sync --extra ui --extra build
+
+      - name: Build standalone executable with PyInstaller
+        run: |
+          uv run pyinstaller --noconfirm --onedir --name IntanRealtimeSorter src/intan_realtime_sorter/app.py
+
+      - name: Create distributable zip archive
+        shell: pwsh
+        run: |
+          Copy-Item docs/user-guide.md dist/IntanRealtimeSorter/USER-GUIDE.md
+          Compress-Archive -Path dist/IntanRealtimeSorter/* -DestinationPath "IntanRealtimeSorter-${{ github.ref_name }}-win64.zip"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "IntanRealtimeSorter-${{ github.ref_name }}-win64.zip"

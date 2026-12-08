@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.Python
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Electrophysiology & Local Recordings (NEVER commit real neural data)
+*.rhd
+*.rhs
+*.dat
+*.bin
+*.nwb
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.mat
+data/
+recordings/
+local_samples/

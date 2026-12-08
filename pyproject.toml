@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "intan-realtime-sorter"
+version = "0.1.0"
+description = "Real-time multi-channel spike sorting and visualization companion for Intan RHX (1024-channel RHD)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "scikit-learn>=1.3",
+]
+
+[project.optional-dependencies]
+ui = [
+    "PySide6>=6.6",
+    "pyqtgraph>=0.13.7",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+build = [
+    "pyinstaller>=6.6",
+]
+
+[project.scripts]
+intan-realtime-sorter = "intan_realtime_sorter.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/intan_realtime_sorter"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
