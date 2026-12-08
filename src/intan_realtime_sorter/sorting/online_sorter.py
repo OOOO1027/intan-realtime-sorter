@@ -1,4 +1,4 @@
-"""两阶段在线 Spike 分选实现与内置可插拔分选器。"""
+"""两阶段在线 Spike 分选实现、跨块连续检波器、噪声阈值估计与内置可插拔分选器。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,166 @@ from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBloc
 from .base import BaseSpikeSorter
 from .registry import register_sorter
 
+_MAD_NORM_FACTOR = np.float32(0.67448975)
+
+
+def estimate_noise_std_uv(samples_uv: np.ndarray, method: str = "mad") -> np.ndarray:
+    """估计 1D `(T,)` 或 2D `(C, T)` 高通波形信号的通道级背景噪声标准差（µV）。"""
+    arr = np.asarray(samples_uv, dtype=np.float32)
+    if arr.ndim not in (1, 2):
+        raise ValueError(f"samples_uv 必须为 1D 或 2D 数组，实际维度为 {arr.ndim}")
+    if method not in ("mad", "rms"):
+        raise ValueError(f"不支持的噪声估计方法：{method!r}，可选 'mad' 或 'rms'")
+
+    if arr.shape[-1] == 0:
+        if arr.ndim == 1:
+            return np.asarray(0.0, dtype=np.float32)
+        return np.zeros(arr.shape[0], dtype=np.float32)
+
+    if method == "mad":
+        med = np.median(arr, axis=-1, keepdims=True)
+        mad = np.median(np.abs(arr - med), axis=-1)
+        sigma = mad / _MAD_NORM_FACTOR
+    else:
+        mean = np.mean(arr, axis=-1, keepdims=True)
+        sigma = np.sqrt(np.mean((arr - mean) ** 2, axis=-1))
+    return np.asarray(sigma, dtype=np.float32)
+
+
+def estimate_detection_threshold_uv(
+    samples_uv: np.ndarray,
+    multiplier: float = 4.5,
+    method: str = "mad",
+    min_abs_threshold_uv: float = 20.0,
+) -> np.ndarray:
+    """基于 MAD/RMS 背景噪声估计负向 Spike 检波阈值（单位：µV）。"""
+    sigma = estimate_noise_std_uv(samples_uv, method=method)
+    abs_thr = np.maximum(
+        np.float32(multiplier) * sigma,
+        np.float32(min_abs_threshold_uv),
+    )
+    return (-abs_thr).astype(np.float32)
+
+
+def _shifted_cosine_similarity(wf_a: np.ndarray, wf_b: np.ndarray, max_lag: int = 1) -> float:
+    """计算两条模板波形在允许 ±max_lag 采样点对齐平移下的最大余弦相似度。"""
+    best = -1.0
+    length = min(wf_a.shape[0], wf_b.shape[0])
+    for lag in range(-max_lag, max_lag + 1):
+        if lag == 0:
+            a_seg, b_seg = wf_a[:length], wf_b[:length]
+        elif lag > 0:
+            a_seg, b_seg = wf_a[lag:length], wf_b[: length - lag]
+        else:
+            shift = -lag
+            a_seg, b_seg = wf_a[: length - shift], wf_b[shift:length]
+        if a_seg.size == 0:
+            continue
+        denom = float(np.linalg.norm(a_seg) * np.linalg.norm(b_seg))
+        if denom <= 1e-6:
+            continue
+        sim = float(np.dot(a_seg, b_seg) / denom)
+        if sim > best:
+            best = sim
+    return best
+
+
+def merge_similar_clusters(
+    labels: np.ndarray,
+    waveforms: np.ndarray,
+    max_lag: int = 1,
+    cosine_threshold: float = 0.95,
+    min_amp_ratio: float = 0.80,
+) -> np.ndarray:
+    """合并同一神经元因 ±1 采样点抖动或轻微幅值漂移而过分裂的子簇。"""
+    merged = labels.astype(np.int32, copy=True)
+    while True:
+        unique_lbls = sorted(set(int(x) for x in merged.tolist()))
+        if len(unique_lbls) <= 1:
+            break
+
+        means = {
+            lbl: np.mean(waveforms[merged == lbl], axis=0).astype(np.float32)
+            for lbl in unique_lbls
+        }
+        norms = {lbl: max(float(np.linalg.norm(wf)), 1e-6) for lbl, wf in means.items()}
+
+        best_pair: tuple[int, int] | None = None
+        best_score = -1.0
+        for i, lbl_a in enumerate(unique_lbls):
+            for lbl_b in unique_lbls[i + 1 :]:
+                amp_ratio = min(norms[lbl_a], norms[lbl_b]) / max(norms[lbl_a], norms[lbl_b])
+                if amp_ratio < min_amp_ratio:
+                    continue
+                cos_sim = _shifted_cosine_similarity(
+                    means[lbl_a], means[lbl_b], max_lag=max_lag
+                )
+                if cos_sim >= cosine_threshold and cos_sim > best_score:
+                    best_score = cos_sim
+                    best_pair = (lbl_a, lbl_b)
+
+        if best_pair is None:
+            break
+        keep_lbl, drop_lbl = best_pair
+        merged[merged == drop_lbl] = keep_lbl
+
+    remap = {old: new for new, old in enumerate(sorted(set(int(x) for x in merged.tolist())))}
+    return np.asarray([remap[int(x)] for x in merged.tolist()], dtype=np.int32)
+
+
+def _select_gmm_labels(
+    projected64: np.ndarray,
+    waveforms: np.ndarray,
+    max_units: int,
+    random_state: int = 42,
+) -> np.ndarray:
+    """带最小簇规模约束的 BIC GMM 聚类，并在聚类后合并同类子簇。"""
+    n_samples = waveforms.shape[0]
+    min_cluster_size = max(5, int(0.08 * n_samples))
+    max_k = min(max_units, max(1, n_samples // max(6, min_cluster_size)))
+
+    best_gmm: GaussianMixture | None = None
+    best_bic = float("inf")
+    for k in range(1, max_k + 1):
+        gmm = GaussianMixture(
+            n_components=k,
+            covariance_type="full",
+            reg_covar=1e-2,
+            random_state=random_state,
+        )
+        try:
+            gmm.fit(projected64)
+            cand_labels = gmm.predict(projected64)
+            if k > 1:
+                _, counts = np.unique(cand_labels, return_counts=True)
+                if int(np.min(counts)) < min_cluster_size:
+                    continue
+            bic = float(gmm.bic(projected64))
+        except ValueError:
+            continue
+        if bic < best_bic:
+            best_bic = bic
+            best_gmm = gmm
+
+    if best_gmm is None:
+        return np.zeros(n_samples, dtype=np.int32)
+
+    raw_labels = best_gmm.predict(projected64)
+    return merge_similar_clusters(raw_labels, waveforms)
+
+
+def _build_threshold_array(
+    channel_indices: np.ndarray,
+    thresholds_uv: dict[int, float] | float,
+) -> np.ndarray:
+    num_channels = channel_indices.shape[0]
+    if isinstance(thresholds_uv, dict):
+        return np.asarray(
+            [float(thresholds_uv.get(int(ch), -50.0)) for ch in channel_indices],
+            dtype=np.float32,
+        )[:, None]
+    return np.full((num_channels, 1), float(thresholds_uv), dtype=np.float32)
+
 
 def detect_spikes_in_block(
     block: WaveformBlock,
@@ -20,49 +180,180 @@ def detect_spikes_in_block(
     pre_samples: int = 20,
     post_samples: int = 40,
     refractory_samples: int = 30,
+    peak_search_window: int = 12,
+    max_abs_artifact_uv: float | None = None,
 ) -> list[SpikeSnippet]:
-    """在 WaveformBlock 中检测负向过阈值事件，并截取峰值对齐的 Spike 片段。"""
+    """无状态单块向量化检波：检测负向过阈值事件并截取峰值对齐的 Spike 片段。"""
     block.validate()
     num_channels, num_samples = block.samples_uv.shape
     snippet_len = pre_samples + post_samples
-    if num_samples < snippet_len:
+    if num_channels == 0 or num_samples < snippet_len:
+        return []
+
+    max_idx = num_samples - post_samples
+    if max_idx <= pre_samples:
+        return []
+
+    samples = block.samples_uv
+    thr_arr = _build_threshold_array(block.channel_indices, thresholds_uv)
+
+    crossings = (samples[:, pre_samples:max_idx] <= thr_arr) & (
+        samples[:, pre_samples - 1 : max_idx - 1] > thr_arr
+    )
+    row_indices, rel_cols = np.nonzero(crossings)
+    if row_indices.size == 0:
         return []
 
     snippets: list[SpikeSnippet] = []
-    search_window = min(12, post_samples)
+    search_window = max(1, min(int(peak_search_window), post_samples))
+    ch_ids = block.channel_indices
+    ts_start = int(block.timestamp_start)
+    next_allowed = [pre_samples] * num_channels
 
-    for row_idx in range(num_channels):
-        ch_idx = int(block.channel_indices[row_idx])
-        thr = (
-            float(thresholds_uv.get(ch_idx, -50.0))
-            if isinstance(thresholds_uv, dict)
-            else float(thresholds_uv)
+    for row_idx, rel_col in zip(row_indices.tolist(), rel_cols.tolist()):
+        idx = pre_samples + rel_col
+        if idx < next_allowed[row_idx]:
+            continue
+        local_end = min(max_idx, idx + search_window)
+        trace = samples[row_idx]
+        peak_idx = idx + int(np.argmin(trace[idx:local_end]))
+        start = peak_idx - pre_samples
+        end = peak_idx + post_samples
+        next_allowed[row_idx] = peak_idx + refractory_samples
+        if start < 0 or end > num_samples:
+            continue
+        wf = trace[start:end].astype(np.float32, copy=True)
+        if max_abs_artifact_uv is not None and float(np.max(np.abs(wf))) > max_abs_artifact_uv:
+            continue
+        snippets.append(
+            SpikeSnippet(
+                timestamp=ts_start + peak_idx,
+                channel_index=int(ch_ids[row_idx]),
+                waveform_uv=wf,
+                unit_id=0,
+            )
         )
-        trace = block.samples_uv[row_idx]
-        # 只保留完整 [pre_samples, post_samples) 片段完全落在当前块内的触发点
-        idx = pre_samples
-        max_idx = num_samples - post_samples
-        while idx < max_idx:
-            if trace[idx] <= thr and trace[idx - 1] > thr:
-                local_end = min(max_idx, idx + search_window)
-                peak_idx = idx + int(np.argmin(trace[idx:local_end]))
-                start = peak_idx - pre_samples
-                end = peak_idx + post_samples
-                if start >= 0 and end <= num_samples:
+
+    return snippets
+
+
+class _StreamingBlockDetector:
+    """跨块连续 Spike 检波器：通过尾部重叠缓存消除块边界漏检与重复触发。"""
+
+    def __init__(
+        self,
+        pre_samples: int = 20,
+        post_samples: int = 40,
+        refractory_samples: int = 30,
+        peak_search_window: int = 12,
+        max_abs_artifact_uv: float | None = None,
+    ) -> None:
+        self.pre_samples = int(pre_samples)
+        self.post_samples = int(post_samples)
+        self.refractory_samples = int(refractory_samples)
+        self.peak_search_window = max(1, min(int(peak_search_window), self.post_samples))
+        self.max_abs_artifact_uv = max_abs_artifact_uv
+
+        self._tail_len = self.pre_samples + self.post_samples + self.peak_search_window + 1
+        self._tail: np.ndarray | None = None
+        self._tail_ts_start: int = 0
+        self._tail_end_ts: int = 0
+        self._next_cross_ts: int = 0
+        self._channel_indices: np.ndarray | None = None
+        self._next_allowed_ts: dict[int, int] = {}
+
+    def reset(self) -> None:
+        self._tail = None
+        self._tail_ts_start = 0
+        self._tail_end_ts = 0
+        self._next_cross_ts = 0
+        self._channel_indices = None
+        self._next_allowed_ts.clear()
+
+    def process_block(
+        self,
+        block: WaveformBlock,
+        thresholds_uv: dict[int, float] | float = -50.0,
+    ) -> tuple[list[SpikeSnippet], np.ndarray, int]:
+        """处理单个连续数据块，返回 `(检出片段, 拼接波形矩阵, 拼接起始时间戳)`。"""
+        block.validate()
+        num_channels, block_len = block.samples_uv.shape
+        if num_channels == 0 or block_len == 0:
+            return [], block.samples_uv, int(block.timestamp_start)
+
+        is_contiguous = (
+            self._tail is not None
+            and self._channel_indices is not None
+            and int(block.timestamp_start) == self._tail_end_ts
+            and np.array_equal(block.channel_indices, self._channel_indices)
+        )
+
+        if is_contiguous:
+            assert self._tail is not None
+            combined = np.concatenate([self._tail, block.samples_uv], axis=1)
+            combined_ts_start = self._tail_ts_start
+            min_cross_idx = max(self.pre_samples, self._next_cross_ts - combined_ts_start)
+        else:
+            self._next_allowed_ts.clear()
+            combined = block.samples_uv
+            combined_ts_start = int(block.timestamp_start)
+            min_cross_idx = self.pre_samples
+
+        comb_len = combined.shape[1]
+        safe_cross_end = max(
+            min_cross_idx,
+            comb_len - self.post_samples - self.peak_search_window,
+        )
+
+        snippets: list[SpikeSnippet] = []
+        if safe_cross_end > min_cross_idx and comb_len >= self.pre_samples + self.post_samples:
+            thr_arr = _build_threshold_array(block.channel_indices, thresholds_uv)
+            crossings = (combined[:, min_cross_idx:safe_cross_end] <= thr_arr) & (
+                combined[:, min_cross_idx - 1 : safe_cross_end - 1] > thr_arr
+            )
+            row_indices, rel_cols = np.nonzero(crossings)
+            if row_indices.size > 0:
+                ch_ids = block.channel_indices
+                for row_idx, rel_col in zip(row_indices.tolist(), rel_cols.tolist()):
+                    idx = min_cross_idx + rel_col
+                    cross_ts = combined_ts_start + idx
+                    ch_idx = int(ch_ids[row_idx])
+                    if cross_ts < self._next_allowed_ts.get(ch_idx, combined_ts_start):
+                        continue
+
+                    trace = combined[row_idx]
+                    local_end = min(comb_len - self.post_samples, idx + self.peak_search_window)
+                    peak_idx = idx + int(np.argmin(trace[idx:local_end]))
+                    peak_ts = combined_ts_start + peak_idx
+                    self._next_allowed_ts[ch_idx] = peak_ts + self.refractory_samples
+
+                    start = peak_idx - self.pre_samples
+                    end = peak_idx + self.post_samples
+                    if start < 0 or end > comb_len:
+                        continue
                     wf = trace[start:end].astype(np.float32, copy=True)
+                    if (
+                        self.max_abs_artifact_uv is not None
+                        and float(np.max(np.abs(wf))) > self.max_abs_artifact_uv
+                    ):
+                        continue
                     snippets.append(
                         SpikeSnippet(
-                            timestamp=block.timestamp_start + peak_idx,
+                            timestamp=peak_ts,
                             channel_index=ch_idx,
                             waveform_uv=wf,
                             unit_id=0,
                         )
                     )
-                    idx = peak_idx + refractory_samples
-                    continue
-            idx += 1
 
-    return snippets
+        keep_len = min(comb_len, self._tail_len)
+        self._tail = combined[:, comb_len - keep_len :].copy()
+        self._tail_ts_start = combined_ts_start + (comb_len - keep_len)
+        self._tail_end_ts = combined_ts_start + comb_len
+        self._next_cross_ts = combined_ts_start + safe_cross_end
+        self._channel_indices = block.channel_indices.copy()
+
+        return snippets, combined, combined_ts_start
 
 
 def compute_isi_violation_rate(
@@ -80,26 +371,36 @@ def compute_isi_violation_rate(
 
 
 class ChannelOnlineSorter:
-    """单通道两阶段分选器：校准阶段用 PCA + BIC 自动选簇 GMM，在线阶段用向量化距离匹配。"""
+    """单通道两阶段分选器：校准阶段用 PCA + BIC 自动选簇 GMM，在线阶段纯 NumPy 矩阵匹配。"""
 
     def __init__(
         self,
         channel_index: int,
         n_components: int = 3,
         sample_rate_hz: float = 30000.0,
+        rejection_sigma: float = 4.0,
+        min_rejection_distance: float = 25.0,
     ) -> None:
         self.channel_index = channel_index
         self.n_components = n_components
         self.sample_rate_hz = sample_rate_hz
-        self._pca: PCA | None = None
+        self.rejection_sigma = float(rejection_sigma)
+        self.min_rejection_distance = float(min_rejection_distance)
+
+        self._pca_mean: np.ndarray | None = None
+        self._pca_components_T: np.ndarray | None = None
         self._templates: list[UnitTemplate] = []
-        self._feature_centers: np.ndarray | None = None  # 形状: (K, D)
-        self._max_distances: np.ndarray | None = None  # 形状: (K,)
-        self._unit_ids: np.ndarray | None = None  # 形状: (K,)
+        self._feature_centers: np.ndarray | None = None
+        self._max_distances: np.ndarray | None = None
+        self._unit_ids: np.ndarray | None = None
 
     @property
     def is_calibrated(self) -> bool:
-        return self._pca is not None and len(self._templates) > 0
+        return (
+            self._pca_mean is not None
+            and self._pca_components_T is not None
+            and len(self._templates) > 0
+        )
 
     @property
     def templates(self) -> list[UnitTemplate]:
@@ -111,38 +412,34 @@ class ChannelOnlineSorter:
         max_units: int = 4,
         min_spikes: int = 12,
         random_state: int = 42,
+        noise_std_uv: float | None = None,
+        rejection_sigma: float | None = None,
+        min_rejection_distance: float | None = None,
     ) -> list[UnitTemplate]:
-        """利用校准期片段拟合 PCA + GMM，并锁定各单元模板与拒识距离阈值。"""
+        """利用校准期片段拟合 PCA + GMM，合并过分裂子簇并锁定模板与拒识半径。"""
         if len(snippets) < min_spikes:
             raise ValueError(
                 f"通道 {self.channel_index} 至少需要 {min_spikes} 个 Spike 才能校准，"
                 f"当前仅收集到 {len(snippets)} 个"
             )
 
+        rej_sigma = self.rejection_sigma if rejection_sigma is None else float(rejection_sigma)
+        min_rej = (
+            self.min_rejection_distance
+            if min_rejection_distance is None
+            else float(min_rejection_distance)
+        )
+
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
         n_samples, n_features = waveforms.shape
         n_comp = min(self.n_components, n_samples, n_features)
         pca = PCA(n_components=n_comp, random_state=random_state)
-        projected = pca.fit_transform(waveforms)
+        projected64 = pca.fit_transform(waveforms).astype(np.float64)
+        projected = projected64.astype(np.float32)
 
-        max_k = min(max_units, max(1, n_samples // 6))
-        best_gmm: GaussianMixture | None = None
-        best_bic = float("inf")
-        for k in range(1, max_k + 1):
-            gmm = GaussianMixture(
-                n_components=k,
-                covariance_type="full",
-                reg_covar=1e-4,
-                random_state=random_state,
-            )
-            gmm.fit(projected)
-            bic = float(gmm.bic(projected))
-            if bic < best_bic:
-                best_bic = bic
-                best_gmm = gmm
-
-        assert best_gmm is not None
-        labels = best_gmm.predict(projected)
+        labels = _select_gmm_labels(
+            projected64, waveforms, max_units=max_units, random_state=random_state
+        )
 
         unique_labels = sorted(set(int(lbl) for lbl in labels))
         templates: list[UnitTemplate] = []
@@ -154,18 +451,29 @@ class ChannelOnlineSorter:
         ts_span = int(np.max(all_ts) - np.min(all_ts))
         duration_s = max(1e-3, float(ts_span) / self.sample_rate_hz)
 
+        if noise_std_uv is None:
+            baseline_slice = waveforms[:, : min(8, n_features)].reshape(-1)
+            est_noise = float(estimate_noise_std_uv(baseline_slice, method="mad"))
+        else:
+            est_noise = float(noise_std_uv)
+        est_noise = max(est_noise, 1e-3)
+
         for new_uid, raw_lbl in enumerate(unique_labels, start=1):
             mask = labels == raw_lbl
             cluster_wfs = waveforms[mask]
             cluster_proj = projected[mask]
             cluster_ts = all_ts[mask]
+
             center = np.mean(cluster_proj, axis=0).astype(np.float32)
             dists = np.linalg.norm(cluster_proj - center, axis=1)
-            dist_mean = float(np.mean(dists))
-            dist_std = float(np.std(dists))
-            max_dist = max(dist_mean + 3.5 * dist_std, 25.0)
+            med_d = float(np.median(dists))
+            mad_d = float(1.4826 * np.median(np.abs(dists - med_d)))
             mean_wf = np.mean(cluster_wfs, axis=0).astype(np.float32)
+            scale_floor = max(min_rej, 0.22 * float(np.linalg.norm(mean_wf)))
+            max_dist = max(med_d + rej_sigma * max(mad_d, 1e-3), scale_floor)
+
             isi_viol = compute_isi_violation_rate(cluster_ts, self.sample_rate_hz)
+            snr = abs(float(np.min(mean_wf))) / est_noise
 
             templates.append(
                 UnitTemplate(
@@ -179,6 +487,9 @@ class ChannelOnlineSorter:
                         "algorithm": "pca_gmm_online",
                         "n_calib_spikes": int(np.sum(mask)),
                         "isi_violation_rate": isi_viol,
+                        "rejection_distance": max_dist,
+                        "noise_std_uv": est_noise,
+                        "snr": snr,
                     },
                 )
             )
@@ -186,7 +497,8 @@ class ChannelOnlineSorter:
             max_dists.append(max_dist)
             unit_ids.append(new_uid)
 
-        self._pca = pca
+        self._pca_mean = pca.mean_.astype(np.float32)
+        self._pca_components_T = pca.components_.T.astype(np.float32)
         self._templates = templates
         self._feature_centers = np.vstack(centers).astype(np.float32)
         self._max_distances = np.asarray(max_dists, dtype=np.float32)
@@ -194,7 +506,7 @@ class ChannelOnlineSorter:
         return self.templates
 
     def predict_batch(self, snippets: Sequence[SpikeSnippet]) -> list[SpikeSnippet]:
-        """使用向量化 PCA 投影与模板最近邻距离，批量打上 unit_id 与通用特征坐标。"""
+        """使用纯 NumPy BLAS 投影与模板最近邻距离，批量打上 unit_id 与通用特征坐标。"""
         if not snippets:
             return []
         if not self.is_calibrated:
@@ -209,14 +521,14 @@ class ChannelOnlineSorter:
                 for s in snippets
             ]
 
-        assert self._pca is not None
+        assert self._pca_mean is not None
+        assert self._pca_components_T is not None
         assert self._feature_centers is not None
         assert self._max_distances is not None
         assert self._unit_ids is not None
 
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
-        projected = self._pca.transform(waveforms).astype(np.float32)  # (N, D)
-        # 计算每个片段到所有已校准单元特征中心的欧氏距离 -> (N, K)
+        projected = ((waveforms - self._pca_mean) @ self._pca_components_T).astype(np.float32)
         dists = np.linalg.norm(
             projected[:, None, :] - self._feature_centers[None, :, :],
             axis=2,
@@ -242,7 +554,7 @@ class ChannelOnlineSorter:
 
 @register_sorter
 class PCAGMMOnlineSorter(BaseSpikeSorter):
-    """内置默认分选器：按通道独立运行的两阶段 PCA + GMM 在线分选插件。"""
+    """内置默认分选器：支持跨块连续检波、MAD/RMS 阈值与两阶段 PCA + GMM 分选。"""
 
     name = "pca_gmm_online"
     display_name = "两阶段在线分选 (PCA + GMM)"
@@ -253,18 +565,62 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
         n_components: int = 3,
         max_units_per_channel: int = 4,
         min_calib_spikes: int = 12,
+        auto_threshold_mode: str = "manual",
+        threshold_multiplier: float = 4.5,
+        min_abs_threshold_uv: float = 20.0,
+        pre_samples: int = 20,
+        post_samples: int = 40,
+        refractory_ms: float = 1.0,
+        peak_search_window: int = 12,
+        rejection_sigma: float = 4.0,
+        min_rejection_distance: float = 25.0,
+        max_abs_artifact_uv: float | None = None,
     ) -> None:
+        if auto_threshold_mode not in ("manual", "mad", "rms"):
+            raise ValueError(
+                f"不支持的 auto_threshold_mode：{auto_threshold_mode!r}，可选 'manual'/'mad'/'rms'"
+            )
         self._n_components = n_components
         self._max_units_per_channel = max_units_per_channel
         self._min_calib_spikes = min_calib_spikes
+        self._auto_threshold_mode = auto_threshold_mode
+        self._threshold_multiplier = float(threshold_multiplier)
+        self._min_abs_threshold_uv = float(min_abs_threshold_uv)
+        self._pre_samples = int(pre_samples)
+        self._post_samples = int(post_samples)
+        self._refractory_ms = float(refractory_ms)
+        self._peak_search_window = int(peak_search_window)
+        self._rejection_sigma = float(rejection_sigma)
+        self._min_rejection_distance = float(min_rejection_distance)
+        self._max_abs_artifact_uv = max_abs_artifact_uv
+
         self._sample_rate_hz: float = 30000.0
         self._thresholds_uv: dict[int, float] | float = -50.0
         self._probe_geometry: ProbeGeometry | None = None
         self._sorters: dict[int, ChannelOnlineSorter] = {}
+        self._detector = self._make_detector()
 
     @property
     def is_calibrated(self) -> bool:
         return any(sorter.is_calibrated for sorter in self._sorters.values())
+
+    @property
+    def thresholds_uv(self) -> dict[int, float] | float:
+        if isinstance(self._thresholds_uv, dict):
+            return dict(self._thresholds_uv)
+        return self._thresholds_uv
+
+    def _refractory_samples(self) -> int:
+        return max(1, int(round(self._refractory_ms * self._sample_rate_hz / 1000.0)))
+
+    def _make_detector(self) -> _StreamingBlockDetector:
+        return _StreamingBlockDetector(
+            pre_samples=self._pre_samples,
+            post_samples=self._post_samples,
+            refractory_samples=self._refractory_samples(),
+            peak_search_window=self._peak_search_window,
+            max_abs_artifact_uv=self._max_abs_artifact_uv,
+        )
 
     def configure(
         self,
@@ -279,6 +635,7 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
         if probe_geometry is not None:
             probe_geometry.validate()
         self._probe_geometry = probe_geometry
+        self._detector = self._make_detector()
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
         if isinstance(self._thresholds_uv, float):
@@ -286,13 +643,36 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
             self._thresholds_uv = defaultdict(lambda: default_thr)
         self._thresholds_uv[channel_index] = float(threshold_uv)
 
+    def _estimate_channel_noise(self, blocks: Sequence[WaveformBlock]) -> dict[int, float]:
+        per_ch_samples: dict[int, list[np.ndarray]] = defaultdict(list)
+        for block in blocks:
+            block.validate()
+            for row_idx, ch_raw in enumerate(block.channel_indices):
+                per_ch_samples[int(ch_raw)].append(block.samples_uv[row_idx])
+
+        noise_method = "rms" if self._auto_threshold_mode == "rms" else "mad"
+        per_ch_noise: dict[int, float] = {}
+        for ch_idx, chunks in per_ch_samples.items():
+            concat = np.concatenate(chunks)
+            per_ch_noise[ch_idx] = float(estimate_noise_std_uv(concat, method=noise_method))
+        return per_ch_noise
+
     def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
+        per_ch_noise = self._estimate_channel_noise(blocks)
+        if self._auto_threshold_mode in ("mad", "rms"):
+            for ch_idx, sigma in per_ch_noise.items():
+                auto_thr = -max(self._threshold_multiplier * sigma, self._min_abs_threshold_uv)
+                self.set_channel_threshold(ch_idx, auto_thr)
+
+        calib_detector = self._make_detector()
         per_ch: dict[int, list[SpikeSnippet]] = defaultdict(list)
         for block in blocks:
-            for snip in detect_spikes_in_block(block, thresholds_uv=self._thresholds_uv):
+            snips, _, _ = calib_detector.process_block(block, thresholds_uv=self._thresholds_uv)
+            for snip in snips:
                 per_ch[snip.channel_index].append(snip)
 
         self._sorters.clear()
+        self._detector.reset()
         all_templates: list[UnitTemplate] = []
         for ch_idx, snips in sorted(per_ch.items()):
             if len(snips) >= self._min_calib_spikes:
@@ -300,18 +680,23 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
                     channel_index=ch_idx,
                     n_components=self._n_components,
                     sample_rate_hz=self._sample_rate_hz,
+                    rejection_sigma=self._rejection_sigma,
+                    min_rejection_distance=self._min_rejection_distance,
                 )
                 templates = ch_sorter.fit_calibration(
                     snips,
                     max_units=self._max_units_per_channel,
                     min_spikes=self._min_calib_spikes,
+                    noise_std_uv=per_ch_noise.get(ch_idx),
                 )
                 self._sorters[ch_idx] = ch_sorter
                 all_templates.extend(templates)
         return all_templates
 
     def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
-        raw_snippets = detect_spikes_in_block(block, thresholds_uv=self._thresholds_uv)
+        raw_snippets, _, _ = self._detector.process_block(
+            block, thresholds_uv=self._thresholds_uv
+        )
         if not raw_snippets:
             return []
 
@@ -340,11 +725,12 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
 
     def reset(self) -> None:
         self._sorters.clear()
+        self._detector.reset()
 
 
 @register_sorter
 class ThresholdOnlySorter(BaseSpikeSorter):
-    """基线对比插件：仅做负向阈值检波，不做聚类分选（所有 Spike 保留 unit_id=0）。"""
+    """基线对比插件：仅做跨块连续负向阈值检波，不做聚类分选（所有 Spike 保留 unit_id=0）。"""
 
     name = "threshold_only"
     display_name = "仅阈值检波（不分选基线）"
@@ -354,6 +740,7 @@ class ThresholdOnlySorter(BaseSpikeSorter):
         self._sample_rate_hz: float = 30000.0
         self._thresholds_uv: dict[int, float] | float = -50.0
         self._calibrated = False
+        self._detector = _StreamingBlockDetector()
 
     @property
     def is_calibrated(self) -> bool:
@@ -371,6 +758,9 @@ class ThresholdOnlySorter(BaseSpikeSorter):
         )
         if probe_geometry is not None:
             probe_geometry.validate()
+        self._detector = _StreamingBlockDetector(
+            refractory_samples=max(1, int(round(self._sample_rate_hz / 1000.0)))
+        )
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
         if isinstance(self._thresholds_uv, float):
@@ -380,13 +770,16 @@ class ThresholdOnlySorter(BaseSpikeSorter):
 
     def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
         self._calibrated = True
+        self._detector.reset()
         return []
 
     def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
-        return detect_spikes_in_block(block, thresholds_uv=self._thresholds_uv)
+        snippets, _, _ = self._detector.process_block(block, thresholds_uv=self._thresholds_uv)
+        return snippets
 
     def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
         return []
 
     def reset(self) -> None:
         self._calibrated = False
+        self._detector.reset()

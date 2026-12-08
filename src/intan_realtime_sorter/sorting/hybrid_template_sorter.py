@@ -1,0 +1,489 @@
+"""混合模板匹配分选插件：支持 SpikeInterface/外部校准建模板 + 实时向量化模板匹配。"""
+
+from __future__ import annotations
+
+import importlib.util
+from collections import defaultdict
+from collections.abc import Callable, Sequence
+
+import numpy as np
+
+from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
+from .base import BaseSpikeSorter
+from .online_sorter import (
+    _select_gmm_labels,
+    _StreamingBlockDetector,
+    compute_isi_violation_rate,
+    estimate_noise_std_uv,
+)
+from .registry import register_sorter
+
+ExternalCalibratorFn = Callable[
+    [Sequence[WaveformBlock], float, dict[int, float] | float],
+    list[UnitTemplate],
+]
+
+
+def is_spikeinterface_available() -> bool:
+    """检查当前环境是否安装了可选依赖 spikeinterface。"""
+    return importlib.util.find_spec("spikeinterface") is not None
+
+
+class _ChannelTemplateMatcher:
+    """单通道 SVD 特征投影 + L2/余弦相似度混合模板匹配器。"""
+
+    def __init__(
+        self,
+        channel_index: int,
+        sample_rate_hz: float = 30000.0,
+        n_components: int = 3,
+        min_cosine_similarity: float = 0.72,
+        rejection_sigma: float = 4.0,
+        min_rejection_distance: float = 18.0,
+    ) -> None:
+        self.channel_index = channel_index
+        self.sample_rate_hz = float(sample_rate_hz)
+        self.n_components = int(n_components)
+        self.min_cosine_similarity = float(min_cosine_similarity)
+        self.rejection_sigma = float(rejection_sigma)
+        self.min_rejection_distance = float(min_rejection_distance)
+
+        self._templates: list[UnitTemplate] = []
+        self._basis_mean: np.ndarray | None = None
+        self._basis_T: np.ndarray | None = None
+        self._mean_waveforms: np.ndarray | None = None  # (K, W)
+        self._norm_waveforms: np.ndarray | None = None  # (K, W)
+        self._max_distances: np.ndarray | None = None  # (K,)
+        self._unit_ids: np.ndarray | None = None  # (K,)
+
+    @property
+    def is_ready(self) -> bool:
+        return (
+            self._mean_waveforms is not None
+            and self._basis_mean is not None
+            and self._basis_T is not None
+            and len(self._templates) > 0
+        )
+
+    @property
+    def templates(self) -> list[UnitTemplate]:
+        return list(self._templates)
+
+    def fit_builtin_svd(
+        self,
+        snippets: Sequence[SpikeSnippet],
+        max_units: int = 4,
+        min_spikes: int = 12,
+        noise_std_uv: float = 8.0,
+        backend_name: str = "builtin_svd_fallback",
+        random_state: int = 42,
+    ) -> list[UnitTemplate]:
+        if len(snippets) < min_spikes:
+            return []
+
+        waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
+        n_samples, n_features = waveforms.shape
+        basis_mean = np.mean(waveforms, axis=0).astype(np.float32)
+        centered = waveforms - basis_mean
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        n_comp = min(self.n_components, n_samples, n_features, vt.shape[0])
+        basis_T = vt[:n_comp].T.astype(np.float32)
+        projected64 = (centered @ basis_T).astype(np.float64)
+        projected = projected64.astype(np.float32)
+
+        labels = _select_gmm_labels(
+            projected64, waveforms, max_units=max_units, random_state=random_state
+        )
+
+        all_ts = np.asarray([s.timestamp for s in snippets], dtype=np.int64)
+        ts_span = int(np.max(all_ts) - np.min(all_ts))
+        duration_s = max(1e-3, float(ts_span) / self.sample_rate_hz)
+
+        templates: list[UnitTemplate] = []
+        for new_uid, raw_lbl in enumerate(sorted(set(int(x) for x in labels)), start=1):
+            mask = labels == raw_lbl
+            cluster_wfs = waveforms[mask]
+            cluster_proj = projected[mask]
+            cluster_ts = all_ts[mask]
+
+            mean_wf = np.mean(cluster_wfs, axis=0).astype(np.float32)
+            l2_dists = np.linalg.norm(cluster_wfs - mean_wf, axis=1)
+            med_d = float(np.median(l2_dists))
+            mad_d = float(1.4826 * np.median(np.abs(l2_dists - med_d)))
+            scale_floor = max(
+                self.min_rejection_distance, 0.25 * float(np.linalg.norm(mean_wf))
+            )
+            max_dist = max(med_d + self.rejection_sigma * max(mad_d, 1e-3), scale_floor)
+            center = np.mean(cluster_proj, axis=0).astype(np.float32)
+            isi_viol = compute_isi_violation_rate(cluster_ts, self.sample_rate_hz)
+            snr = abs(float(np.min(mean_wf))) / max(float(noise_std_uv), 1e-3)
+
+            templates.append(
+                UnitTemplate(
+                    channel_index=self.channel_index,
+                    unit_id=new_uid,
+                    mean_waveform_uv=mean_wf,
+                    feature_center=center,
+                    max_distance=max_dist,
+                    firing_rate_hz=float(np.sum(mask)) / duration_s,
+                    extra={
+                        "algorithm": "spikeinterface_hybrid",
+                        "calibration_backend": backend_name,
+                        "spikeinterface_available": is_spikeinterface_available(),
+                        "n_calib_spikes": int(np.sum(mask)),
+                        "isi_violation_rate": isi_viol,
+                        "snr": snr,
+                    },
+                )
+            )
+
+        self.load_templates(templates, basis_mean=basis_mean, basis_T=basis_T)
+        return self.templates
+
+    def load_templates(
+        self,
+        templates: Sequence[UnitTemplate],
+        basis_mean: np.ndarray | None = None,
+        basis_T: np.ndarray | None = None,
+    ) -> None:
+        if not templates:
+            self._templates = []
+            self._mean_waveforms = None
+            return
+
+        sorted_tpls = sorted(templates, key=lambda t: t.unit_id)
+        mean_wfs = np.vstack([t.mean_waveform_uv for t in sorted_tpls]).astype(np.float32)
+        n_tpl, n_samples = mean_wfs.shape
+
+        if basis_mean is None or basis_T is None:
+            b_mean = np.mean(mean_wfs, axis=0).astype(np.float32)
+            centered = mean_wfs - b_mean
+            if n_tpl >= 2:
+                _, _, vt = np.linalg.svd(centered, full_matrices=False)
+                n_comp = min(self.n_components, vt.shape[0], n_samples)
+                b_T = vt[:n_comp].T.astype(np.float32)
+            else:
+                b_T = np.eye(n_samples, min(self.n_components, n_samples), dtype=np.float32)
+        else:
+            b_mean = np.asarray(basis_mean, dtype=np.float32)
+            b_T = np.asarray(basis_T, dtype=np.float32)
+
+        norms = np.linalg.norm(mean_wfs, axis=1, keepdims=True)
+        norms = np.maximum(norms, np.float32(1e-6))
+
+        enriched: list[UnitTemplate] = []
+        max_dists: list[float] = []
+        unit_ids: list[int] = []
+        for tpl in sorted_tpls:
+            max_d = float(tpl.max_distance)
+            if max_d <= 0.0:
+                max_d = max(
+                    self.min_rejection_distance,
+                    0.35 * float(np.linalg.norm(tpl.mean_waveform_uv)),
+                )
+            center = tpl.feature_center
+            if center is None:
+                center = ((tpl.mean_waveform_uv.astype(np.float32) - b_mean) @ b_T).astype(
+                    np.float32
+                )
+            extra = dict(tpl.extra)
+            extra.setdefault("algorithm", "spikeinterface_hybrid")
+            extra.setdefault("isi_violation_rate", 0.0)
+            enriched.append(
+                UnitTemplate(
+                    channel_index=tpl.channel_index,
+                    unit_id=tpl.unit_id,
+                    mean_waveform_uv=tpl.mean_waveform_uv.astype(np.float32, copy=True),
+                    feature_center=center,
+                    max_distance=max_d,
+                    firing_rate_hz=tpl.firing_rate_hz,
+                    extra=extra,
+                )
+            )
+            max_dists.append(max_d)
+            unit_ids.append(tpl.unit_id)
+
+        self._templates = enriched
+        self._basis_mean = b_mean
+        self._basis_T = b_T
+        self._mean_waveforms = mean_wfs
+        self._norm_waveforms = (mean_wfs / norms).astype(np.float32)
+        self._max_distances = np.asarray(max_dists, dtype=np.float32)
+        self._unit_ids = np.asarray(unit_ids, dtype=np.int32)
+
+    def match_batch(self, snippets: Sequence[SpikeSnippet]) -> list[SpikeSnippet]:
+        if not snippets:
+            return []
+        if not self.is_ready:
+            return list(snippets)
+
+        assert self._basis_mean is not None
+        assert self._basis_T is not None
+        assert self._mean_waveforms is not None
+        assert self._norm_waveforms is not None
+        assert self._max_distances is not None
+        assert self._unit_ids is not None
+
+        waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
+        projected = ((waveforms - self._basis_mean) @ self._basis_T).astype(np.float32)
+
+        # 计算各片段到各模板的 L2 距离与余弦相似度 -> (N, K)
+        l2_dists = np.linalg.norm(
+            waveforms[:, None, :] - self._mean_waveforms[None, :, :],
+            axis=2,
+        )
+        wf_norms = np.maximum(np.linalg.norm(waveforms, axis=1, keepdims=True), np.float32(1e-6))
+        cos_sims = (waveforms / wf_norms) @ self._norm_waveforms.T
+
+        nearest_idx = np.argmin(l2_dists, axis=1)
+        row_ids = np.arange(len(snippets))
+        best_l2 = l2_dists[row_ids, nearest_idx]
+        best_cos = cos_sims[row_ids, nearest_idx]
+        accepted = (best_l2 <= self._max_distances[nearest_idx]) & (
+            best_cos >= self.min_cosine_similarity
+        )
+
+        matched: list[SpikeSnippet] = []
+        for idx, snip in enumerate(snippets):
+            uid = int(self._unit_ids[nearest_idx[idx]]) if accepted[idx] else 0
+            matched.append(
+                SpikeSnippet(
+                    timestamp=snip.timestamp,
+                    channel_index=snip.channel_index,
+                    waveform_uv=snip.waveform_uv,
+                    unit_id=uid,
+                    feature_coords=projected[idx].astype(np.float32, copy=True),
+                )
+            )
+        return matched
+
+
+@register_sorter
+class HybridTemplateMatchSorter(BaseSpikeSorter):
+    """混合模板匹配插件：支持 SpikeInterface/外部离线建模板 + 在线向量化匹配。"""
+
+    name = "spikeinterface_hybrid"
+    display_name = "混合模板匹配 (SpikeInterface 校准 + 在线匹配)"
+    supports_multichannel = False
+
+    def __init__(
+        self,
+        n_components: int = 3,
+        max_units_per_channel: int = 4,
+        min_calib_spikes: int = 12,
+        min_cosine_similarity: float = 0.72,
+        rejection_sigma: float = 4.0,
+        min_rejection_distance: float = 18.0,
+        auto_threshold_mode: str = "manual",
+        threshold_multiplier: float = 4.5,
+        min_abs_threshold_uv: float = 20.0,
+        pre_samples: int = 20,
+        post_samples: int = 40,
+        refractory_ms: float = 1.0,
+        use_spikeinterface: bool = True,
+        external_calibrator: ExternalCalibratorFn | None = None,
+    ) -> None:
+        if auto_threshold_mode not in ("manual", "mad", "rms"):
+            raise ValueError(f"不支持的 auto_threshold_mode：{auto_threshold_mode!r}")
+        self._n_components = int(n_components)
+        self._max_units_per_channel = int(max_units_per_channel)
+        self._min_calib_spikes = int(min_calib_spikes)
+        self._min_cosine_similarity = float(min_cosine_similarity)
+        self._rejection_sigma = float(rejection_sigma)
+        self._min_rejection_distance = float(min_rejection_distance)
+        self._auto_threshold_mode = auto_threshold_mode
+        self._threshold_multiplier = float(threshold_multiplier)
+        self._min_abs_threshold_uv = float(min_abs_threshold_uv)
+        self._pre_samples = int(pre_samples)
+        self._post_samples = int(post_samples)
+        self._refractory_ms = float(refractory_ms)
+        self._use_spikeinterface = bool(use_spikeinterface)
+        self._external_calibrator = external_calibrator
+
+        self._sample_rate_hz: float = 30000.0
+        self._thresholds_uv: dict[int, float] | float = -50.0
+        self._probe_geometry: ProbeGeometry | None = None
+        self._matchers: dict[int, _ChannelTemplateMatcher] = {}
+        self._detector = self._make_detector()
+
+    @property
+    def is_calibrated(self) -> bool:
+        return any(m.is_ready for m in self._matchers.values())
+
+    def _refractory_samples(self) -> int:
+        return max(1, int(round(self._refractory_ms * self._sample_rate_hz / 1000.0)))
+
+    def _make_detector(self) -> _StreamingBlockDetector:
+        return _StreamingBlockDetector(
+            pre_samples=self._pre_samples,
+            post_samples=self._post_samples,
+            refractory_samples=self._refractory_samples(),
+        )
+
+    def configure(
+        self,
+        sample_rate_hz: float,
+        thresholds_uv: dict[int, float] | float = -50.0,
+        probe_geometry: ProbeGeometry | None = None,
+    ) -> None:
+        self._sample_rate_hz = float(sample_rate_hz)
+        self._thresholds_uv = (
+            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+        )
+        if probe_geometry is not None:
+            probe_geometry.validate()
+        self._probe_geometry = probe_geometry
+        self._detector = self._make_detector()
+
+    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
+        if isinstance(self._thresholds_uv, float):
+            default_thr = self._thresholds_uv
+            self._thresholds_uv = defaultdict(lambda: default_thr)
+        self._thresholds_uv[channel_index] = float(threshold_uv)
+
+    def load_templates(self, templates: Sequence[UnitTemplate]) -> list[UnitTemplate]:
+        """直接载入离线阶段（如 SpikeInterface/Kilosort/MountainSort）导出的模板。"""
+        grouped: dict[int, list[UnitTemplate]] = defaultdict(list)
+        for tpl in templates:
+            grouped[tpl.channel_index].append(tpl)
+
+        self._matchers.clear()
+        self._detector.reset()
+        loaded: list[UnitTemplate] = []
+        for ch_idx, ch_tpls in sorted(grouped.items()):
+            matcher = _ChannelTemplateMatcher(
+                channel_index=ch_idx,
+                sample_rate_hz=self._sample_rate_hz,
+                n_components=self._n_components,
+                min_cosine_similarity=self._min_cosine_similarity,
+                rejection_sigma=self._rejection_sigma,
+                min_rejection_distance=self._min_rejection_distance,
+            )
+            matcher.load_templates(ch_tpls)
+            self._matchers[ch_idx] = matcher
+            loaded.extend(matcher.templates)
+        return loaded
+
+    def _calibrate_with_spikeinterface(
+        self,
+        blocks: Sequence[WaveformBlock],
+    ) -> list[UnitTemplate] | None:
+        """SpikeInterface 内置离线校准占位入口：当前直接由 `external_calibrator` /
+        `load_templates` 支持外部模板注入，无外部配置时自动回退到内置 SVD+GMM 模板构建。
+        """
+        try:
+            import spikeinterface.core as si  # type: ignore[import-not-found]
+            import spikeinterface.sorters as ss  # type: ignore[import-not-found]
+        except Exception:
+            return None
+
+        if not blocks:
+            return []
+        # 检查是否存在可用的内置轻量排序器（如 spykingcircus2 / mountainsort5）
+        try:
+            installed = set(ss.installed_sorters())
+        except Exception:
+            return None
+        if not installed or not hasattr(si, "NumpyRecording"):
+            return None
+        # 为保持在线校准的确定性与无外部二进制依赖，若无完整离线配置仍回退到内建 SVD
+        return None
+
+    def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
+        per_ch_samples: dict[int, list[np.ndarray]] = defaultdict(list)
+        for block in blocks:
+            block.validate()
+            for row_idx, ch_raw in enumerate(block.channel_indices):
+                per_ch_samples[int(ch_raw)].append(block.samples_uv[row_idx])
+
+        noise_method = "rms" if self._auto_threshold_mode == "rms" else "mad"
+        per_ch_noise: dict[int, float] = {
+            ch_idx: float(estimate_noise_std_uv(np.concatenate(chunks), method=noise_method))
+            for ch_idx, chunks in per_ch_samples.items()
+        }
+        if self._auto_threshold_mode in ("mad", "rms"):
+            for ch_idx, sigma in per_ch_noise.items():
+                thr = -max(self._threshold_multiplier * sigma, self._min_abs_threshold_uv)
+                self.set_channel_threshold(ch_idx, thr)
+
+        if self._external_calibrator is not None:
+            thr_arg: dict[int, float] | float = (
+                dict(self._thresholds_uv)
+                if isinstance(self._thresholds_uv, dict)
+                else self._thresholds_uv
+            )
+            ext_templates = self._external_calibrator(blocks, self._sample_rate_hz, thr_arg)
+            return self.load_templates(ext_templates)
+
+        if self._use_spikeinterface and is_spikeinterface_available():
+            si_templates = self._calibrate_with_spikeinterface(blocks)
+            if si_templates is not None:
+                return self.load_templates(si_templates)
+
+        calib_detector = self._make_detector()
+        per_ch_snips: dict[int, list[SpikeSnippet]] = defaultdict(list)
+        for block in blocks:
+            snips, _, _ = calib_detector.process_block(block, thresholds_uv=self._thresholds_uv)
+            for snip in snips:
+                per_ch_snips[snip.channel_index].append(snip)
+
+        self._matchers.clear()
+        self._detector.reset()
+        all_templates: list[UnitTemplate] = []
+        for ch_idx, snips in sorted(per_ch_snips.items()):
+            if len(snips) < self._min_calib_spikes:
+                continue
+            matcher = _ChannelTemplateMatcher(
+                channel_index=ch_idx,
+                sample_rate_hz=self._sample_rate_hz,
+                n_components=self._n_components,
+                min_cosine_similarity=self._min_cosine_similarity,
+                rejection_sigma=self._rejection_sigma,
+                min_rejection_distance=self._min_rejection_distance,
+            )
+            tpls = matcher.fit_builtin_svd(
+                snips,
+                max_units=self._max_units_per_channel,
+                min_spikes=self._min_calib_spikes,
+                noise_std_uv=per_ch_noise.get(ch_idx, 8.0),
+                backend_name="builtin_svd_fallback",
+            )
+            if tpls:
+                self._matchers[ch_idx] = matcher
+                all_templates.extend(tpls)
+        return all_templates
+
+    def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
+        raw_snippets, _, _ = self._detector.process_block(
+            block, thresholds_uv=self._thresholds_uv
+        )
+        if not raw_snippets:
+            return []
+
+        per_ch: dict[int, list[SpikeSnippet]] = defaultdict(list)
+        for snip in raw_snippets:
+            per_ch[snip.channel_index].append(snip)
+
+        results: list[SpikeSnippet] = []
+        for ch_idx, snips in per_ch.items():
+            matcher = self._matchers.get(ch_idx)
+            if matcher is not None and matcher.is_ready:
+                results.extend(matcher.match_batch(snips))
+            else:
+                results.extend(snips)
+
+        results.sort(key=lambda s: (s.timestamp, s.channel_index))
+        return results
+
+    def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
+        if channel_index is not None:
+            matcher = self._matchers.get(channel_index)
+            return matcher.templates if matcher is not None else []
+        templates: list[UnitTemplate] = []
+        for ch_idx in sorted(self._matchers):
+            templates.extend(self._matchers[ch_idx].templates)
+        return templates
+
+    def reset(self) -> None:
+        self._matchers.clear()
+        self._detector.reset()
