@@ -491,7 +491,7 @@ def test_tdt_dynamic_units_and_clear_resets_windows(qapp) -> None:
             timeout_s=5.0,
         )
         win._on_clear_data_clicked()
-        assert sorted(win.snaps_panel.snap_plots) == [0]
+        assert sorted(win.snaps_panel.snap_plots) == [0, 1]
         assert "(0)" in win.snaps_panel.snap_headers[0].text()
     finally:
         win.close()

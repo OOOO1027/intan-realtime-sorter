@@ -199,8 +199,11 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_boxes: dict[int, QFrame] = {}
         self.snap_thr_lines: dict[int, pg.InfiniteLine] = {}
 
+        self._ensure_zoom_unit(1)
         self._ensure_snap_unit(0)
+        self._ensure_snap_unit(1)
         self._ensure_scatter(0)
+        self._ensure_scatter(1)
         bottom_row.addWidget(self.snap_scroll, stretch=54)
         body_layout.addLayout(bottom_row, stretch=1)
         root.addWidget(self._body, stretch=1)
@@ -316,7 +319,7 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_thr_lines.pop(uid, None)
 
     def _ensure_units(self, wanted: set[int]) -> None:
-        wanted_set = {0} | {uid for uid in wanted if uid > 0}
+        wanted_set = {0, 1} | {uid for uid in wanted if uid > 0}
         for uid in [uid for uid in self.snap_plots if uid > 0 and uid not in wanted_set]:
             self._remove_unit(uid)
         for uid in sorted(wanted_set):
@@ -326,7 +329,7 @@ class TDTSnapsWorkbench(QFrame):
         self._reflow_snap_units()
 
     def _clear_dynamic_units(self) -> None:
-        for uid in [uid for uid in self.snap_plots if uid > 0]:
+        for uid in [uid for uid in self.snap_plots if uid > 1]:
             self._remove_unit(uid)
         self._reflow_snap_units()
         self._last_channel_version = -1
