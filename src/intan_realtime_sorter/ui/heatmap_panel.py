@@ -183,7 +183,6 @@ class HeatmapOverviewPanel(QFrame):
     """全局实时发放率总览（每格一个通道）与智能通道筛选栏。"""
 
     channelsSelected = Signal(list)
-    channelClicked = Signal(int)
     topNRequested = Signal(int)
     sortedOnlyRequested = Signal()
     resetChannelsRequested = Signal()
@@ -349,8 +348,6 @@ class HeatmapOverviewPanel(QFrame):
             )
         self.set_filter_hint(hint)
         self.channelsSelected.emit(selected)
-        if ch in selected:
-            self.channelClicked.emit(ch)
 
     def _on_channel_hovered(self, channel: int) -> None:
         self._canvas.set_hover(channel)

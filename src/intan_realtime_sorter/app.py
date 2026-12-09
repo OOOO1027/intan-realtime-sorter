@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
+import time
+from collections import defaultdict
 
+from .io.rhd_replay import RHDReplaySource
+from .sorting import create_sorter
 from .sorting.catalog import ALGORITHM_CATALOG, algorithm_requires_calibration
 
 
@@ -116,6 +121,22 @@ def main(argv: list[str] | None = None) -> int:
         help="列出所有已注册的可插拔分选算法并退出",
     )
     parser.add_argument(
+        "--rhd",
+        default=None,
+        help="本地 .rhd 文件路径（配合 --benchmark 使用）",
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="对 --rhd 文件运行离线高速基准测试",
+    )
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        default=20.0,
+        help="--rhd 基准测试时长（秒，默认 20）",
+    )
+    parser.add_argument(
         "--auto-start",
         action="store_true",
         help="启动图形界面后自动开始实时采集",
@@ -149,6 +170,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
+    if args.rhd and args.benchmark:
+        return run_rhd_benchmark(
+            rhd_path=args.rhd,
+            seconds=args.seconds,
+            num_active_channels=args.channels,
+            sorter_name=args.sorter,
+        )
+
     try:
         from .ui.main_window import launch_gui
     except ImportError as exc:
@@ -158,7 +187,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    default_source = "rhd" if args.rhd else args.source
     grid_size = 32 if args.channels >= 32 else 16
     return launch_gui(
         default_source="rhx",

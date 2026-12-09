@@ -889,3 +889,59 @@ class PCABayesOnlineSorter(PCAGMMOnlineSorter):
     def __init__(self, **kwargs) -> None:
         kwargs.setdefault("cluster_method", "bayes")
         super().__init__(**kwargs)
+
+
+class ThresholdOnlySorter(BaseSpikeSorter):
+    """仅阈值检波、不做聚类的对照分选器（所有事件 unit_id=0）。"""
+
+    name = "threshold_only"
+    display_name = "仅阈值检波（对照）"
+    supports_multichannel = False
+
+    def __init__(self) -> None:
+        self._sample_rate_hz: float = 30000.0
+        self._thresholds_uv: dict[int, float] | float = -50.0
+        self._calibrated = False
+        self._detector = _StreamingBlockDetector()
+
+    @property
+    def is_calibrated(self) -> bool:
+        return self._calibrated
+
+    def configure(
+        self,
+        sample_rate_hz: float,
+        thresholds_uv: dict[int, float] | float = -50.0,
+        probe_geometry: ProbeGeometry | None = None,
+    ) -> None:
+        self._sample_rate_hz = float(sample_rate_hz)
+        self._thresholds_uv = (
+            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+        )
+        if probe_geometry is not None:
+            probe_geometry.validate()
+        self._detector = _StreamingBlockDetector(
+            refractory_samples=max(1, int(round(self._sample_rate_hz / 1000.0)))
+        )
+
+    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
+        if isinstance(self._thresholds_uv, float):
+            default_thr = self._thresholds_uv
+            self._thresholds_uv = defaultdict(lambda: default_thr)
+        self._thresholds_uv[channel_index] = float(threshold_uv)
+
+    def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
+        self._calibrated = True
+        self._detector.reset()
+        return []
+
+    def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
+        snippets, _, _ = self._detector.process_block(block, thresholds_uv=self._thresholds_uv)
+        return snippets
+
+    def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
+        return []
+
+    def reset(self) -> None:
+        self._calibrated = False
+        self._detector.reset()

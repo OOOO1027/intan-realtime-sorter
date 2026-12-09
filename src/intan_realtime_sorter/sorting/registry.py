@@ -30,6 +30,11 @@ def get_sorter_class(name: str) -> type[BaseSpikeSorter]:
 
 def create_sorter(name: str, **kwargs: Any) -> BaseSpikeSorter:
     """按注册名实例化一个 BaseSpikeSorter 插件对象。"""
+    if name == "threshold_only":
+        # 仅用于离线对照测试的隐藏 baseline，不进入 UI/算法目录。
+        from .online_sorter import ThresholdOnlySorter
+
+        return ThresholdOnlySorter(**kwargs)
     cls = get_sorter_class(name)
     return cls(**kwargs)
 

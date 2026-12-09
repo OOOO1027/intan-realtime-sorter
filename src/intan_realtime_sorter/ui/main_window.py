@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStatusBar,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -156,12 +155,11 @@ class MainWindow(QMainWindow):
 
         self._sync_controls_state()
 
-        # 非堆叠单次重装精准定时器（目标 ~33 FPS），避免 Windows 事件循环回调堆积
+        # 固定 25 FPS（40 ms）UI 刷新定时器
         self._ui_timer = QTimer(self)
-        self._ui_timer.setSingleShot(True)
-        self._ui_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._ui_timer.timeout.connect(self._on_timer_timeout)
-        self._ui_timer.start(int(self._ui_target_interval_ms))
+        self._ui_timer.setInterval(40)
+        self._ui_timer.timeout.connect(self._on_ui_tick)
+        self._ui_timer.start()
 
         self._update_calibration_controls()
 
@@ -197,8 +195,6 @@ class MainWindow(QMainWindow):
         row1.addWidget(QLabel("数据源："))
         self.source_combo = QComboBox()
         self.source_combo.addItem("RHXClient（Intan RHX TCP）", "rhx")
-        if default_source == "rhd":
-            self.source_combo.addItem("RHDReplay（本地 .rhd 回放）", "rhd")
         src_idx = self.source_combo.findData(default_source)
         if src_idx >= 0:
             self.source_combo.setCurrentIndex(src_idx)
@@ -267,13 +263,6 @@ class MainWindow(QMainWindow):
         self.calibrate_btn.clicked.connect(self._on_calibrate_clicked)
         row1.addWidget(self.calibrate_btn)
 
-        self.calib_duration_combo = QComboBox()
-        self.calib_duration_combo.addItem("2.5 秒", 2.5)
-        self.calib_duration_combo.addItem("5 秒", 5.0)
-        self.calib_duration_combo.addItem("10 秒", 10.0)
-        self.calib_duration_combo.currentIndexChanged.connect(self._on_calib_duration_changed)
-        row1.addWidget(self.calib_duration_combo)
-
         self.calib_progress = QProgressBar()
         self.calib_progress.setRange(0, 100)
         self.calib_progress.setValue(0)
@@ -310,19 +299,6 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.auto_threshold_label)
         self.threshold_spin.setEnabled(not self.auto_threshold_check.isChecked())
 
-        self.show_unsorted_check = QCheckBox("Sort含离群U0")
-        self.show_unsorted_check.setChecked(False)
-        self.show_unsorted_check.toggled.connect(self._on_show_unsorted_toggled)
-        row2.addWidget(self.show_unsorted_check)
-
-        self.artifact_reject_check = QCheckBox("抑制同步伪迹")
-        self.artifact_reject_check.setChecked(True)
-        self.artifact_reject_check.setToolTip(
-            "默认开启：屏蔽 ±0.3 ms 内跨越 ≥50% 观测通道（至少 8 通道）的同步电刺激/共模伪迹"
-        )
-        self.artifact_reject_check.toggled.connect(self._on_artifact_rejection_toggled)
-        row2.addWidget(self.artifact_reject_check)
-
         row2.addWidget(QLabel("网格通道："))
         self.grid_size_combo = QComboBox()
         self.grid_size_combo.addItem("16 通道", 16)
@@ -332,16 +308,6 @@ class MainWindow(QMainWindow):
             self.grid_size_combo.setCurrentIndex(grid_idx)
         self.grid_size_combo.currentIndexChanged.connect(self._on_grid_size_changed)
         row2.addWidget(self.grid_size_combo)
-
-        row2.addWidget(QLabel("Y 轴："))
-        self.yscale_combo = QComboBox()
-        self.yscale_combo.addItem("自动适应", "auto")
-        self.yscale_combo.addItem("±100 µV", 100.0)
-        self.yscale_combo.addItem("±200 µV", 200.0)
-        self.yscale_combo.addItem("±400 µV", 400.0)
-        self.yscale_combo.addItem("经典 (-260~140)", "classic")
-        self.yscale_combo.currentIndexChanged.connect(self._on_y_scale_changed)
-        row2.addWidget(self.yscale_combo)
 
         row2.addWidget(self._make_vsep())
         legend_label = QLabel(
@@ -362,7 +328,6 @@ class MainWindow(QMainWindow):
         self.heatmap_panel.set_channels_metadata(self._state.channels)
         self.heatmap_panel.set_grid_size(self._grid_size)
         self.heatmap_panel.channelsSelected.connect(self._apply_active_channels)
-        self.heatmap_panel.channelClicked.connect(self._select_focused_channel)
         self.heatmap_panel.topNRequested.connect(self._on_top_n_requested)
         self.heatmap_panel.sortedOnlyRequested.connect(self._on_sorted_only_requested)
         self.heatmap_panel.resetChannelsRequested.connect(self._on_reset_channels_requested)
@@ -818,40 +783,6 @@ class MainWindow(QMainWindow):
         self._set_threshold_display(median)
         self.auto_threshold_label.setText(f"自动阈值：{lo:.0f} ~ {hi:.0f} µV（3.5σ）")
 
-    def _on_show_unsorted_toggled(self, checked: bool) -> None:
-        self.channel_grid.set_show_unsorted_in_sort(checked)
-        self.snaps_panel.set_show_unsorted(checked)
-
-    def _on_artifact_rejection_toggled(self, checked: bool) -> None:
-        self._worker.set_artifact_rejection(checked)
-        hint = (
-            "已开启跨通道同步伪迹屏蔽（±0.3 ms / ≥50% 通道）"
-            if checked
-            else "已关闭跨通道同步伪迹屏蔽"
-        )
-        self.heatmap_panel.set_filter_hint(hint)
-
-    def _on_bottom_tab_changed(self, _index: int) -> None:
-        current = self.bottom_tabs.currentWidget()
-        if current is self.snaps_panel:
-            self.snaps_panel.refresh_from_state(self._state, self._state.get_firing_rates())
-        elif current is self.raster_panel:
-            self._last_raster_t = time.perf_counter()
-            self.raster_panel.refresh_from_state(self._state, self._state.get_active_channels())
-
-    def _on_y_scale_changed(self) -> None:
-        y_scale = self.yscale_combo.currentData()
-        if y_scale is None:
-            y_scale = "auto"
-        self.channel_grid.set_y_scale(y_scale)
-        self.snaps_panel.set_y_scale(y_scale)
-
-    def _select_focused_channel(self, channel_index: int) -> None:
-        ch = int(channel_index)
-        self._state.set_focused_channel(ch)
-        self.channel_grid.set_selected_channel(ch)
-        self.snaps_panel.set_channel(ch)
-
     def _on_grid_size_changed(self) -> None:
         new_size = int(self.grid_size_combo.currentData() or 16)
         self._grid_size = new_size
@@ -975,14 +906,6 @@ class MainWindow(QMainWindow):
         self.max_clusters_spin.setEnabled(not status.calibrating)
         self.auto_threshold_check.setEnabled(not status.calibrating)
 
-    def _on_timer_timeout(self) -> None:
-        t0 = time.perf_counter()
-        self._on_ui_tick()
-        if self._ui_timer_active:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            delay_ms = max(4, int(round(self._ui_target_interval_ms - elapsed_ms)))
-            self._ui_timer.start(delay_ms)
-
     def _on_ui_tick(self) -> None:
         now = time.perf_counter()
         if self._last_tick_t is not None:
@@ -996,7 +919,6 @@ class MainWindow(QMainWindow):
 
         rates = self._state.get_firing_rates()
         active = self._state.get_active_channels()
-        active_tuple = tuple(active)
         unit_counts = self._state.get_channel_unit_counts()
 
         if now - self._last_heatmap_t >= 0.10:
@@ -1012,7 +934,7 @@ class MainWindow(QMainWindow):
             self._refresh_auto_threshold_label()
         self._last_calibrating = status.calibrating
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
-        self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms/块")
+        self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms")
         self.dropped_label.setText(f"丢帧数: {status.dropped_count}")
         self.active_ch_label.setText(
             f"激活通道: {status.active_channel_count} / {status.total_channels}"
@@ -1035,27 +957,16 @@ class MainWindow(QMainWindow):
         else:
             self.calib_status_label.setText(f"校准状态: {status.calib_message}")
         if status.calibrating:
-            style_key = "calibrating"
-            calib_color = ACCENT_WARNING
+            self.calib_status_label.setStyleSheet(f"color: {ACCENT_WARNING};")
         elif status.is_calibrated:
-            style_key = "calibrated"
-            calib_color = ACCENT_SUCCESS
+            self.calib_status_label.setStyleSheet(f"color: {ACCENT_SUCCESS};")
         elif status.last_error:
-            style_key = "error"
-            calib_color = ACCENT_DANGER
+            self.calib_status_label.setStyleSheet(f"color: {ACCENT_DANGER};")
         else:
-            style_key = "idle"
-            calib_color = TEXT_MUTED
-
-        if style_key != self._last_calib_style_key:
-            self._last_calib_style_key = style_key
-            self.calib_status_label.setStyleSheet(f"color: {calib_color};")
-
-        dropped_warn = status.dropped_count > 0
-        if dropped_warn != self._last_dropped_warn:
-            self._last_dropped_warn = dropped_warn
-            drop_color = ACCENT_WARNING if dropped_warn else ACCENT_PRIMARY
-            self.dropped_label.setStyleSheet(f"color: {drop_color};")
+            self.calib_status_label.setStyleSheet(f"color: {TEXT_MUTED};")
+        self.dropped_label.setStyleSheet(
+            f"color: {ACCENT_WARNING};" if status.dropped_count > 0 else f"color: {ACCENT_PRIMARY};"
+        )
 
         if self._rx_watchdog_enabled:
             self._check_rx_watchdog(status)
@@ -1126,7 +1037,6 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        self._ui_timer_active = False
         self._ui_timer.stop()
         self._op_generation += 1
         self._op_inflight = False
@@ -1154,14 +1064,6 @@ def launch_gui(
     owns_app = app is None
     if app is None:
         app = QApplication(sys.argv)
-
-    def _source_factory(source_key: str) -> BaseDataSource:
-        if source_key == "rhd":
-            if not rhd_path:
-                raise ValueError("未指定 .rhd 回放文件路径（请通过 --rhd 传入）")
-            return RHDReplaySource(rhd_path=rhd_path, realtime=True, loop=True)
-        return _default_source_factory(source_key)
-
     window = MainWindow(
         default_source=default_source,
         default_sorter=default_sorter,

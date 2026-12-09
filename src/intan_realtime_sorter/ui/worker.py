@@ -49,7 +49,6 @@ class AcquisitionWorker:
 
         self._sorter: BaseSpikeSorter = self._make_sorter(sorter_name, self._max_clusters)
         self._sorter.configure(sample_rate_hz=state.sample_rate_hz, thresholds_uv=-50.0)
-        self._apply_artifact_rejection_locked(self._sorter)
         self._state.set_sorter_info(
             self._sorter.name,
             self._sorter.display_name or self._sorter.name,
@@ -273,14 +272,11 @@ class AcquisitionWorker:
 
             with self._sorter_lock:
                 new_sorter.configure(sample_rate_hz=sr, thresholds_uv=thr)
-                self._apply_artifact_rejection_locked(new_sorter)
                 for ch in active:
                     new_sorter.set_channel_threshold(ch, thr)
                 self._sorter = new_sorter
 
             self._state.clear_sorting_state()
-            self._state.set_suppressed_artifact_count(0)
-            self._state.reset_latency_metrics()
             self._state.set_sorter_info(
                 new_sorter.name,
                 new_sorter.display_name or new_sorter.name,
@@ -481,21 +477,17 @@ class AcquisitionWorker:
                     self._state.update_metrics(None, source.get_dropped_count())
                 continue
 
-            self._state.record_focused_trace_blocks(blocks[-16:])
-
             t_start = time.perf_counter()
             collected_snippets = []
             with self._sorter_lock:
                 sorter = self._sorter
                 for block in blocks:
                     collected_snippets.extend(sorter.process_block(block))
-                suppressed = int(getattr(sorter, "suppressed_artifact_count", 0))
-            per_block_ms = ((time.perf_counter() - t_start) * 1000.0) / max(1, len(blocks))
+            latency_ms = (time.perf_counter() - t_start) * 1000.0
 
             if collected_snippets:
                 self._state.record_snippets(collected_snippets)
-            self._state.set_suppressed_artifact_count(suppressed)
-            self._state.update_metrics(per_block_ms, source.get_dropped_count())
+            self._state.update_metrics(latency_ms, source.get_dropped_count())
 
     def _maybe_apply_auto_threshold(
         self, blocks: Sequence[WaveformBlock], source: BaseDataSource
@@ -617,7 +609,6 @@ class AcquisitionWorker:
                 return
 
         self._state.set_templates(templates, is_calibrated=is_cal)
-        self._state.reset_latency_metrics()
         self._state.set_sorter_info(sorter_name, sorter_display, is_cal)
         if templates:
             ch_count = len({tpl.channel_index for tpl in templates})
