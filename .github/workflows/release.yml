@@ -25,7 +25,7 @@ jobs:
 
       - name: Build standalone executable with PyInstaller
         run: |
-          uv run pyinstaller --noconfirm --onedir --name IntanRealtimeSorter src/intan_realtime_sorter/app.py
+          uv run pyinstaller --noconfirm --windowed --onedir --name IntanRealtimeSorter src/intan_realtime_sorter/app.py
 
       - name: Create distributable zip archive
         shell: pwsh

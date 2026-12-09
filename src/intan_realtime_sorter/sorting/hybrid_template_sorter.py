@@ -265,6 +265,8 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
     name = "spikeinterface_hybrid"
     display_name = "混合模板匹配 (SpikeInterface 校准 + 在线匹配)"
     supports_multichannel = False
+    # 预留的 SpikeInterface 接线入口：当前校准仍走内置 SVD 回退，默认不在 UI/CLI 暴露
+    hidden = True
 
     def __init__(
         self,

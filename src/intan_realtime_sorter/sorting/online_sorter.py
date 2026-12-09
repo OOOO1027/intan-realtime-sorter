@@ -371,7 +371,7 @@ def compute_isi_violation_rate(
 
 
 class ChannelOnlineSorter:
-    """单通道两阶段分选器：校准阶段用 PCA + BIC 自动选簇 GMM，在线阶段纯 NumPy 矩阵匹配。"""
+    """单通道两阶段分选器：校准期用 PCA + 指定聚类策略建模板，在线期纯 NumPy 匹配。"""
 
     def __init__(
         self,
@@ -380,12 +380,16 @@ class ChannelOnlineSorter:
         sample_rate_hz: float = 30000.0,
         rejection_sigma: float = 4.0,
         min_rejection_distance: float = 25.0,
+        cluster_method: str = "gmm",
+        algorithm_name: str = "pca_gmm_online",
     ) -> None:
         self.channel_index = channel_index
         self.n_components = n_components
         self.sample_rate_hz = sample_rate_hz
         self.rejection_sigma = float(rejection_sigma)
         self.min_rejection_distance = float(min_rejection_distance)
+        self.cluster_method = cluster_method
+        self.algorithm_name = algorithm_name
 
         self._pca_mean: np.ndarray | None = None
         self._pca_components_T: np.ndarray | None = None
@@ -416,7 +420,9 @@ class ChannelOnlineSorter:
         rejection_sigma: float | None = None,
         min_rejection_distance: float | None = None,
     ) -> list[UnitTemplate]:
-        """利用校准期片段拟合 PCA + GMM，合并过分裂子簇并锁定模板与拒识半径。"""
+        """利用校准期片段拟合 PCA + 聚类策略，合并过分裂子簇并锁定模板与拒识半径。"""
+        from .clustering import select_cluster_labels
+
         if len(snippets) < min_spikes:
             raise ValueError(
                 f"通道 {self.channel_index} 至少需要 {min_spikes} 个 Spike 才能校准，"
@@ -437,8 +443,12 @@ class ChannelOnlineSorter:
         projected64 = pca.fit_transform(waveforms).astype(np.float64)
         projected = projected64.astype(np.float32)
 
-        labels = _select_gmm_labels(
-            projected64, waveforms, max_units=max_units, random_state=random_state
+        labels = select_cluster_labels(
+            self.cluster_method,
+            projected64,
+            waveforms,
+            max_units=max_units,
+            random_state=random_state,
         )
 
         unique_labels = sorted(set(int(lbl) for lbl in labels))
@@ -484,7 +494,8 @@ class ChannelOnlineSorter:
                     max_distance=max_dist,
                     firing_rate_hz=float(np.sum(mask)) / duration_s,
                     extra={
-                        "algorithm": "pca_gmm_online",
+                        "algorithm": self.algorithm_name,
+                        "cluster_method": self.cluster_method,
                         "n_calib_spikes": int(np.sum(mask)),
                         "isi_violation_rate": isi_viol,
                         "rejection_distance": max_dist,
@@ -554,16 +565,18 @@ class ChannelOnlineSorter:
 
 @register_sorter
 class PCAGMMOnlineSorter(BaseSpikeSorter):
-    """内置默认分选器：支持跨块连续检波、MAD/RMS 阈值与两阶段 PCA + GMM 分选。"""
+    """内置默认分选器：跨块连续检波 + PCA 投影 + GMM/K-means/贝叶斯 EM 聚类建模板。"""
 
     name = "pca_gmm_online"
-    display_name = "两阶段在线分选 (PCA + GMM)"
+    display_name = "PCA + GMM"
     supports_multichannel = False
 
     def __init__(
         self,
         n_components: int = 3,
         max_units_per_channel: int = 4,
+        max_units: int | None = None,
+        cluster_method: str = "gmm",
         min_calib_spikes: int = 12,
         auto_threshold_mode: str = "manual",
         threshold_multiplier: float = 4.5,
@@ -580,8 +593,11 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
             raise ValueError(
                 f"不支持的 auto_threshold_mode：{auto_threshold_mode!r}，可选 'manual'/'mad'/'rms'"
             )
+        self._cluster_method = cluster_method
         self._n_components = n_components
-        self._max_units_per_channel = max_units_per_channel
+        self._max_units_per_channel = int(
+            max_units if max_units is not None else max_units_per_channel
+        )
         self._min_calib_spikes = min_calib_spikes
         self._auto_threshold_mode = auto_threshold_mode
         self._threshold_multiplier = float(threshold_multiplier)
@@ -682,6 +698,8 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
                     sample_rate_hz=self._sample_rate_hz,
                     rejection_sigma=self._rejection_sigma,
                     min_rejection_distance=self._min_rejection_distance,
+                    cluster_method=self._cluster_method,
+                    algorithm_name=self.name,
                 )
                 templates = ch_sorter.fit_calibration(
                     snips,
@@ -729,57 +747,26 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
 
 
 @register_sorter
-class ThresholdOnlySorter(BaseSpikeSorter):
-    """基线对比插件：仅做跨块连续负向阈值检波，不做聚类分选（所有 Spike 保留 unit_id=0）。"""
+class PCAKMeansOnlineSorter(PCAGMMOnlineSorter):
+    """单通道 PCA + K-means 分选（K 在 1…最大聚类数之间按轮廓系数自动选择）。"""
 
-    name = "threshold_only"
-    display_name = "仅阈值检波（不分选基线）"
+    name = "pca_kmeans"
+    display_name = "PCA + K-means"
     supports_multichannel = False
 
-    def __init__(self) -> None:
-        self._sample_rate_hz: float = 30000.0
-        self._thresholds_uv: dict[int, float] | float = -50.0
-        self._calibrated = False
-        self._detector = _StreamingBlockDetector()
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("cluster_method", "kmeans")
+        super().__init__(**kwargs)
 
-    @property
-    def is_calibrated(self) -> bool:
-        return self._calibrated
 
-    def configure(
-        self,
-        sample_rate_hz: float,
-        thresholds_uv: dict[int, float] | float = -50.0,
-        probe_geometry: ProbeGeometry | None = None,
-    ) -> None:
-        self._sample_rate_hz = float(sample_rate_hz)
-        self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
-        )
-        if probe_geometry is not None:
-            probe_geometry.validate()
-        self._detector = _StreamingBlockDetector(
-            refractory_samples=max(1, int(round(self._sample_rate_hz / 1000.0)))
-        )
+@register_sorter
+class PCABayesOnlineSorter(PCAGMMOnlineSorter):
+    """单通道 PCA + 贝叶斯 EM（Dirichlet 过程变分贝叶斯 GMM）分选。"""
 
-    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
-        if isinstance(self._thresholds_uv, float):
-            default_thr = self._thresholds_uv
-            self._thresholds_uv = defaultdict(lambda: default_thr)
-        self._thresholds_uv[channel_index] = float(threshold_uv)
+    name = "pca_bayes"
+    display_name = "PCA + Bayesian EM"
+    supports_multichannel = False
 
-    def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
-        self._calibrated = True
-        self._detector.reset()
-        return []
-
-    def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
-        snippets, _, _ = self._detector.process_block(block, thresholds_uv=self._thresholds_uv)
-        return snippets
-
-    def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
-        return []
-
-    def reset(self) -> None:
-        self._calibrated = False
-        self._detector.reset()
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("cluster_method", "bayes")
+        super().__init__(**kwargs)

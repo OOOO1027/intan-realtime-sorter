@@ -34,13 +34,23 @@ def create_sorter(name: str, **kwargs: Any) -> BaseSpikeSorter:
     return cls(**kwargs)
 
 
-def list_sorters() -> list[dict[str, Any]]:
-    """列出全部已注册分选器的元信息（供 CLI 与 UI 下拉菜单展示）。"""
-    return [
-        {
-            "name": name,
-            "display_name": getattr(cls, "display_name", "") or name,
-            "supports_multichannel": bool(getattr(cls, "supports_multichannel", False)),
-        }
-        for name, cls in sorted(_SORTER_REGISTRY.items())
-    ]
+def list_sorters(include_hidden: bool = False) -> list[dict[str, Any]]:
+    """列出全部已注册分选器的元信息（供 CLI 与 UI 下拉菜单展示）。
+
+    标记了 ``hidden = True`` 的插件（如预留的 SpikeInterface 混合入口）默认不展示，
+    但仍可通过 ``create_sorter`` 显式实例化，便于后续接线与回归测试。
+    """
+    items: list[dict[str, Any]] = []
+    for name, cls in sorted(_SORTER_REGISTRY.items()):
+        hidden = bool(getattr(cls, "hidden", False))
+        if hidden and not include_hidden:
+            continue
+        items.append(
+            {
+                "name": name,
+                "display_name": getattr(cls, "display_name", "") or name,
+                "supports_multichannel": bool(getattr(cls, "supports_multichannel", False)),
+                "hidden": hidden,
+            }
+        )
+    return items

@@ -8,14 +8,13 @@ import time
 import numpy as np
 import pytest
 
+from devtools.mock_source import MockDataSource
 from intan_realtime_sorter.core.types import (
     ChannelConfig,
     SpikeEvent,
     SpikeSnippet,
     UnitTemplate,
 )
-from intan_realtime_sorter.io.mock_source import MockDataSource
-from intan_realtime_sorter.sorting import list_sorters
 from intan_realtime_sorter.ui.state import (
     MAX_WAVEFORMS_PER_CHANNEL,
     UIStateStore,
@@ -163,27 +162,24 @@ def _pump_events_until(app, predicate, timeout_s: float = 4.0) -> bool:
 
 
 def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -> None:
+    from intan_realtime_sorter.sorting.catalog import ALGORITHM_CATALOG, MODE_CATALOG
     from intan_realtime_sorter.ui.main_window import MainWindow
 
     sources_created: list[_SpyMockSource] = []
 
-    def factory(key: str):
-        if key == "mock":
-            src = _SpyMockSource(
-                num_channels=1024,
-                sample_rate_hz=30000.0,
-                block_size=128,
-                spike_prob_per_block=0.45,
-                realtime=False,
-            )
-            sources_created.append(src)
-            return src
-        from intan_realtime_sorter.io import RHXClient
-
-        return RHXClient()
+    def factory(_key: str):
+        src = _SpyMockSource(
+            num_channels=1024,
+            sample_rate_hz=30000.0,
+            block_size=128,
+            spike_prob_per_block=0.45,
+            realtime=False,
+        )
+        sources_created.append(src)
+        return src
 
     win = MainWindow(
-        default_source="mock",
+        default_source="rhx",
         default_sorter="pca_gmm_online",
         default_grid_size=16,
         auto_connect=False,
@@ -195,15 +191,23 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
         win.show()
         qapp.processEvents()
 
-        # 验证中文控件与算法下拉框自动同步 registry
-        registered = {item["name"] for item in list_sorters()}
-        combo_sorters = {
+        # 算法 / 模式是两个正交下拉框，最大聚类数独立可调
+        combo_algos = {
             win.sorter_combo.itemData(i) for i in range(win.sorter_combo.count())
         }
-        assert registered.issubset(combo_sorters)
+        assert combo_algos == {item["key"] for item in ALGORITHM_CATALOG}
+        combo_modes = {
+            win.mode_combo.itemData(i) for i in range(win.mode_combo.count())
+        }
+        assert combo_modes == {key for key, _label in MODE_CATALOG}
+        assert win.max_clusters_spin.minimum() == 1
+        assert win.max_clusters_spin.value() == 4
         assert "16" in win.grid_size_combo.currentText()
         assert "UI 刷新:" in win.fps_label.text()
         assert "丢帧数:" in win.dropped_label.text()
+        # 隐藏的 SpikeInterface 混合插件不出现在算法下拉里
+        assert "spikeinterface_hybrid" not in combo_algos
+        assert "threshold_only" not in combo_algos
 
         # 连接并启动模拟采集
         assert win.connect_source() is True
@@ -211,69 +215,59 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
         src = sources_created[0]
         assert win.start_acquisition() is True
 
-        # 触发后台校准并在不阻塞主线程的前提下等待完成
-        win._on_calibrate_clicked()
+        # 自动校准已删除，模板模式需要手动点“校准分选”
+        assert win.auto_threshold_check.isChecked() is False
+        assert win.threshold_spin.isEnabled() is True
+        win.calibrate_btn.click()
         assert _pump_events_until(
             qapp,
             lambda: win.state.get_status_snapshot().is_calibrated,
-            timeout_s=5.0,
+            timeout_s=6.0,
         )
+        assert win.worker.auto_threshold_values == {}
 
-        # 继续跑几帧让已分选 Spike 进入通道网格与 Raster
         _pump_events_until(
             qapp,
             lambda: win.state.get_channel_snapshot(0).unit_count >= 1
             and len(win.state.get_channel_snapshot(0).raw_waveforms) >= 2,
             timeout_s=3.0,
         )
+        win.spike_panel._last_refresh = 0
         win._on_ui_tick()
         qapp.processEvents()
 
-        tile0 = win.channel_grid._tiles[0]
-        raw_x, _ = tile0.raw_curve.getData()
+        row0 = win.spike_panel._rows[0]
+        raw_x, _raw_y = row0._raw_curve.getData()
         assert raw_x is not None and len(raw_x) > 0
-        assert "单元" in tile0.unit_badge.text()
+        assert "单元" in row0.header.text()
+        assert len(row0._panes) >= 1
 
-        # 验证 Raster 存在 Ch00-U1 等分选单元轨道，且轨道高度充足不拥挤
-        assert any("-U" in lbl for lbl in win.raster_panel._last_row_labels)
-        assert (
-            win.raster_panel.plot_widget.minimumHeight()
-            >= len(win.raster_panel._last_row_labels) * 20
-        )
-
-        # 验证显示模式切换（分栏 <-> 同框叠加）和 16 <-> 32 通道切换
-        win.display_mode_combo.setCurrentIndex(win.display_mode_combo.findData("overlay"))
-        assert tile0.display_mode == "overlay"
-        win.display_mode_combo.setCurrentIndex(win.display_mode_combo.findData("split"))
-        assert tile0.display_mode == "split"
-
+        # 16 <-> 32 通道切换
         win.grid_size_combo.setCurrentIndex(win.grid_size_combo.findData(32))
-        assert len(win.channel_grid.active_channels) == 32
+        assert len(win.spike_panel.active_channels) == 32
         win.grid_size_combo.setCurrentIndex(win.grid_size_combo.findData(16))
-        assert len(win.channel_grid.active_channels) == 16
+        assert len(win.spike_panel.active_channels) == 16
 
-        # 验证跨区搜索筛选调用 source.set_active_waveform_channels(...)
+        # 跨区搜索筛选调用 source.set_active_waveform_channels(...)
         win.heatmap_panel.search_input.setText("0, 5, 33, 142")
         win.heatmap_panel.apply_search_query()
         assert src.channel_switch_history[-1] == [0, 5, 33, 142]
-        assert win.channel_grid.active_channels == [0, 5, 33, 142]
+        assert win.spike_panel.active_channels == [0, 5, 33, 142]
 
         win.heatmap_panel.search_input.setText("A-005, B-012")
         win.heatmap_panel.apply_search_query()
         assert src.channel_switch_history[-1] == [5, 140]
 
-        # 验证 Top 16 / Top 32 一键筛选
         win.heatmap_panel.top16_btn.click()
         assert len(src.channel_switch_history[-1]) == 16
         win.heatmap_panel.top32_btn.click()
         assert len(src.channel_switch_history[-1]) == 32
 
-        # 验证「仅看已分选」筛选
         win.heatmap_panel.sorted_only_btn.click()
-        assert len(win.channel_grid.active_channels) >= 1
+        assert len(win.spike_panel.active_channels) >= 1
 
-        # 验证双击小窗弹出详情对话框（2D 特征散点图 + 实时 ISI 直方图）
-        win.channel_grid.channelDoubleClicked.emit(0)
+        # 双击行左侧波形弹出详情对话框（2D 特征散点图 + 实时 ISI 直方图）
+        win.spike_panel.channelDoubleClicked.emit(0)
         qapp.processEvents()
         assert 0 in win._detail_dialogs
         dlg = win._detail_dialogs[0]
@@ -282,21 +276,192 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
         assert len(dlg.scatter_item.data) > 0
         dlg.close()
 
-        # 验证全局阈值调节同步
+        win.auto_threshold_check.setChecked(False)
         win.threshold_spin.setValue(-65.0)
         assert win.worker.global_threshold_uv == -65.0
 
-        # 验证运行中热切换分选算法（pca_gmm_online -> threshold_only）
-        thr_idx = win.sorter_combo.findData("threshold_only")
-        assert thr_idx >= 0
-        win.sorter_combo.setCurrentIndex(thr_idx)
-        assert win.state.get_status_snapshot().sorter_name == "threshold_only"
-        assert win.state.get_status_snapshot().is_calibrated is False
+        # 运行中热切换：算法 × 模式 组合成插件名
+        win.sorter_combo.setCurrentIndex(win.sorter_combo.findData("pca_kmeans"))
+        snapshot = win.state.get_status_snapshot()
+        assert snapshot.sorter_name == "online_kmeans"
+        assert snapshot.is_calibrated is False
+
+        win.mode_combo.setCurrentIndex(win.mode_combo.findData("multichannel"))
+        assert win.state.get_status_snapshot().sorter_name == "online_kmeans_multichannel"
+
+        win.max_clusters_spin.setValue(6)
+        assert win.worker._max_clusters == 6
+        assert win.state.get_status_snapshot().sorter_name == "online_kmeans_multichannel"
+
+        win.sorter_combo.setCurrentIndex(win.sorter_combo.findData("pca_bayes"))
+        assert win.state.get_status_snapshot().sorter_name == "online_bayes_multichannel"
     finally:
         win.close()
         qapp.processEvents()
         assert win.worker.is_running is False
         assert win.worker.is_connected is False
+
+
+def test_clear_data_resets_to_empty_state_and_pauses(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(
+        default_source="rhx",
+        default_grid_size=8,
+        auto_connect=False,
+        source_factory=lambda key: MockDataSource(
+            num_channels=1024,
+            sample_rate_hz=30000.0,
+            block_size=128,
+            spike_prob_per_block=0.45,
+            realtime=False,
+        ),
+    )
+    try:
+        assert win.connect_source() is True
+        assert win.start_acquisition() is True
+        assert _pump_events_until(
+            qapp,
+            lambda: len(win.state.get_channel_unit_counts()) > 0,
+            timeout_s=5.0,
+        )
+        win.stop_acquisition()
+        _pump_events_until(qapp, lambda: not win.worker.is_running, timeout_s=3.0)
+        win._on_clear_data_clicked()
+        assert win.worker.is_running is False
+        assert win.worker.is_connected is True
+        assert win.state.get_channel_unit_counts() == {}
+        assert win.state.get_templates_map() == {}
+        assert float(win.state.get_firing_rates().sum()) == 0.0
+        assert "0 单元" in win.spike_panel._rows[0].header.text()
+        assert win.state.get_status_snapshot().calib_message == "已清除当前数据"
+        assert win.worker.global_threshold_uv == -50.0
+        assert win.threshold_spin.value() == -50.0
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_connect_button_waits_for_rhx_then_starts(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    attempts = {"n": 0}
+
+    def factory(_key: str):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise RuntimeError("RHX 尚未启动")
+        return MockDataSource(
+            num_channels=32,
+            sample_rate_hz=20000.0,
+            block_size=128,
+            spike_prob_per_block=0.2,
+            realtime=False,
+        )
+
+    win = MainWindow(
+        default_source="rhx",
+        default_grid_size=16,
+        auto_connect=False,
+        source_factory=factory,
+    )
+    try:
+        win.show()
+        win._on_acquire_clicked()
+        assert win._listen_mode is True
+        assert _pump_events_until(
+            qapp,
+            lambda: (not win._op_inflight and win.worker.is_running),
+            timeout_s=10.0,
+        )
+        assert win.worker.is_connected is True
+        assert win._listen_mode is False
+        assert win.acquire_btn.text() == "断开"
+    finally:
+        win._on_acquire_clicked()
+        win.close()
+        qapp.processEvents()
+
+
+def test_recv_buffer_spin_updates_configured_bytes(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", auto_connect=False)
+    try:
+        win.recv_buffer_spin.setValue(8.0)
+        assert win._recv_buffer_bytes == 8 * 1024 * 1024
+    finally:
+        win.recv_buffer_spin.setValue(4.0)
+        win.close()
+        qapp.processEvents()
+
+
+def test_recv_buffer_setting_persists_across_windows(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    first = MainWindow(default_source="rhx", auto_connect=False)
+    try:
+        first.recv_buffer_spin.setValue(6.5)
+        first.close()
+        qapp.processEvents()
+        second = MainWindow(default_source="rhx", auto_connect=False)
+        try:
+            assert second.recv_buffer_spin.value() == 6.5
+            assert second._recv_buffer_bytes == int(6.5 * 1024 * 1024)
+        finally:
+            second.recv_buffer_spin.setValue(4.0)
+            second.close()
+            qapp.processEvents()
+    finally:
+        first.close()
+        qapp.processEvents()
+
+
+def test_rx_watchdog_alerts_and_recovers(qapp, monkeypatch) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    monkeypatch.setenv("INTAN_RX_WATCHDOG", "1")
+
+    win = MainWindow(
+        default_source="rhx",
+        default_grid_size=16,
+        source_factory=lambda key: MockDataSource(
+            num_channels=32,
+            sample_rate_hz=20000.0,
+            block_size=128,
+            spike_prob_per_block=0.2,
+            realtime=False,
+        ),
+    )
+    try:
+        win.show()
+        assert win.connect_source() is True
+        assert win.start_acquisition() is True
+        win.worker.rx_stats = lambda: {
+            "waveform_bytes": 100,
+            "spike_bytes": 10,
+            "waveform_age_s": 5.0,
+            "spike_age_s": 5.0,
+            "waveform_reader_alive": True,
+            "spike_reader_alive": True,
+        }
+        win._check_rx_watchdog(win.state.get_status_snapshot())
+        assert win._rx_alerted is True
+        assert "5001" in win._toast.text() and "5002" in win._toast.text()
+        win.worker.rx_stats = lambda: {
+            "waveform_bytes": 200,
+            "spike_bytes": 20,
+            "waveform_age_s": 0.1,
+            "spike_age_s": 0.1,
+            "waveform_reader_alive": True,
+            "spike_reader_alive": True,
+        }
+        win._check_rx_watchdog(win.state.get_status_snapshot())
+        assert win._rx_alerted is False
+        assert "恢复" in win._toast.text()
+    finally:
+        win.close()
+        qapp.processEvents()
 
 
 def test_rhx_placeholder_connect_is_handled_gracefully(qapp) -> None:
@@ -364,14 +529,15 @@ def test_heatmap_adapts_layout_for_32_and_1024_channels(qapp) -> None:
         ch32 = _make_1024_channels()[:32]
         panel.set_channels_metadata(ch32)
         assert (panel._cols, panel._rows) == (8, 4)
-        assert "32 通道全局总览" in panel._title_label.text()
-        assert len(panel._port_sep_lines) == 0
+        assert "32 通道总览" in panel._title_label.text()
+        assert panel._canvas._num_channels == 32
+        assert (panel._canvas._cols, panel._canvas._rows) == (8, 4)
 
         ch1024 = _make_1024_channels()
         panel.set_channels_metadata(ch1024)
         assert (panel._cols, panel._rows) == (32, 32)
-        assert "1024 通道全局总览" in panel._title_label.text()
-        assert len(panel._port_sep_lines) == 7
+        assert "1024 通道总览" in panel._title_label.text()
+        assert (panel._canvas._cols, panel._canvas._rows) == (32, 32)
     finally:
         panel.close()
 

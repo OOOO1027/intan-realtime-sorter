@@ -515,6 +515,27 @@ class UIStateStore:
                 self._rate_tracker.clear()
             self._status.total_channels = metadata.num_channels
 
+    def clear_data(self) -> None:
+        """清空所有已累积的 Spike/模板/发放率数据，保留连接、通道和运行状态。"""
+        with self._lock:
+            self._channel_buffers.clear()
+            self._templates_by_channel.clear()
+            self._template_version += 1
+            self._raster_events.clear()
+            self._latest_timestamp = 0
+            self._latency_window.clear()
+            self._rate_tracker.clear()
+            self._status.last_batch_latency_ms = 0.0
+            self._status.avg_batch_latency_ms = 0.0
+            self._status.dropped_count = 0
+            self._status.calibrated_channel_count = 0
+            self._status.total_unit_count = 0
+            self._status.is_calibrated = False
+            self._status.calibrating = False
+            self._status.calib_progress = 0
+            self._status.calib_message = "已清除当前数据"
+            self._status.last_error = ""
+
     @property
     def channels(self) -> list[ChannelConfig]:
         with self._lock:

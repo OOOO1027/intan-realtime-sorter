@@ -28,7 +28,7 @@ jobs:
         run: uv sync --extra ui --extra dev
 
       - name: Lint with ruff
-        run: uv run ruff check src tests scripts/check_rhx.py
+        run: uv run ruff check src tests devtools scripts/check_rhx.py
 
       - name: Run pytest
         env:

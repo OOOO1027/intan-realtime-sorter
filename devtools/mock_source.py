@@ -8,9 +8,14 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from ..core.ring_buffer import BoundedRingBuffer
-from ..core.types import AcquisitionMetadata, ChannelConfig, SpikeEvent, WaveformBlock
-from .base import BaseDataSource
+from intan_realtime_sorter.core.ring_buffer import BoundedRingBuffer
+from intan_realtime_sorter.core.types import (
+    AcquisitionMetadata,
+    ChannelConfig,
+    SpikeEvent,
+    WaveformBlock,
+)
+from intan_realtime_sorter.io.base import BaseDataSource
 
 
 def _build_synthetic_templates(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
