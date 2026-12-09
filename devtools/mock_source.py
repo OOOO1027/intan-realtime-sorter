@@ -170,11 +170,17 @@ class MockDataSource(BaseDataSource):
                 0.0, self._noise_std_uv, size=(len(active), self._block_size)
             ).astype(np.float32)
 
-            # 当块长度 >= 64 时，在块内安全区间注入合成 Spike，确保完整片段不跨块截断
+            # 当块长度 >= 64 时，在各通道安全区间内随机偏移注入异步合成 Spike，避免人工齐步碰撞
             if self._block_size >= 64:
-                peak_offset = min(40, self._block_size - 42)
+                max_peak = max(20, self._block_size - 42)
+                min_peak = min(20, max_peak)
                 for row_idx, ch_idx in enumerate(active):
                     if self._rng.random() < self._spike_prob_per_block:
+                        peak_offset = (
+                            int(self._rng.integers(min_peak, max_peak + 1))
+                            if max_peak > min_peak
+                            else min_peak
+                        )
                         template = (
                             self._unit1_template
                             if (self._rng.random() < 0.5)

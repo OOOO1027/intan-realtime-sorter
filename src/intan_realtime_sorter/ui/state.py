@@ -17,6 +17,7 @@ from ..core.types import (
     SpikeEvent,
     SpikeSnippet,
     UnitTemplate,
+    WaveformBlock,
 )
 
 MAX_WAVEFORMS_PER_CHANNEL = 100
@@ -327,6 +328,19 @@ class RasterSnapshot:
     point_unit_ids: np.ndarray
     window_start_s: float
     window_end_s: float
+    version: int = 0
+
+
+@dataclass(slots=True)
+class FocusedTraceSnapshot:
+    """当前聚焦单通道的连续高通波形视图快照。"""
+
+    channel_index: int
+    channel_name: str
+    sample_rate_hz: float
+    samples_uv: np.ndarray
+    duration_s: float
+    version: int = 0
 
 
 @dataclass(slots=True)
@@ -348,6 +362,7 @@ class StatusSnapshot:
     total_channels: int = 1024
     calibrated_channel_count: int = 0
     total_unit_count: int = 0
+    suppressed_artifact_count: int = 0
     last_error: str = ""
 
 
@@ -486,8 +501,14 @@ class UIStateStore:
         self._channel_buffers: dict[int, ChannelSnippetBuffer] = {}
         self._templates_by_channel: dict[int, list[UnitTemplate]] = {}
         self._template_version: int = 0
+        self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
+        self._focused_channel: int = self._active_channels[0] if self._active_channels else 0
+        self._trace_maxlen: int = 30000
+        self._trace_chunks: deque[np.ndarray] = deque()
+        self._trace_total_samples: int = 0
+        self._trace_version: int = 0
         self._latency_window: deque[float] = deque(maxlen=30)
         self._status = StatusSnapshot(
             active_channel_count=len(self._active_channels),
@@ -577,6 +598,7 @@ class UIStateStore:
                 self._raster_events.append((snip.timestamp, snip.channel_index, snip.unit_id))
                 if snip.timestamp > self._latest_timestamp:
                     self._latest_timestamp = snip.timestamp
+            self._raster_version += 1
 
     def set_templates(self, templates: Sequence[UnitTemplate], is_calibrated: bool) -> None:
         with self._lock:
@@ -587,6 +609,7 @@ class UIStateStore:
                 ch_list.sort(key=lambda t: t.unit_id)
             self._templates_by_channel = dict(grouped)
             self._template_version += 1
+            self._raster_version += 1
             for ch_idx in grouped:
                 buf = self._channel_buffers.get(ch_idx)
                 if buf is not None:
@@ -599,6 +622,7 @@ class UIStateStore:
         with self._lock:
             self._templates_by_channel.clear()
             self._template_version += 1
+            self._raster_version += 1
             for buf in self._channel_buffers.values():
                 buf.clear_sorting_labels()
             self._raster_events = deque(
@@ -618,6 +642,102 @@ class UIStateStore:
                     sum(self._latency_window) / len(self._latency_window)
                 )
             self._status.dropped_count = int(dropped_count)
+
+    def reset_latency_metrics(self) -> None:
+        with self._lock:
+            self._latency_window.clear()
+            self._status.last_batch_latency_ms = 0.0
+            self._status.avg_batch_latency_ms = 0.0
+
+    @property
+    def raster_version(self) -> int:
+        with self._lock:
+            return self._raster_version
+
+    @property
+    def focused_channel(self) -> int:
+        with self._lock:
+            return self._focused_channel
+
+    def set_focused_channel(self, channel_index: int) -> None:
+        ch = int(channel_index)
+        with self._lock:
+            if self._focused_channel != ch:
+                self._focused_channel = ch
+                self._trace_chunks.clear()
+                self._trace_total_samples = 0
+                self._trace_version += 1
+
+    def record_focused_trace(self, block: WaveformBlock) -> None:
+        self.record_focused_trace_blocks((block,))
+
+    def record_focused_trace_blocks(self, blocks: Sequence[WaveformBlock]) -> None:
+        if not blocks:
+            return
+        with self._lock:
+            focused = self._focused_channel
+            appended = False
+            for block in blocks:
+                matches = np.nonzero(block.channel_indices == focused)[0]
+                if matches.size == 0:
+                    continue
+                row = block.samples_uv[int(matches[0])].astype(np.float32, copy=True)
+                self._trace_chunks.append(row)
+                self._trace_total_samples += int(row.shape[0])
+                appended = True
+            if appended:
+                while (
+                    self._trace_total_samples > self._trace_maxlen
+                    and len(self._trace_chunks) > 1
+                ):
+                    dropped = self._trace_chunks.popleft()
+                    self._trace_total_samples -= int(dropped.shape[0])
+                self._trace_version += 1
+
+    def get_focused_trace_snapshot(self, max_points: int = 2400) -> FocusedTraceSnapshot:
+        with self._lock:
+            ch = self._focused_channel
+            ch_name = (
+                self._channels[ch].native_name
+                if 0 <= ch < len(self._channels)
+                else f"Ch-{ch:03d}"
+            )
+            sr = max(1.0, self._sample_rate_hz)
+            if not self._trace_chunks:
+                return FocusedTraceSnapshot(
+                    channel_index=ch,
+                    channel_name=ch_name,
+                    sample_rate_hz=sr,
+                    samples_uv=np.empty(0, dtype=np.float32),
+                    duration_s=0.0,
+                    version=self._trace_version,
+                )
+            raw = np.concatenate(list(self._trace_chunks))
+            if raw.shape[0] > self._trace_maxlen:
+                raw = raw[-self._trace_maxlen :]
+            duration_s = float(raw.shape[0]) / sr
+
+            if raw.shape[0] > max_points and max_points >= 4:
+                bins = max_points // 2
+                step = max(1, raw.shape[0] // bins)
+                usable = (raw.shape[0] // step) * step
+                reshaped = raw[:usable].reshape(-1, step)
+                mins = np.min(reshaped, axis=1)
+                maxs = np.max(reshaped, axis=1)
+                samples = np.empty(mins.size * 2, dtype=np.float32)
+                samples[0::2] = mins
+                samples[1::2] = maxs
+            else:
+                samples = raw.astype(np.float32, copy=False)
+
+            return FocusedTraceSnapshot(
+                channel_index=ch,
+                channel_name=ch_name,
+                sample_rate_hz=sr,
+                samples_uv=samples,
+                duration_s=duration_s,
+                version=self._trace_version,
+            )
 
     def set_connection_state(self, connected: bool, running: bool) -> None:
         with self._lock:
@@ -649,6 +769,32 @@ class UIStateStore:
     def set_error(self, message: str) -> None:
         with self._lock:
             self._status.last_error = message
+
+    def set_suppressed_artifact_count(self, count: int) -> None:
+        with self._lock:
+            self._status.suppressed_artifact_count = max(0, int(count))
+
+    def get_channel_name(self, channel_index: int) -> str:
+        with self._lock:
+            if 0 <= channel_index < len(self._channels):
+                return self._channels[channel_index].native_name
+            return f"Ch-{channel_index:03d}"
+
+    def get_channel_version_and_unit_count(self, channel_index: int) -> tuple[int, int]:
+        """O(1) 获取通道渲染版本号与单元数，避免版本号未变时拷贝全量波形。"""
+        with self._lock:
+            tpls = self._templates_by_channel.get(channel_index)
+            buf = self._channel_buffers.get(channel_index)
+            tpl_ver = self._template_version << 24
+            if buf is None:
+                return tpl_ver, (len(tpls) if tpls else 0)
+            if not tpls:
+                return buf.version + tpl_ver, len(buf.observed_units)
+            unit_ids = {t.unit_id for t in tpls}
+            for u in buf.observed_units:
+                if u > 0:
+                    unit_ids.add(u)
+            return buf.version + tpl_ver, len(unit_ids)
 
     def get_firing_rates(self, now_s: float | None = None) -> np.ndarray:
         with self._lock:
@@ -753,12 +899,14 @@ class UIStateStore:
         active_channels: Sequence[int],
         window_seconds: float = 5.0,
         include_unsorted: bool = True,
+        max_points: int = 2400,
     ) -> RasterSnapshot:
         with self._lock:
             sr = max(1.0, self._sample_rate_hz)
             win_samples = int(round(window_seconds * sr))
             end_ts = self._latest_timestamp
             start_ts = max(0, end_ts - win_samples)
+            cutoff_ts = start_ts - (win_samples // 10)
             active_set = set(int(ch) for ch in active_channels)
 
             row_keys_set: set[tuple[int, int]] = set()
@@ -772,7 +920,9 @@ class UIStateStore:
                             row_keys_set.add((ch, uid))
 
             filtered_events: list[tuple[int, int, int]] = []
-            for ts, ch, uid in self._raster_events:
+            for ts, ch, uid in reversed(self._raster_events):
+                if ts < cutoff_ts:
+                    break
                 if ch not in active_set:
                     continue
                 if ts < start_ts:
@@ -781,6 +931,9 @@ class UIStateStore:
                     continue
                 filtered_events.append((ts, ch, uid))
                 row_keys_set.add((ch, uid))
+                if len(filtered_events) >= max_points:
+                    break
+            filtered_events.reverse()
 
             if not row_keys_set and active_channels:
                 for ch in active_channels[: min(8, len(active_channels))]:
@@ -801,6 +954,7 @@ class UIStateStore:
                     point_unit_ids=np.empty(0, dtype=np.int32),
                     window_start_s=start_ts / sr,
                     window_end_s=max(end_ts / sr, window_seconds),
+                    version=self._raster_version,
                 )
 
             x_sec = np.asarray([ts / sr for ts, _, _ in filtered_events], dtype=np.float64)
@@ -819,6 +973,7 @@ class UIStateStore:
                 point_unit_ids=p_uids,
                 window_start_s=win_start_s,
                 window_end_s=win_end_s,
+                version=self._raster_version,
             )
 
     def get_status_snapshot(self) -> StatusSnapshot:
@@ -840,5 +995,6 @@ class UIStateStore:
                 total_channels=s.total_channels,
                 calibrated_channel_count=s.calibrated_channel_count,
                 total_unit_count=s.total_unit_count,
+                suppressed_artifact_count=s.suppressed_artifact_count,
                 last_error=s.last_error,
             )

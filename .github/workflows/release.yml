@@ -31,9 +31,11 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item docs/user-guide.md dist/IntanRealtimeSorter/USER-GUIDE.md
+          Copy-Item README.md dist/IntanRealtimeSorter/README.md
           Compress-Archive -Path dist/IntanRealtimeSorter/* -DestinationPath "IntanRealtimeSorter-${{ github.ref_name }}-win64.zip"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: "IntanRealtimeSorter-${{ github.ref_name }}-win64.zip"
+          generate_release_notes: true

@@ -46,6 +46,7 @@ class _SpatialGroupModel:
         self._pca_mean: np.ndarray | None = None
         self._pca_components_T: np.ndarray | None = None
         self._feature_centers: np.ndarray | None = None
+        self._center_sq_norms: np.ndarray | None = None
         self._max_distances: np.ndarray | None = None
         self._cluster_primary_channels: np.ndarray | None = None
         self._cluster_unit_ids: np.ndarray | None = None
@@ -181,6 +182,7 @@ class _SpatialGroupModel:
         self._pca_components_T = pca.components_.T.astype(np.float32)
         self._templates = templates
         self._feature_centers = np.vstack(centers).astype(np.float32)
+        self._center_sq_norms = np.sum(self._feature_centers ** 2, axis=1).astype(np.float32)
         self._max_distances = np.asarray(max_dists, dtype=np.float32)
         self._cluster_primary_channels = np.asarray(primary_chs, dtype=np.int32)
         self._cluster_unit_ids = np.asarray(unit_ids, dtype=np.int32)
@@ -199,6 +201,7 @@ class _SpatialGroupModel:
         assert self._pca_mean is not None
         assert self._pca_components_T is not None
         assert self._feature_centers is not None
+        assert self._center_sq_norms is not None
         assert self._max_distances is not None
         assert self._cluster_primary_channels is not None
         assert self._cluster_unit_ids is not None
@@ -206,12 +209,13 @@ class _SpatialGroupModel:
         projected = ((spatial_vectors - self._pca_mean) @ self._pca_components_T).astype(
             np.float32
         )
-        dists = np.linalg.norm(
-            projected[:, None, :] - self._feature_centers[None, :, :],
-            axis=2,
+        proj_sq = np.sum(projected * projected, axis=1, keepdims=True)
+        sq_dists = proj_sq + self._center_sq_norms[None, :] - 2.0 * (
+            projected @ self._feature_centers.T
         )
-        nearest_idx = np.argmin(dists, axis=1)
-        nearest_dist = dists[np.arange(len(snippets)), nearest_idx]
+        nearest_idx = np.argmin(sq_dists, axis=1)
+        row_ids = np.arange(len(snippets))
+        nearest_dist = np.sqrt(np.maximum(sq_dists[row_ids, nearest_idx], np.float32(0.0)))
         accepted = nearest_dist <= self._max_distances[nearest_idx]
 
         results: list[SpikeSnippet] = []
@@ -261,6 +265,10 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         refractory_ms: float = 1.0,
         rejection_sigma: float = 4.0,
         min_rejection_distance: float = 18.0,
+        reject_coincident_artifacts: bool = True,
+        coincidence_artifact_ratio: float = 0.5,
+        coincidence_min_channels: int = 8,
+        coincidence_window_ms: float = 0.3,
     ) -> None:
         if auto_threshold_mode not in ("manual", "mad", "rms"):
             raise ValueError(f"不支持的 auto_threshold_mode：{auto_threshold_mode!r}")
@@ -281,6 +289,10 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         self._refractory_ms = float(refractory_ms)
         self._rejection_sigma = float(rejection_sigma)
         self._min_rejection_distance = float(min_rejection_distance)
+        self._reject_coincident_artifacts = bool(reject_coincident_artifacts)
+        self._coincidence_artifact_ratio = float(coincidence_artifact_ratio)
+        self._coincidence_min_channels = int(coincidence_min_channels)
+        self._coincidence_window_ms = float(coincidence_window_ms)
 
         self._sample_rate_hz: float = 30000.0
         self._thresholds_uv: dict[int, float] | float = -50.0
@@ -294,14 +306,29 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
     def is_calibrated(self) -> bool:
         return any(model.is_calibrated for model in self._models.values())
 
+    @property
+    def suppressed_artifact_count(self) -> int:
+        return self._detector.suppressed_artifact_count
+
+    def set_coincident_artifact_rejection(self, enabled: bool) -> None:
+        self._reject_coincident_artifacts = bool(enabled)
+        self._detector.reject_coincident_artifacts = self._reject_coincident_artifacts
+
     def _refractory_samples(self) -> int:
         return max(1, int(round(self._refractory_ms * self._sample_rate_hz / 1000.0)))
+
+    def _coincidence_window_samples(self) -> int:
+        return max(2, int(round(2.0 * self._coincidence_window_ms * self._sample_rate_hz / 1000.0)))
 
     def _make_detector(self) -> _StreamingBlockDetector:
         return _StreamingBlockDetector(
             pre_samples=self._pre_samples,
             post_samples=self._post_samples,
             refractory_samples=self._refractory_samples(),
+            reject_coincident_artifacts=self._reject_coincident_artifacts,
+            coincidence_artifact_ratio=self._coincidence_artifact_ratio,
+            coincidence_min_channels=self._coincidence_min_channels,
+            coincidence_window_samples=self._coincidence_window_samples(),
         )
 
     def configure(

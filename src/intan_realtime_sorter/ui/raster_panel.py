@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import numpy as np
 import pyqtgraph as pg
 from PySide6.QtGui import QFont, QPainterPath
 from PySide6.QtWidgets import (
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .state import UIStateStore
+from .state import MAX_DISPLAY_UNITS, UIStateStore
 from .theme import BG_INPUT, BORDER_COLOR, TEXT_MUTED, get_unit_color_rgba
 
 ROW_HEIGHT_PX = 22
@@ -43,6 +44,11 @@ class JointRasterPanel(QFrame):
         self._include_unsorted = True
         self._tick_symbol = _build_raster_tick_symbol()
         self._last_row_labels: list[str] = []
+        self._last_raster_version = -1
+        self._last_active_tuple: tuple[int, ...] = ()
+        self._last_window_seconds = -1.0
+        self._last_include_unsorted: bool | None = None
+        self._bucket_has_data: dict[int, bool] = {}
 
         self._setup_ui()
 
@@ -105,12 +111,22 @@ class JointRasterPanel(QFrame):
         bottom_axis.setTickFont(tick_font)
         left_axis.setWidth(78)
 
-        self.scatter = pg.ScatterPlotItem(
-            size=12,
-            symbol=self._tick_symbol,
-            pxMode=True,
-        )
-        self.plot_widget.addItem(self.scatter)
+        # 按 unit_id 预分配固定数量 ScatterPlotItem，单次 C++ 批量渲染，避免逐点 mkPen 卡顿
+        self._scatter_items: dict[int, pg.ScatterPlotItem] = {}
+        for uid in range(0, MAX_DISPLAY_UNITS + 1):
+            item = pg.ScatterPlotItem(
+                size=12,
+                symbol=self._tick_symbol,
+                pxMode=True,
+                pen=pg.mkPen(*get_unit_color_rgba(uid, 235), width=1.6),
+                brush=None,
+            )
+            item.setZValue(1 if uid == 0 else (2 + uid))
+            self.plot_widget.addItem(item)
+            self._scatter_items[uid] = item
+            self._bucket_has_data[uid] = False
+
+        self.scatter = self._scatter_items[0]
         self._scroll_area.setWidget(self.plot_widget)
         layout.addWidget(self._scroll_area, stretch=1)
 
@@ -126,6 +142,7 @@ class JointRasterPanel(QFrame):
             self.setMaximumHeight(44)
         else:
             self.setMaximumHeight(16777215)
+            self._last_raster_version = -1
 
     def _on_window_changed(self) -> None:
         self._window_seconds = float(self.window_combo.currentData() or 2.0)
@@ -141,11 +158,25 @@ class JointRasterPanel(QFrame):
         if self._collapsed:
             return
 
+        active_tuple = tuple(int(ch) for ch in active_channels)
+        cur_version = state.raster_version
+        if (
+            cur_version == self._last_raster_version
+            and active_tuple == self._last_active_tuple
+            and self._window_seconds == self._last_window_seconds
+            and self._include_unsorted == self._last_include_unsorted
+        ):
+            return
+
         snap = state.get_raster_snapshot(
-            active_channels=active_channels,
+            active_channels=active_tuple,
             window_seconds=self._window_seconds,
             include_unsorted=self._include_unsorted,
         )
+        self._last_raster_version = snap.version
+        self._last_active_tuple = active_tuple
+        self._last_window_seconds = self._window_seconds
+        self._last_include_unsorted = self._include_unsorted
 
         if snap.row_labels != self._last_row_labels:
             self._last_row_labels = list(snap.row_labels)
@@ -158,20 +189,24 @@ class JointRasterPanel(QFrame):
         self.plot_widget.setXRange(snap.window_start_s, snap.window_end_s, padding=0.01)
 
         if snap.x_seconds.size == 0:
-            self.scatter.setData(x=[], y=[])
+            for uid, item in self._scatter_items.items():
+                if self._bucket_has_data[uid]:
+                    item.setData(x=[], y=[])
+                    self._bucket_has_data[uid] = False
             self._info_label.setText(f"单元轨道: {len(snap.row_labels)} | 窗口内脉冲: 0")
             return
 
-        pens = [
-            pg.mkPen(*get_unit_color_rgba(int(uid), 235), width=1.6)
-            for uid in snap.point_unit_ids
-        ]
-        self.scatter.setData(
-            x=snap.x_seconds,
-            y=snap.y_rows,
-            pen=pens,
-            brush=None,
-        )
+        uids = snap.point_unit_ids
+        buckets = np.where(uids <= 0, 0, ((uids - 1) % MAX_DISPLAY_UNITS) + 1)
+        for uid, item in self._scatter_items.items():
+            mask = buckets == uid
+            if np.any(mask):
+                item.setData(x=snap.x_seconds[mask], y=snap.y_rows[mask])
+                self._bucket_has_data[uid] = True
+            elif self._bucket_has_data[uid]:
+                item.setData(x=[], y=[])
+                self._bucket_has_data[uid] = False
+
         self._info_label.setText(
             f"单元轨道: {len(snap.row_labels)} | 窗口内脉冲: {snap.x_seconds.size}"
         )
