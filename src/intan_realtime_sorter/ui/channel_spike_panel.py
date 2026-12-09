@@ -67,7 +67,17 @@ class _UnitPane(QFrame):
         self._template_curve = self.plot.plot(
             [], [], pen=pg.mkPen((255, 255, 255, 160), width=1.4), connect="finite"
         )
+        self._threshold_line = pg.InfiniteLine(
+            pos=-50.0,
+            angle=0,
+            pen=pg.mkPen("#475569", width=0.9, style=Qt.PenStyle.DashLine),
+        )
+        self.plot.addItem(self._threshold_line)
+        self.plot.setYRange(-260.0, 140.0, padding=0.0)
         layout.addWidget(self.plot, stretch=1)
+
+    def set_threshold(self, threshold_uv: float) -> None:
+        self._threshold_line.setValue(float(threshold_uv))
 
     def set_data(
         self,
@@ -257,9 +267,12 @@ class ChannelSpikeRow(QWidget):
         if not units:
             units = [0]
         self._ensure_units(units)
-        self._threshold_line.setValue(
-            state.get_channel_threshold(self.channel_index, self._threshold_line.value())
+        threshold_uv = state.get_channel_threshold(
+            self.channel_index, self._threshold_line.value()
         )
+        self._threshold_line.setValue(threshold_uv)
+        for pane in self._panes.values():
+            pane.set_threshold(threshold_uv)
         if snapshot.version == self._version:
             return
         self._version = snapshot.version
