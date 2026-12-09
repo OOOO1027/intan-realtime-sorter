@@ -88,7 +88,7 @@ GMM/Bayes 最大后验或 K-means 最近质心，置信度不足时输出 unit 0
 | `src/intan_realtime_sorter/io/base.py` | 抽象数据源接口 `BaseDataSource` | `@OOOO1027` |
 | `src/intan_realtime_sorter/io/rhx_client.py` | Intan RHX 实时 TCP 客户端（`5000`/`5001`/`5002` 端口） | `@hllwlc` |
 | `src/intan_realtime_sorter/sorting/` | `BaseSpikeSorter` 插件契约、注册表与默认在线分选实现 | `@OOOO1027` |
-| `src/intan_realtime_sorter/ui/` | `PySide6 + pyqtgraph` 两级联动多通道实时界面（含搜索联合展示与 Raster） | `@OOOO1027` |
+| `src/intan_realtime_sorter/ui/` | `PySide6 + pyqtgraph` 两级联动多通道实时界面（逐通道视图、TDT Snaps、搜索联合展示） | `@OOOO1027` |
 | `scripts/check_rhx.py` | 零第三方依赖的 Intan RHX TCP 端口连通性探针 | `@hllwlc` |
 | `docs/` | 实验室硬件参数档案与面向实验员的使用手册 | `@hllwlc` |
 | `devtools/` | 仅开发/测试使用：MockDataSource 与离线全链路脚本，不随 release 打包 | `@OOOO1027` |

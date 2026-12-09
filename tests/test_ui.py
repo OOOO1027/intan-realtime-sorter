@@ -11,13 +11,9 @@ import pytest
 from devtools.mock_source import MockDataSource
 from intan_realtime_sorter.core.types import (
     ChannelConfig,
-    SpikeEvent,
-    SpikeSnippet,
     UnitTemplate,
 )
 from intan_realtime_sorter.ui.state import (
-    MAX_WAVEFORMS_PER_CHANNEL,
-    UIStateStore,
     build_nan_joined_curves,
     parse_channel_query,
     parse_channel_query_with_warnings,
@@ -95,37 +91,6 @@ def test_build_nan_joined_curves_vectorized_format() -> None:
     assert empty_x.size == 0 and empty_y.size == 0
 
 
-def test_state_store_rolling_buffers_and_raster_alignment() -> None:
-    store = UIStateStore(num_channels=1024, sample_rate_hz=30000.0)
-    t0 = 100.0
-    events = [SpikeEvent(timestamp=3000, channel_index=5) for _ in range(10)]
-    events.extend(SpikeEvent(timestamp=3000, channel_index=142) for _ in range(4))
-    store.record_spike_events(events, now_s=t0)
-    rates = store.get_firing_rates(now_s=t0)
-    assert rates[5] > rates[142] > 0.0
-
-    # 每通道网格缓存不超过 MAX_WAVEFORMS_PER_CHANNEL（100）条
-    snippets = [
-        SpikeSnippet(
-            timestamp=1000 + i * 100,
-            channel_index=5,
-            waveform_uv=np.full(60, float(-i), dtype=np.float32),
-            unit_id=1 if i % 2 == 0 else 2,
-            feature_coords=np.array([float(i), float(-i)], dtype=np.float32),
-        )
-        for i in range(130)
-    ]
-    store.record_snippets(snippets)
-    snap = store.get_channel_snapshot(5)
-    assert len(snap.raw_waveforms) == MAX_WAVEFORMS_PER_CHANNEL
-    assert snap.unit_count == 2
-
-    raster = store.get_raster_snapshot(active_channels=[5, 142], window_seconds=5.0)
-    assert "Ch05-U1" in raster.row_labels
-    assert "Ch05-U2" in raster.row_labels
-    assert raster.x_seconds.size == 130
-
-
 @pytest.fixture(scope="module")
 def qapp():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -138,7 +103,6 @@ def qapp():
         app = pyside6_widgets.QApplication([])
     return app
 
-
 class _SpyMockSource(MockDataSource):
     """记录 set_active_waveform_channels 调用历史以便测试断言。"""
 
@@ -150,7 +114,6 @@ class _SpyMockSource(MockDataSource):
         self.channel_switch_history.append([int(ch) for ch in channel_indices])
         super().set_active_waveform_channels(channel_indices)
 
-
 def _pump_events_until(app, predicate, timeout_s: float = 4.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -159,7 +122,6 @@ def _pump_events_until(app, predicate, timeout_s: float = 4.0) -> bool:
             return True
         time.sleep(0.02)
     return False
-
 
 def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -> None:
     from intan_realtime_sorter.sorting.catalog import ALGORITHM_CATALOG, MODE_CATALOG
@@ -485,34 +447,6 @@ def test_rhx_placeholder_connect_is_handled_gracefully(qapp) -> None:
     finally:
         win.close()
         qapp.processEvents()
-
-
-def test_channel_tile_updates_unit_badge_after_calibration(qapp) -> None:
-    from intan_realtime_sorter.ui.channel_grid import ChannelTileWidget
-
-    state = UIStateStore(num_channels=32, sample_rate_hz=20000.0)
-    tile = ChannelTileWidget(channel_index=5)
-    try:
-        tile.refresh(state, rate_hz=12.5)
-        assert tile.unit_badge.text() == "0 单元"
-
-        templates = [
-            UnitTemplate(
-                channel_index=5,
-                unit_id=1,
-                mean_waveform_uv=np.zeros(60, dtype=np.float32),
-            ),
-            UnitTemplate(
-                channel_index=5,
-                unit_id=2,
-                mean_waveform_uv=np.zeros(60, dtype=np.float32),
-            ),
-        ]
-        state.set_templates(templates, is_calibrated=True)
-        tile.refresh(state, rate_hz=12.5)
-        assert tile.unit_badge.text() == "2 单元"
-    finally:
-        tile.close()
 
 
 def test_channel_panel_rows_sorted_by_channel_number(qapp) -> None:

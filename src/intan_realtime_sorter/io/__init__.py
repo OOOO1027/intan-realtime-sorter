@@ -7,5 +7,4 @@ __all__ = [
     "BaseDataSource",
     "RHXClient",
     "RHXConnectionConfig",
-    "read_rhd_header",
 ]
