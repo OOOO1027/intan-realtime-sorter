@@ -351,7 +351,7 @@ class ChannelSpikePanel(QFrame):
         return row
 
     def set_channels(self, channels: Sequence[int]) -> None:
-        desired = list(dict.fromkeys(int(ch) for ch in channels))
+        desired = sorted(dict.fromkeys(int(ch) for ch in channels))
         self._desired_channels = list(desired)
         if not self._metadata_dirty and desired == [
             row.channel_index for row in self._rows.values()
@@ -381,6 +381,16 @@ class ChannelSpikePanel(QFrame):
 
         for row in removed + available:
             row.hide()
+
+        # 行视图始终按通道号从上到下递增；隐藏行排在末尾。
+        ordered = [row for _ch, row in sorted(self._rows.items())]
+        hidden = [row for row in self._row_pool if row not in ordered]
+        while self._container_layout.count():
+            self._container_layout.takeAt(0)
+        for row in ordered + hidden:
+            self._container_layout.addWidget(row)
+        self._container_layout.addStretch(1)
+        self._rows = dict(sorted(self._rows.items()))
         self._last_refresh = 0.0
 
     @property

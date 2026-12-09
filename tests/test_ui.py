@@ -515,6 +515,22 @@ def test_channel_tile_updates_unit_badge_after_calibration(qapp) -> None:
         tile.close()
 
 
+def test_channel_panel_rows_sorted_by_channel_number(qapp) -> None:
+    from intan_realtime_sorter.ui.channel_spike_panel import ChannelSpikePanel
+
+    panel = ChannelSpikePanel()
+    panel.set_channels([5, 0, 3, 1])
+    qapp.processEvents()
+    assert panel.active_channels == [0, 1, 3, 5]
+    visual = [
+        panel._container_layout.itemAt(i).widget().channel_index
+        for i in range(panel._container_layout.count())
+        if panel._container_layout.itemAt(i).widget() is not None
+    ]
+    assert visual == [0, 1, 3, 5]
+    panel.close()
+
+
 def test_heatmap_adapts_layout_for_32_and_1024_channels(qapp) -> None:
     from intan_realtime_sorter.ui.heatmap_panel import (
         HeatmapOverviewPanel,
