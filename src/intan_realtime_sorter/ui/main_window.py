@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStatusBar,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -43,6 +44,7 @@ from .app_settings import load_settings, save_settings, settings_path
 from .channel_detail_dialog import ChannelDetailDialog
 from .channel_spike_panel import ChannelSpikePanel
 from .heatmap_panel import HeatmapOverviewPanel
+from .snaps_panel import TDTSnapsWorkbench
 from .state import (
     UIStateStore,
     select_sorted_channels,
@@ -337,7 +339,15 @@ class MainWindow(QMainWindow):
         self.spike_panel.set_channels_metadata(self._state.channels)
         self.spike_panel.set_channels(self._state.get_active_channels())
         self.spike_panel.channelDoubleClicked.connect(self._open_channel_detail)
-        main_splitter.addWidget(self.spike_panel)
+
+        self.snaps_panel = TDTSnapsWorkbench()
+        self.snaps_panel.set_channel(self._state.focused_channel)
+        self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
+        self.right_tabs = QTabWidget()
+        self.right_tabs.addTab(self.spike_panel, "逐通道行视图")
+        self.right_tabs.addTab(self.snaps_panel, "TDT Snaps")
+        self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
+        main_splitter.addWidget(self.right_tabs)
         main_splitter.setStretchFactor(0, 1)
         main_splitter.setStretchFactor(1, 3)
         main_splitter.setSizes([220, 1120])
@@ -747,6 +757,7 @@ class MainWindow(QMainWindow):
         self._worker.set_global_threshold(value)
         self.auto_threshold_label.setText(f"手动阈值：{value:.0f} µV")
         self._show_toast(f"阈值修改成功：{value:.0f} µV")
+        self.snaps_panel.set_threshold_uv(value)
 
     def _set_threshold_display(self, value: float) -> None:
         self.threshold_spin.blockSignals(True)
@@ -783,6 +794,12 @@ class MainWindow(QMainWindow):
         self._set_threshold_display(median)
         self.auto_threshold_label.setText(f"自动阈值：{lo:.0f} ~ {hi:.0f} µV（3.5σ）")
 
+    def _on_right_tab_changed(self, _index: int) -> None:
+        if self.right_tabs.currentWidget() is self.snaps_panel:
+            self.snaps_panel.refresh_from_state(
+                self._state, self._state.get_firing_rates()
+            )
+
     def _on_grid_size_changed(self) -> None:
         new_size = int(self.grid_size_combo.currentData() or 16)
         self._grid_size = new_size
@@ -813,6 +830,9 @@ class MainWindow(QMainWindow):
             self._report_error("切换通道失败", str(exc))
             return
         self.spike_panel.set_channels(selected)
+        first = selected[0]
+        self._state.set_focused_channel(first)
+        self.snaps_panel.set_channel(first)
         self._sync_controls_state()
 
     def _on_top_n_requested(self, top_n: int) -> None:
@@ -924,7 +944,10 @@ class MainWindow(QMainWindow):
         if now - self._last_heatmap_t >= 0.10:
             self.heatmap_panel.update_heatmap(rates, active, unit_counts)
             self._last_heatmap_t = now
-        self.spike_panel.refresh_from_state(self._state, rates)
+        if self.right_tabs.currentWidget() is self.snaps_panel:
+            self.snaps_panel.refresh_from_state(self._state, rates)
+        else:
+            self.spike_panel.refresh_from_state(self._state, rates)
         self._refresh_open_dialogs()
 
         status = self._state.get_status_snapshot()
