@@ -482,6 +482,7 @@ class AcquisitionWorker:
                 continue
 
             if blocks:
+                self._state.record_focused_trace_blocks(blocks[-16:])
                 self._maybe_apply_auto_threshold(blocks, source)
 
             self._handle_calibration_step(blocks)
