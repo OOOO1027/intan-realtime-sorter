@@ -138,6 +138,12 @@ class AcquisitionWorker:
                 pass
 
             self._apply_threshold_to_source_locked(valid_active, self._global_threshold_uv)
+            self._state.set_channel_thresholds(
+                {
+                    ch: self._effective_threshold(ch, self._global_threshold_uv)
+                    for ch in valid_active
+                }
+            )
 
             with self._sorter_lock:
                 self._sorter.configure(
@@ -256,6 +262,12 @@ class AcquisitionWorker:
                     self._sorter.set_channel_threshold(
                         ch, self._effective_threshold(ch, self._global_threshold_uv)
                     )
+            self._state.set_channel_thresholds(
+                {
+                    ch: self._effective_threshold(ch, self._global_threshold_uv)
+                    for ch in cleaned
+                }
+            )
 
     def set_global_threshold(self, threshold_uv: float) -> None:
         """同步调整当前分选器与数据源的全局检波阈值（µV）。"""
@@ -264,6 +276,7 @@ class AcquisitionWorker:
             self._global_threshold_uv = thr
             active = list(self._active_channels)
             self._apply_threshold_to_source_locked(active, thr)
+            self._state.set_channel_thresholds({ch: thr for ch in active})
             with self._sorter_lock:
                 for ch in active:
                     self._sorter.set_channel_threshold(ch, thr)
@@ -424,6 +437,9 @@ class AcquisitionWorker:
             self._auto_threshold_values.clear()
             active = list(self._active_channels)
             self._apply_threshold_to_source_locked(active, self._global_threshold_uv)
+            self._state.set_channel_thresholds(
+                {ch: self._global_threshold_uv for ch in active}
+            )
             with self._sorter_lock:
                 for ch in active:
                     self._sorter.set_channel_threshold(ch, self._global_threshold_uv)
@@ -529,6 +545,7 @@ class AcquisitionWorker:
                 self._sorter.set_channel_threshold(ch, thr)
             with self._control_lock:
                 self._auto_threshold_values = dict(thresholds)
+                self._state.set_channel_thresholds(thresholds)
                 self._auto_threshold_done = True
                 if source.is_connected():
                     for ch, thr in thresholds.items():

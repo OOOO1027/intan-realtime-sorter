@@ -501,6 +501,7 @@ class UIStateStore:
         self._channel_buffers: dict[int, ChannelSnippetBuffer] = {}
         self._templates_by_channel: dict[int, list[UnitTemplate]] = {}
         self._template_version: int = 0
+        self._channel_thresholds: dict[int, float] = {}
         self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
@@ -570,6 +571,20 @@ class UIStateStore:
     def get_active_channels(self) -> list[int]:
         with self._lock:
             return list(self._active_channels)
+
+    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
+        with self._lock:
+            self._channel_thresholds[int(channel_index)] = float(threshold_uv)
+
+    def set_channel_thresholds(self, thresholds: dict[int, float]) -> None:
+        with self._lock:
+            self._channel_thresholds.update(
+                {int(ch): float(thr) for ch, thr in thresholds.items()}
+            )
+
+    def get_channel_threshold(self, channel_index: int, fallback: float = -50.0) -> float:
+        with self._lock:
+            return float(self._channel_thresholds.get(int(channel_index), fallback))
 
     def set_active_channels(self, channel_indices: Sequence[int]) -> None:
         with self._lock:

@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -124,11 +125,25 @@ class ChannelSpikeRow(QWidget):
         self.overlay_plot.setMenuEnabled(False)
         self.overlay_plot.hideButtons()
         self.overlay_plot.setMouseEnabled(x=False, y=False)
-        self.overlay_plot.showAxis("left", False)
-        self.overlay_plot.showAxis("bottom", False)
-        self.overlay_plot.setMinimumWidth(160)
-        self.overlay_plot.setMaximumWidth(300)
+        self.overlay_plot.showAxis("left", True)
+        self.overlay_plot.showAxis("bottom", True)
+        self.overlay_plot.showGrid(x=True, y=True, alpha=0.16)
+        tick_font = QFont("Microsoft YaHei", 7)
+        for axis_name in ("left", "bottom"):
+            axis = self.overlay_plot.getAxis(axis_name)
+            axis.setStyle(tickFont=tick_font)
+            axis.setTextPen(TEXT_MUTED)
+        self.overlay_plot.getAxis("left").setLabel("µV", color=TEXT_MUTED, size="7pt")
+        self.overlay_plot.getAxis("bottom").setLabel("ms", color=TEXT_MUTED, size="7pt")
+        self.overlay_plot.setMinimumWidth(200)
+        self.overlay_plot.setMaximumWidth(320)
         self.overlay_plot.scene().sigMouseClicked.connect(self._on_overlay_clicked)
+        self._threshold_line = pg.InfiniteLine(
+            pos=-50.0,
+            angle=0,
+            pen=pg.mkPen("#475569", width=0.9, style=Qt.PenStyle.DashLine),
+        )
+        self.overlay_plot.addItem(self._threshold_line)
         self._raw_curve = self.overlay_plot.plot(
             [], [], pen=pg.mkPen((226, 232, 240, 90)), connect="finite"
         )
@@ -242,6 +257,9 @@ class ChannelSpikeRow(QWidget):
         if not units:
             units = [0]
         self._ensure_units(units)
+        self._threshold_line.setValue(
+            state.get_channel_threshold(self.channel_index, self._threshold_line.value())
+        )
         if snapshot.version == self._version:
             return
         self._version = snapshot.version
@@ -254,7 +272,11 @@ class ChannelSpikeRow(QWidget):
             if snapshot.templates
             else 60
         )
-        x_axis = np.arange(n_samples, dtype=np.float32)
+        x_axis = (
+            np.arange(n_samples, dtype=np.float32)
+            * (1000.0 / max(1.0, float(snapshot.sample_rate_hz)))
+        )
+        self.overlay_plot.setXRange(0.0, max(0.1, float(x_axis[-1])), padding=0.02)
 
         xs, ys = build_nan_joined_curves(snapshot.raw_waveforms[:MAX_WAVEFORMS], x_axis)
         self._raw_curve.setData(xs, ys)
