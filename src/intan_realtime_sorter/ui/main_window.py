@@ -351,6 +351,7 @@ class MainWindow(QMainWindow):
         self.snaps_panel = TDTSnapsWorkbench()
         self.snaps_panel.set_channel(self._state.focused_channel)
         self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
+        self.snaps_panel.set_show_unsorted(True)
         self.right_tabs = QTabWidget()
         self.right_tabs.addTab(self.spike_panel, "逐通道行视图")
         self.right_tabs.addTab(self.snaps_panel, "TDT Snaps")

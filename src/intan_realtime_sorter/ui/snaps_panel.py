@@ -27,7 +27,7 @@ from .theme import (
     get_unit_color_rgba,
 )
 
-MAX_SNAP_UNITS = 4
+MAX_SNAP_UNITS = 8
 MAX_SNAP_WAVEFORMS = 80
 
 
@@ -388,6 +388,20 @@ class TDTSnapsWorkbench(QFrame):
         if ch != self._channel_index:
             self.set_channel(ch)
 
+        # 聚焦通道没有 spike 时，自动切到当前有数据的第一路，避免 TDT 全空。
+        snap = state.get_channel_snapshot(ch)
+        if not snap.raw_waveforms and not snap.templates:
+            for candidate in state.get_active_channels():
+                if candidate == ch:
+                    continue
+                candidate_snap = state.get_channel_snapshot(candidate)
+                if candidate_snap.raw_waveforms or candidate_snap.templates:
+                    ch = candidate
+                    state.set_focused_channel(ch)
+                    self.set_channel(ch)
+                    snap = candidate_snap
+                    break
+
         trace_snap = state.get_focused_trace_snapshot(max_points=2000)
         if trace_snap.version != self._last_trace_version:
             self._last_trace_version = trace_snap.version
@@ -418,7 +432,6 @@ class TDTSnapsWorkbench(QFrame):
         if version == self._last_channel_version:
             return
 
-        snap = state.get_channel_snapshot(ch)
         detail = state.get_channel_detail_snapshot(ch)
         if snap.version == self._last_channel_version:
             return
