@@ -46,7 +46,7 @@ class AcquisitionWorker:
         self._auto_threshold_blocks: list[WaveformBlock] = []
         self._auto_threshold_start_t: float | None = None
         self._auto_threshold_done = False
-        self._reject_coincident_artifacts = True
+        self._reject_coincident_artifacts = False
 
         self._sorter: BaseSpikeSorter = self._make_sorter(sorter_name, self._max_clusters)
         self._sorter.configure(sample_rate_hz=state.sample_rate_hz, thresholds_uv=-50.0)

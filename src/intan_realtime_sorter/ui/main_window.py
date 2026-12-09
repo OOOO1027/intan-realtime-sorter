@@ -302,7 +302,7 @@ class MainWindow(QMainWindow):
         self.threshold_spin.setEnabled(not self.auto_threshold_check.isChecked())
 
         self.artifact_reject_check = QCheckBox("抑制同步伪迹")
-        self.artifact_reject_check.setChecked(True)
+        self.artifact_reject_check.setChecked(False)
         self.artifact_reject_check.setToolTip(
             "屏蔽 ±0.3 ms 内跨越 ≥50% 观测通道（至少 8 通道）的同步刺激/共模伪迹"
         )

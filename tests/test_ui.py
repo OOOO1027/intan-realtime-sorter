@@ -470,9 +470,9 @@ def test_artifact_rejection_checkbox_defaults_on_and_toggles(qapp) -> None:
 
     win = MainWindow(default_source="rhx", auto_connect=False)
     try:
-        assert win.artifact_reject_check.isChecked() is True
-        win.artifact_reject_check.setChecked(False)
-        assert win.worker._reject_coincident_artifacts is False
+        assert win.artifact_reject_check.isChecked() is False
+        win.artifact_reject_check.setChecked(True)
+        assert win.worker._reject_coincident_artifacts is True
         qapp.processEvents()
         assert win.state.get_status_snapshot().suppressed_artifact_count == 0
     finally:
