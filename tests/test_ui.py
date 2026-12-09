@@ -465,6 +465,39 @@ def test_channel_panel_rows_sorted_by_channel_number(qapp) -> None:
     panel.close()
 
 
+def test_tdt_dynamic_units_and_clear_resets_windows(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(
+        default_source="rhx",
+        default_grid_size=16,
+        auto_connect=False,
+        source_factory=lambda key: MockDataSource(
+            num_channels=1024,
+            sample_rate_hz=30000.0,
+            block_size=128,
+            spike_prob_per_block=0.2,
+            realtime=False,
+        ),
+    )
+    try:
+        win.show()
+        assert win.connect_source() is True
+        assert win.start_acquisition() is True
+        win.right_tabs.setCurrentWidget(win.snaps_panel)
+        assert _pump_events_until(
+            qapp,
+            lambda: len(win.snaps_panel.snap_plots) > 1,
+            timeout_s=5.0,
+        )
+        win._on_clear_data_clicked()
+        assert sorted(win.snaps_panel.snap_plots) == [0]
+        assert "(0)" in win.snaps_panel.snap_headers[0].text()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
 def test_artifact_rejection_checkbox_defaults_on_and_toggles(qapp) -> None:
     from intan_realtime_sorter.ui.main_window import MainWindow
 

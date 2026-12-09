@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -186,16 +187,16 @@ class TDTSnapsWorkbench(QFrame):
             " border-radius: 4px; }}"
         )
         self.snap_container = QWidget()
-        self._snap_layout = QHBoxLayout(self.snap_container)
+        self._snap_layout = QGridLayout(self.snap_container)
         self._snap_layout.setContentsMargins(4, 4, 4, 4)
         self._snap_layout.setSpacing(4)
-        self._snap_layout.addStretch(1)
         self.snap_scroll.setWidget(self.snap_container)
 
         self.snap_plots: dict[int, pg.PlotWidget] = {}
         self.snap_wave_curves: dict[int, pg.PlotDataItem] = {}
         self.snap_tpl_curves: dict[int, pg.PlotDataItem] = {}
         self.snap_headers: dict[int, QLabel] = {}
+        self.snap_boxes: dict[int, QFrame] = {}
         self.snap_thr_lines: dict[int, pg.InfiniteLine] = {}
 
         self._ensure_snap_unit(0)
@@ -275,46 +276,77 @@ class TDTSnapsWorkbench(QFrame):
         )
         p.addItem(thr_line)
         box_layout.addWidget(p, stretch=1)
-        self._snap_layout.insertWidget(self._snap_layout.count() - 1, box)
 
         self.snap_plots[uid] = p
         self.snap_wave_curves[uid] = w_curve
         self.snap_tpl_curves[uid] = t_curve
         self.snap_thr_lines[uid] = thr_line
+        self.snap_boxes[uid] = box
 
-    def _ensure_units(self, wanted: set[int]) -> None:
-        for uid in sorted(wanted):
-            if uid < 0:
-                continue
-            self._ensure_zoom_unit(uid)
-            self._ensure_snap_unit(uid)
-            self._ensure_scatter(uid)
+    def _reflow_snap_units(self) -> None:
+        ordered = [0] + sorted(uid for uid in self.snap_plots if uid > 0)
+        for index, uid in enumerate(ordered):
+            self._snap_layout.addWidget(self.snap_boxes[uid], index % 2, index // 2)
+        columns = max(1, (len(ordered) + 1) // 2)
+        self.snap_container.setMinimumWidth(columns * 160)
+        self._snap_layout.setRowStretch(0, 1)
+        self._snap_layout.setRowStretch(1, 1)
 
-    def _clear_dynamic_units(self) -> None:
-        for uid in list(self.zoom_unit_curves):
-            self.zoom_plot.removeItem(self.zoom_unit_curves[uid])
-            self.zoom_plot.removeItem(self.zoom_tpl_curves[uid])
-            self.zoom_unit_curves.pop(uid, None)
-            self.zoom_tpl_curves.pop(uid, None)
-        for uid, scatter in list(self.pca_scatters.items()):
-            if uid == 0:
-                continue
+    def _remove_unit(self, uid: int) -> None:
+        if uid <= 0:
+            return
+        curve = self.zoom_unit_curves.pop(uid, None)
+        if curve is not None:
+            self.zoom_plot.removeItem(curve)
+        tpl = self.zoom_tpl_curves.pop(uid, None)
+        if tpl is not None:
+            self.zoom_plot.removeItem(tpl)
+        scatter = self.pca_scatters.pop(uid, None)
+        if scatter is not None:
             self.pca_plot.removeItem(scatter)
-            self.pca_scatters.pop(uid, None)
-        for uid, plot in list(self.snap_plots.items()):
-            if uid == 0:
-                continue
-            box = plot.parentWidget()
+        box = self.snap_boxes.pop(uid, None)
+        if box is not None:
             self._snap_layout.removeWidget(box)
             box.setParent(None)
             box.deleteLater()
-            self.snap_plots.pop(uid, None)
-            self.snap_wave_curves.pop(uid, None)
-            self.snap_tpl_curves.pop(uid, None)
-            self.snap_headers.pop(uid, None)
-            self.snap_thr_lines.pop(uid, None)
+        self.snap_plots.pop(uid, None)
+        self.snap_wave_curves.pop(uid, None)
+        self.snap_tpl_curves.pop(uid, None)
+        self.snap_headers.pop(uid, None)
+        self.snap_thr_lines.pop(uid, None)
+
+    def _ensure_units(self, wanted: set[int]) -> None:
+        wanted_set = {0} | {uid for uid in wanted if uid > 0}
+        for uid in [uid for uid in self.snap_plots if uid > 0 and uid not in wanted_set]:
+            self._remove_unit(uid)
+        for uid in sorted(wanted_set):
+            self._ensure_zoom_unit(uid)
+            self._ensure_snap_unit(uid)
+            self._ensure_scatter(uid)
+        self._reflow_snap_units()
+
+    def _clear_dynamic_units(self) -> None:
+        for uid in [uid for uid in self.snap_plots if uid > 0]:
+            self._remove_unit(uid)
+        self._reflow_snap_units()
         self._last_channel_version = -1
         self.snap_scroll.horizontalScrollBar().setValue(0)
+
+    def reset_data(self) -> None:
+        """清空 TDT 的 trace/特征/单元小窗，只保留 U0 空窗。"""
+        self._last_trace_version = -1
+        self._last_channel_version = -1
+        self._last_rate_text = ""
+        self.trace_curve.setData([], [])
+        self._clear_dynamic_units()
+        for uid in list(self.snap_wave_curves):
+            self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
+            self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
+            lbl = "U0 离群" if uid == 0 else f"Unit {uid}"
+            self.snap_headers[uid].setText(f"{lbl} (0)")
+        for uid in list(self.pca_scatters):
+            self.pca_scatters[uid].setData(x=[], y=[])
+        self.pca_empty_text.setVisible(True)
 
     def toggle_collapsed(self) -> None:
         self._collapsed = not self._collapsed

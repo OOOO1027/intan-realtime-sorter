@@ -712,6 +712,7 @@ class MainWindow(QMainWindow):
         self._set_threshold_display(self._manual_threshold_uv)
         self._last_calibrating = False
         self.spike_panel.reset_data()
+        self.snaps_panel.reset_data()
         rates = self._state.get_firing_rates()
         self.heatmap_panel.update_heatmap(rates, self.worker.active_channels, {})
         self._refresh_auto_threshold_label()
