@@ -465,6 +465,21 @@ def test_channel_panel_rows_sorted_by_channel_number(qapp) -> None:
     panel.close()
 
 
+def test_artifact_rejection_checkbox_defaults_on_and_toggles(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", auto_connect=False)
+    try:
+        assert win.artifact_reject_check.isChecked() is True
+        win.artifact_reject_check.setChecked(False)
+        assert win.worker._reject_coincident_artifacts is False
+        qapp.processEvents()
+        assert win.state.get_status_snapshot().suppressed_artifact_count == 0
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
 def test_heatmap_adapts_layout_for_32_and_1024_channels(qapp) -> None:
     from intan_realtime_sorter.ui.heatmap_panel import (
         HeatmapOverviewPanel,

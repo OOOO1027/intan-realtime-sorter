@@ -301,6 +301,14 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.auto_threshold_label)
         self.threshold_spin.setEnabled(not self.auto_threshold_check.isChecked())
 
+        self.artifact_reject_check = QCheckBox("抑制同步伪迹")
+        self.artifact_reject_check.setChecked(True)
+        self.artifact_reject_check.setToolTip(
+            "屏蔽 ±0.3 ms 内跨越 ≥50% 观测通道（至少 8 通道）的同步刺激/共模伪迹"
+        )
+        self.artifact_reject_check.toggled.connect(self._on_artifact_rejection_toggled)
+        row2.addWidget(self.artifact_reject_check)
+
         row2.addWidget(QLabel("网格通道："))
         self.grid_size_combo = QComboBox()
         self.grid_size_combo.addItem("16 通道", 16)
@@ -359,6 +367,7 @@ class MainWindow(QMainWindow):
         self.fps_label = QLabel("UI 刷新: 0.0 FPS")
         self.latency_label = QLabel("分选延迟: 0.00 ms")
         self.dropped_label = QLabel("丢帧数: 0")
+        self.artifact_label = QLabel("伪迹抑制: 0")
         self.active_ch_label = QLabel(f"激活通道: {self._grid_size} / 1024")
         self.calib_status_label = QLabel("校准状态: 未校准")
 
@@ -366,6 +375,7 @@ class MainWindow(QMainWindow):
             self.fps_label,
             self.latency_label,
             self.dropped_label,
+            self.artifact_label,
             self.active_ch_label,
             self.calib_status_label,
         ):
@@ -800,6 +810,14 @@ class MainWindow(QMainWindow):
                 self._state, self._state.get_firing_rates()
             )
 
+    def _on_artifact_rejection_toggled(self, checked: bool) -> None:
+        self._worker.set_artifact_rejection(bool(checked))
+        self.heatmap_panel.set_filter_hint(
+            "已开启同步伪迹抑制（±0.3 ms / ≥50% 通道）"
+            if checked
+            else "已关闭同步伪迹抑制"
+        )
+
     def _on_grid_size_changed(self) -> None:
         new_size = int(self.grid_size_combo.currentData() or 16)
         self._grid_size = new_size
@@ -959,6 +977,7 @@ class MainWindow(QMainWindow):
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
         self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms")
         self.dropped_label.setText(f"丢帧数: {status.dropped_count}")
+        self.artifact_label.setText(f"伪迹抑制: {status.suppressed_artifact_count}")
         self.active_ch_label.setText(
             f"激活通道: {status.active_channel_count} / {status.total_channels}"
         )

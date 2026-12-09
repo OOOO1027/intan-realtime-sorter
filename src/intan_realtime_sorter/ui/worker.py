@@ -46,9 +46,11 @@ class AcquisitionWorker:
         self._auto_threshold_blocks: list[WaveformBlock] = []
         self._auto_threshold_start_t: float | None = None
         self._auto_threshold_done = False
+        self._reject_coincident_artifacts = True
 
         self._sorter: BaseSpikeSorter = self._make_sorter(sorter_name, self._max_clusters)
         self._sorter.configure(sample_rate_hz=state.sample_rate_hz, thresholds_uv=-50.0)
+        self._apply_artifact_rejection_locked(self._sorter)
         self._state.set_sorter_info(
             self._sorter.name,
             self._sorter.display_name or self._sorter.name,
@@ -62,6 +64,19 @@ class AcquisitionWorker:
         self._calib_duration_s: float = 2.5
         self._calib_min_blocks: int = 16
         self._calib_blocks: list[WaveformBlock] = []
+
+    def set_artifact_rejection(self, enabled: bool) -> None:
+        """开/关跨通道同步伪迹抑制。"""
+        flag = bool(enabled)
+        with self._control_lock:
+            self._reject_coincident_artifacts = flag
+            with self._sorter_lock:
+                self._apply_artifact_rejection_locked(self._sorter)
+
+    def _apply_artifact_rejection_locked(self, sorter: BaseSpikeSorter) -> None:
+        setter = getattr(sorter, "set_coincident_artifact_rejection", None)
+        if callable(setter):
+            setter(self._reject_coincident_artifacts)
 
     @staticmethod
     def _make_sorter(sorter_name: str, max_units: int) -> BaseSpikeSorter:
@@ -275,6 +290,7 @@ class AcquisitionWorker:
                 for ch in active:
                     new_sorter.set_channel_threshold(ch, thr)
                 self._sorter = new_sorter
+                self._apply_artifact_rejection_locked(new_sorter)
 
             self._state.clear_sorting_state()
             self._state.set_sorter_info(
@@ -488,6 +504,8 @@ class AcquisitionWorker:
             if collected_snippets:
                 self._state.record_snippets(collected_snippets)
             self._state.update_metrics(latency_ms, source.get_dropped_count())
+            suppressed = int(getattr(self._sorter, "suppressed_artifact_count", 0))
+            self._state.set_suppressed_artifact_count(suppressed)
 
     def _maybe_apply_auto_threshold(
         self, blocks: Sequence[WaveformBlock], source: BaseDataSource
