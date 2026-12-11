@@ -184,7 +184,7 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.snap_scroll.setStyleSheet(
             f"QScrollArea {{ background-color: {BG_PLOT}; border: 1px solid {BORDER_COLOR};"
-            " border-radius: 4px; }}"
+            " border-radius: 4px; }"
         )
         self.snap_container = QWidget()
         self._snap_layout = QGridLayout(self.snap_container)
