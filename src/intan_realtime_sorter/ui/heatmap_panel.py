@@ -1,14 +1,15 @@
-"""左侧多通道全局活跃度热图（自适应 32–1024 通道）与跨区智能搜索/筛选面板。"""
+"""左侧多通道全局活跃度总览（32–1024 通道，每格一个通道并标注通道号）。"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
 import numpy as np
-import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,7 +32,7 @@ from .theme import (
 
 
 def compute_heatmap_grid_dims(num_channels: int) -> tuple[int, int]:
-    """根据实际通道总数计算自适应热图网格的 (列数, 行数)。"""
+    """根据实际通道总数计算自适应总览网格的 (列数, 行数)。"""
     n = max(1, int(num_channels))
     if n <= 16:
         cols = 4
@@ -45,11 +46,143 @@ def compute_heatmap_grid_dims(num_channels: int) -> tuple[int, int]:
     return cols, rows
 
 
+class _ChannelBlockCanvas(QWidget):
+    """每格一个通道的活跃度方块：颜色表示发放率，格内标注通道号与单元数。"""
+
+    channelClicked = Signal(int, bool)
+    channelHovered = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setMinimumHeight(220)
+        self._cols, self._rows = 8, 4
+        self._num_channels = 32
+        self._rates = np.zeros(32, dtype=np.float32)
+        self._active: set[int] = set()
+        self._unit_counts: dict[int, int] = {}
+        self._lut = build_heatmap_lut()
+        self._hover = -1
+        self._max_rate = 10.0
+
+    def configure_grid(self, num_channels: int, cols: int, rows: int) -> None:
+        self._num_channels = max(1, int(num_channels))
+        self._cols = max(1, int(cols))
+        self._rows = max(1, int(rows))
+        self.update()
+
+    def set_data(
+        self,
+        rates: np.ndarray,
+        active: Sequence[int],
+        unit_counts: Mapping[int, int] | None,
+    ) -> None:
+        self._rates = np.asarray(rates, dtype=np.float32)
+        self._active = {int(ch) for ch in active}
+        if unit_counts is not None:
+            self._unit_counts = {int(k): int(v) for k, v in unit_counts.items()}
+        self._max_rate = max(10.0, float(self._rates.max()) if self._rates.size else 10.0)
+        self.update()
+
+    def set_hover(self, channel: int) -> None:
+        if channel != self._hover:
+            self._hover = int(channel)
+            self.update()
+
+    def _cell_rect(self, channel: int) -> QRectF:
+        col = channel % self._cols
+        row = channel // self._cols
+        w = self.width() / self._cols
+        h = self.height() / self._rows
+        return QRectF(col * w + 1.5, row * h + 1.5, max(1.0, w - 3.0), max(1.0, h - 3.0))
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.fillRect(self.rect(), QColor(BG_INPUT))
+
+        w = self.width() / self._cols
+        h = self.height() / self._rows
+        draw_numbers = self._cols <= 16 and w >= 22.0 and h >= 18.0
+        draw_badges = self._cols <= 16 and w >= 28.0 and h >= 22.0
+        number_font = QFont("Consolas", max(8, min(14, int(min(w, h) * 0.34))))
+        badge_font = QFont("Consolas", max(7, min(11, int(min(w, h) * 0.22))))
+
+        for ch in range(self._num_channels):
+            rect = self._cell_rect(ch)
+            rate = float(self._rates[ch]) if ch < self._rates.size else 0.0
+            ratio = min(1.0, max(0.0, rate / max(self._max_rate, 1e-6)))
+            color = self._lut[int(ratio * 255.0)]
+            fill = QColor(int(color[0]), int(color[1]), int(color[2]))
+            brightness = 0.299 * fill.red() + 0.587 * fill.green() + 0.114 * fill.blue()
+
+            painter.fillRect(rect, fill)
+            if ch in self._active:
+                painter.setPen(QPen(QColor(ACCENT_PRIMARY), 2.0))
+            elif ch == self._hover:
+                painter.setPen(QPen(QColor("#F8FAFC"), 1.4))
+            else:
+                painter.setPen(QPen(QColor(BORDER_COLOR), 1.0))
+            painter.drawRect(rect)
+
+            if draw_numbers:
+                painter.setFont(number_font)
+                painter.setPen(QColor("#0B0F17") if brightness > 140 else QColor("#CBD5E1"))
+                number = str(ch)
+                fm = painter.fontMetrics()
+                tw = fm.horizontalAdvance(number)
+                painter.drawText(
+                    int(rect.center().x() - tw / 2),
+                    int(rect.center().y() + fm.ascent() / 2 - 1),
+                    number,
+                )
+
+            units = self._unit_counts.get(ch, 0)
+            if units > 0 and draw_badges:
+                painter.setFont(badge_font)
+                painter.setPen(QColor("#0B0F17") if brightness > 140 else QColor("#F8FAFC"))
+                badge = f"U{units}"
+                bw = painter.fontMetrics().horizontalAdvance(badge)
+                painter.drawText(
+                    int(rect.right() - bw - 3),
+                    int(rect.bottom() - 3),
+                    badge,
+                )
+
+        painter.end()
+
+    def _channel_at(self, pos) -> int | None:
+        fw = self.width() / self._cols
+        fh = self.height() / self._rows
+        col = int(pos.x() // fw)
+        row = int(pos.y() // fh)
+        if col < 0 or col >= self._cols or row < 0 or row >= self._rows:
+            return None
+        ch = row * self._cols + col
+        return ch if 0 <= ch < self._num_channels else None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        ch = self._channel_at(event.position())
+        if ch is None:
+            return
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self.channelClicked.emit(ch, shift)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        ch = self._channel_at(event.position())
+        if ch is not None:
+            self.channelHovered.emit(ch)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.channelHovered.emit(-1)
+
+
 class HeatmapOverviewPanel(QFrame):
-    """全局实时发放率热图（自适应通道数）与智能通道筛选栏。"""
+    """全局实时发放率总览（每格一个通道）与智能通道筛选栏。"""
 
     channelsSelected = Signal(list)
-    channelClicked = Signal(int)
     topNRequested = Signal(int)
     sortedOnlyRequested = Signal()
     resetChannelsRequested = Signal()
@@ -65,9 +198,6 @@ class HeatmapOverviewPanel(QFrame):
         self._active_channels: list[int] = list(range(16))
         self._last_rates = np.zeros(1024, dtype=np.float32)
         self._last_unit_counts: dict[int, int] = {}
-        self._last_active_tuple: tuple[int, ...] = ()
-        self._last_max_rate: float = 10.0
-        self._port_sep_lines: list[pg.InfiniteLine] = []
 
         self._setup_ui()
 
@@ -77,7 +207,7 @@ class HeatmapOverviewPanel(QFrame):
         layout.setSpacing(6)
 
         header_row = QHBoxLayout()
-        self._title_label = QLabel("1024 通道全局总览 (Port A–H / 32×32)")
+        self._title_label = QLabel("1024 通道总览（32×32）")
         self._title_label.setStyleSheet("font-size: 13px; font-weight: 600;")
         self._summary_label = QLabel("激活: 16 通道")
         self._summary_label.setObjectName("MutedLabel")
@@ -86,51 +216,19 @@ class HeatmapOverviewPanel(QFrame):
         header_row.addWidget(self._summary_label)
         layout.addLayout(header_row)
 
-        # pyqtgraph 热图画布
-        self._graphics = pg.GraphicsLayoutWidget()
-        self._graphics.setBackground(BG_INPUT)
-        self._plot = self._graphics.addPlot()
-        self._plot.setAspectLocked(False)
-        self._plot.invertY(True)
-        self._plot.setMouseEnabled(x=False, y=False)
-        self._plot.vb.disableAutoRange()
-        self._plot.hideButtons()
-        self._plot.setMenuEnabled(False)
+        self._canvas = _ChannelBlockCanvas()
+        self._canvas.channelClicked.connect(self._on_channel_clicked)
+        self._canvas.channelHovered.connect(self._on_channel_hovered)
+        layout.addWidget(self._canvas, stretch=1)
 
-        self._plot.getAxis("left").setWidth(52)
-        self._plot.getAxis("left").setPen(pg.mkPen(BORDER_COLOR))
-        self._plot.getAxis("bottom").setPen(pg.mkPen(BORDER_COLOR))
-
-        self._image_item = pg.ImageItem(axisOrder="row-major")
-        self._image_item.setLookupTable(build_heatmap_lut())
-        self._image_item.setLevels([0.0, 10.0])
-        self._plot.addItem(self._image_item)
-
-        self._active_scatter = pg.ScatterPlotItem(
-            size=9,
-            symbol="s",
-            pen=pg.mkPen(ACCENT_PRIMARY, width=1.6),
-            brush=pg.mkBrush(0, 0, 0, 0),
-        )
-        self._active_scatter.setZValue(10)
-        self._plot.addItem(self._active_scatter)
-
-        self._rebuild_grid_axes()
-
-        self._plot.scene().sigMouseClicked.connect(self._on_scene_clicked)
-        self._plot.scene().sigMouseMoved.connect(self._on_mouse_moved)
-
-        layout.addWidget(self._graphics, stretch=1)
-
-        self._hover_label = QLabel("悬停通道：—（点击热图区块切换观察通道，Shift+点击单选增减）")
+        self._hover_label = QLabel("悬停：—（点击方块切换通道，Shift+点击增减）")
         self._hover_label.setObjectName("MutedLabel")
         layout.addWidget(self._hover_label)
 
-        # 搜索与智能筛选栏
         search_row = QHBoxLayout()
         search_row.setSpacing(6)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("输入通道号或名称，如 0, 5, 17, 31 或 A-005, A-017")
+        self.search_input.setPlaceholderText("通道号/名称，如 0,5,17")
         self.search_input.returnPressed.connect(self.apply_search_query)
         self.apply_search_btn = QPushButton("筛选")
         self.apply_search_btn.setObjectName("PrimaryButton")
@@ -139,77 +237,34 @@ class HeatmapOverviewPanel(QFrame):
         search_row.addWidget(self.apply_search_btn)
         layout.addLayout(search_row)
 
-        quick_row = QHBoxLayout()
-        quick_row.setSpacing(6)
-        self.top16_btn = QPushButton("Top 16")
+        quick_grid = QGridLayout()
+        quick_grid.setSpacing(6)
+        self.top16_btn = QPushButton("Top16")
         self.top16_btn.clicked.connect(lambda: self.topNRequested.emit(16))
-        self.top32_btn = QPushButton("Top 32")
+        self.top32_btn = QPushButton("Top32")
         self.top32_btn.clicked.connect(lambda: self.topNRequested.emit(32))
-        self.sorted_only_btn = QPushButton("仅看已分选")
+        self.sorted_only_btn = QPushButton("已分选")
         self.sorted_only_btn.clicked.connect(self.sortedOnlyRequested.emit)
         self.reset_btn = QPushButton("重置")
         self.reset_btn.clicked.connect(self.resetChannelsRequested.emit)
-        quick_row.addWidget(self.top16_btn)
-        quick_row.addWidget(self.top32_btn)
-        quick_row.addWidget(self.sorted_only_btn)
-        quick_row.addWidget(self.reset_btn)
-        layout.addLayout(quick_row)
+        quick_grid.addWidget(self.top16_btn, 0, 0)
+        quick_grid.addWidget(self.top32_btn, 0, 1)
+        quick_grid.addWidget(self.sorted_only_btn, 1, 0)
+        quick_grid.addWidget(self.reset_btn, 1, 1)
+        layout.addLayout(quick_grid)
 
         self.filter_hint_label = QLabel("当前：默认前 16 通道（0–15）")
         self.filter_hint_label.setWordWrap(True)
         self.filter_hint_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         layout.addWidget(self.filter_hint_label)
 
+    # ------------------------------------------------------------------
     def _rebuild_grid_axes(self) -> None:
-        self._plot.vb.setRange(
-            xRange=(0.0, float(self._cols)),
-            yRange=(0.0, float(self._rows)),
-            padding=0.02,
-            disableAutoRange=True,
-        )
-        self._last_active_tuple = ()
-        self._last_max_rate = 10.0
-
-        for line in self._port_sep_lines:
-            self._plot.removeItem(line)
-        self._port_sep_lines.clear()
-
-        if self._num_channels > 128 and 128 % self._cols == 0:
-            rows_per_port = 128 // self._cols
-            n_ports = max(1, (self._num_channels + 127) // 128)
-            y_ticks = [
-                (rows_per_port * 0.5 + i * rows_per_port, f"Port {chr(65 + i)}")
-                for i in range(n_ports)
-            ]
-            for row_sep in range(rows_per_port, self._rows, rows_per_port):
-                sep = pg.InfiniteLine(
-                    pos=row_sep,
-                    angle=0,
-                    pen=pg.mkPen("#3B475A", width=1, style=Qt.PenStyle.DashLine),
-                )
-                self._plot.addItem(sep)
-                self._port_sep_lines.append(sep)
-            port_range = f"Port A–{chr(65 + n_ports - 1)} / "
-        else:
-            y_ticks = [(r + 0.5, f"Ch {r * self._cols}") for r in range(self._rows)]
-            port_range = ""
-
-        step = max(1, self._cols // 4)
-        x_ticks = [(c, str(c)) for c in range(0, self._cols, step)]
-        if (self._cols - 1) not in [c for c, _ in x_ticks]:
-            x_ticks.append((self._cols - 1, str(self._cols - 1)))
-
-        self._plot.getAxis("left").setTicks([y_ticks])
-        self._plot.getAxis("bottom").setTicks([x_ticks])
+        self._canvas.configure_grid(self._num_channels, self._cols, self._rows)
         self._title_label.setText(
-            f"{self._num_channels} 通道全局总览 ({port_range}{self._cols}×{self._rows})"
+            f"{self._num_channels} 通道总览（{self._cols}×{self._rows}）"
         )
-
-        marker_size = 18 if self._cols <= 8 else (13 if self._cols <= 16 else 9)
-        self._active_scatter.setSize(marker_size)
-        self._image_item.setImage(
-            np.zeros((self._rows, self._cols), dtype=np.float32), autoLevels=False
-        )
+        self._title_label.setToolTip("每格 1 个通道，格内数字为通道号")
 
     def set_channels_metadata(self, channels: Sequence[ChannelConfig]) -> None:
         self._channels = list(channels)
@@ -217,7 +272,7 @@ class HeatmapOverviewPanel(QFrame):
         self._cols, self._rows = compute_heatmap_grid_dims(self._num_channels)
         self._rebuild_grid_axes()
         self.search_input.setPlaceholderText(
-            f"输入通道号或名称（0–{self._num_channels - 1}），如 0, 5, 17"
+            f"通道号/名称（0–{self._num_channels - 1}），如 0,5,17"
         )
 
     def set_grid_size(self, grid_size: int) -> None:
@@ -267,85 +322,47 @@ class HeatmapOverviewPanel(QFrame):
         self._active_channels = [int(ch) for ch in active_channels]
         if unit_counts is not None:
             self._last_unit_counts = dict(unit_counts)
+        self._canvas.set_data(rates_hz, self._active_channels, self._last_unit_counts)
+        self._summary_label.setText(f"激活: {len(self._active_channels)} 通道")
 
-        grid = np.zeros(self._rows * self._cols, dtype=np.float32)
-        n_copy = min(rates_hz.size, grid.size)
-        if n_copy > 0:
-            grid[:n_copy] = rates_hz[:n_copy]
-        mat = grid.reshape(self._rows, self._cols)
-
-        max_rate = max(10.0, float(np.max(mat)) if mat.size else 10.0)
-        self._image_item.setImage(mat, autoLevels=False)
-        if abs(max_rate - self._last_max_rate) > 1e-3:
-            self._image_item.setLevels([0.0, max_rate])
-            self._last_max_rate = max_rate
-
-        active_tuple = tuple(self._active_channels)
-        if active_tuple != self._last_active_tuple:
-            self._last_active_tuple = active_tuple
-            if self._active_channels:
-                xs = np.asarray(
-                    [ch % self._cols + 0.5 for ch in self._active_channels], dtype=np.float32
-                )
-                ys = np.asarray(
-                    [ch // self._cols + 0.5 for ch in self._active_channels], dtype=np.float32
-                )
-                self._active_scatter.setData(x=xs, y=ys)
-            else:
-                self._active_scatter.setData(x=[], y=[])
-            self._summary_label.setText(f"激活: {len(self._active_channels)} 通道")
-
-    def _channel_from_scene_pos(self, scene_pos) -> int | None:
-        if not self._plot.sceneBoundingRect().contains(scene_pos):
-            return None
-        view_pos = self._plot.vb.mapSceneToView(scene_pos)
-        col = int(np.floor(view_pos.x()))
-        row = int(np.floor(view_pos.y()))
-        if col < 0 or col >= self._cols or row < 0 or row >= self._rows:
-            return None
-        ch = row * self._cols + col
-        if 0 <= ch < self._num_channels:
-            return ch
-        return None
-
-    def _on_scene_clicked(self, event) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
-            return
-        ch = self._channel_from_scene_pos(event.scenePos())
-        if ch is None:
-            return
-
-        modifiers = event.modifiers()
-        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+    def _on_channel_clicked(self, channel: int, shift: bool) -> None:
+        if shift:
+            # Shift+点击：只选当前通道。
+            selected = [channel]
+        else:
+            # 普通点击：在当前选择上增减；满 32 时自动替换最旧的一个。
             current = list(self._active_channels)
-            if ch in current and len(current) > 1:
-                current.remove(ch)
-            elif ch not in current:
-                current.append(ch)
+            if channel in current and len(current) > 1:
+                current.remove(channel)
+            elif channel not in current:
+                current.append(channel)
                 current = current[-self._grid_size :]
             selected = current
+
+        if len(selected) == 1:
+            hint = f"已选通道 {selected[0]}（Shift+点击可单选其他通道）"
         else:
-            start = (ch // self._grid_size) * self._grid_size
-            end = min(self._num_channels, start + self._grid_size)
-            start = max(0, end - self._grid_size)
-            selected = list(range(start, end))
-
-        self.set_filter_hint(
-            f"已选热图区块：{selected[0]}–{selected[-1]}（共 {len(selected)} 通道）"
-        )
+            hint = (
+                f"已选热图方块：{selected[0]}–{selected[-1]}"
+                f"（共 {len(selected)} 通道）"
+            )
+        self.set_filter_hint(hint)
         self.channelsSelected.emit(selected)
-        if ch in selected:
-            self.channelClicked.emit(ch)
 
-    def _on_mouse_moved(self, scene_pos) -> None:
-        ch = self._channel_from_scene_pos(scene_pos)
-        if ch is None:
+    def _on_channel_hovered(self, channel: int) -> None:
+        self._canvas.set_hover(channel)
+        if channel < 0:
+            self._hover_label.setText(
+                "悬停通道：—（点击增减，Shift+点击单选，Top16/Top32 批量选择）"
+            )
             return
         name = (
-            self._channels[ch].native_name
-            if 0 <= ch < len(self._channels)
-            else f"Ch-{ch:03d}"
+            self._channels[channel].native_name
+            if 0 <= channel < len(self._channels)
+            else f"Ch-{channel:03d}"
         )
-        rate = float(self._last_rates[ch]) if 0 <= ch < self._last_rates.size else 0.0
-        units = self._last_unit_counts.get(ch, 0)
-        self._hover_label.setText(f"悬停：{name} (Ch {ch}) | 发放率 {rate:.1f} Hz | 单元 {units}")
+        rate = float(self._last_rates[channel]) if 0 <= channel < self._last_rates.size else 0.0
+        units = self._last_unit_counts.get(channel, 0)
+        self._hover_label.setText(
+            f"悬停：{name} (Ch {channel}) | 发放率 {rate:.1f} Hz | 单元 {units}"
+        )

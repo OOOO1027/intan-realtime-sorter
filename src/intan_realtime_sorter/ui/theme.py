@@ -160,7 +160,7 @@ def build_dark_stylesheet() -> str:
     QPushButton#CalibrateButton:hover {{
         background-color: #875610;
     }}
-    QComboBox, QLineEdit, QDoubleSpinBox {{
+    QComboBox, QLineEdit, QDoubleSpinBox, QSpinBox {{
         background-color: {BG_INPUT};
         color: {TEXT_PRIMARY};
         border: 1px solid {BORDER_COLOR};
@@ -168,7 +168,7 @@ def build_dark_stylesheet() -> str:
         padding: 3px 8px;
         min-height: 22px;
     }}
-    QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus {{
+    QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus {{
         border-color: {ACCENT_PRIMARY};
     }}
     QComboBox QAbstractItemView {{
@@ -193,6 +193,62 @@ def build_dark_stylesheet() -> str:
         border: none;
         background-color: {BG_DARK};
     }}
+    QScrollBar:vertical {{
+        background: {BG_DARK};
+        width: 11px;
+        margin: 2px 1px 2px 1px;
+        border: none;
+    }}
+    QScrollBar::handle:vertical {{
+        background: #334155;
+        min-height: 32px;
+        border-radius: 5px;
+        margin: 2px 2px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: {ACCENT_PRIMARY};
+    }}
+    QScrollBar::handle:vertical:pressed {{
+        background: #7DD3FC;
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0px;
+        background: transparent;
+        border: none;
+    }}
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+        background: transparent;
+    }}
+    QScrollBar:horizontal {{
+        background: {BG_DARK};
+        height: 11px;
+        margin: 1px 2px 1px 2px;
+        border: none;
+    }}
+    QScrollBar::handle:horizontal {{
+        background: #334155;
+        min-width: 32px;
+        border-radius: 5px;
+        margin: 2px 2px;
+    }}
+    QScrollBar::handle:horizontal:hover {{
+        background: {ACCENT_PRIMARY};
+    }}
+    QScrollBar::handle:horizontal:pressed {{
+        background: #7DD3FC;
+    }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+        width: 0px;
+        background: transparent;
+        border: none;
+    }}
+    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+        background: transparent;
+    }}
+    QAbstractScrollArea::corner {{
+        background: {BG_DARK};
+        border: none;
+    }}
     QStatusBar {{
         background-color: {BG_PANEL};
         color: {TEXT_PRIMARY};
@@ -205,3 +261,7 @@ def build_dark_stylesheet() -> str:
         background-color: {BORDER_COLOR};
     }}
     """
+
+
+# 兼容旧调用名
+build_light_stylesheet = build_dark_stylesheet

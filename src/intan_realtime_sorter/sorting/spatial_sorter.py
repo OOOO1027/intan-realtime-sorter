@@ -7,10 +7,10 @@ from collections.abc import Sequence
 
 import numpy as np
 from sklearn.decomposition import PCA
-from sklearn.mixture import GaussianMixture
 
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
+from .clustering import select_cluster_labels
 from .online_sorter import (
     _StreamingBlockDetector,
     compute_isi_violation_rate,
@@ -31,6 +31,8 @@ class _SpatialGroupModel:
         sample_rate_hz: float = 30000.0,
         rejection_sigma: float = 4.0,
         min_rejection_distance: float = 18.0,
+        cluster_method: str = "gmm",
+        algorithm_name: str = "spatial_pca_gmm",
     ) -> None:
         self.group_id = group_id
         self.group_channels = sorted(group_channels)
@@ -38,6 +40,8 @@ class _SpatialGroupModel:
         self.sample_rate_hz = sample_rate_hz
         self.rejection_sigma = float(rejection_sigma)
         self.min_rejection_distance = float(min_rejection_distance)
+        self.cluster_method = cluster_method
+        self.algorithm_name = algorithm_name
 
         self._pca_mean: np.ndarray | None = None
         self._pca_components_T: np.ndarray | None = None
@@ -78,37 +82,15 @@ class _SpatialGroupModel:
         projected64 = pca.fit_transform(spatial_vectors).astype(np.float64)
         projected = projected64.astype(np.float32)
 
-        min_cluster_size = max(5, int(0.08 * n_samples))
-        max_k = min(max_units, max(1, n_samples // max(6, min_cluster_size)))
-        best_gmm: GaussianMixture | None = None
-        best_bic = float("inf")
-        for k in range(1, max_k + 1):
-            gmm = GaussianMixture(
-                n_components=k,
-                covariance_type="full",
-                reg_covar=1e-2,
-                random_state=random_state,
-            )
-            try:
-                gmm.fit(projected64)
-                cand_labels = gmm.predict(projected64)
-                if k > 1:
-                    _, counts = np.unique(cand_labels, return_counts=True)
-                    if int(np.min(counts)) < min_cluster_size:
-                        continue
-                bic = float(gmm.bic(projected64))
-            except ValueError:
-                continue
-            if bic < best_bic:
-                best_bic = bic
-                best_gmm = gmm
-
-        if best_gmm is None:
-            labels = np.zeros(n_samples, dtype=np.int32)
-        else:
-            labels = best_gmm.predict(projected64)
-
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
+        labels = select_cluster_labels(
+            self.cluster_method,
+            projected64,
+            waveforms,
+            max_units=max_units,
+            random_state=random_state,
+        )
+
         all_ts = np.asarray([s.timestamp for s in snippets], dtype=np.int64)
         winner_chs = np.asarray([s.channel_index for s in snippets], dtype=np.int32)
 
@@ -181,7 +163,8 @@ class _SpatialGroupModel:
                     max_distance=max_dist,
                     firing_rate_hz=float(np.sum(mask)) / duration_s,
                     extra={
-                        "algorithm": "spatial_pca_gmm",
+                        "algorithm": self.algorithm_name,
+                        "cluster_method": self.cluster_method,
                         "group_id": self.group_id,
                         "group_channels": list(self.group_channels),
                         "n_calib_spikes": int(np.sum(mask)),
@@ -258,16 +241,18 @@ class _SpatialGroupModel:
 
 @register_sorter
 class SpatialMultiChannelSorter(BaseSpikeSorter):
-    """基于 ProbeGeometry 的多通道局部联合聚类分选器（支持跨通道同步去重）。"""
+    """基于 ProbeGeometry（无几何时按连续 4 通道）的多通道局部联合聚类分选器。"""
 
     name = "spatial_pca_gmm"
-    display_name = "多通道空间联合分选 (ProbeGeometry + PCA/GMM)"
+    display_name = "PCA + GMM"
     supports_multichannel = True
 
     def __init__(
         self,
         n_components: int = 3,
         max_units_per_group: int = 6,
+        max_units: int | None = None,
+        cluster_method: str = "gmm",
         min_calib_spikes: int = 12,
         spatial_radius_um: float = 75.0,
         max_group_size: int = 4,
@@ -287,8 +272,11 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
     ) -> None:
         if auto_threshold_mode not in ("manual", "mad", "rms"):
             raise ValueError(f"不支持的 auto_threshold_mode：{auto_threshold_mode!r}")
+        self._cluster_method = cluster_method
         self._n_components = int(n_components)
-        self._max_units_per_group = int(max_units_per_group)
+        self._max_units_per_group = int(
+            max_units if max_units is not None else max_units_per_group
+        )
         self._min_calib_spikes = int(min_calib_spikes)
         self._spatial_radius_um = float(spatial_radius_um)
         self._max_group_size = max(1, int(max_group_size))
@@ -522,6 +510,8 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
                 sample_rate_hz=self._sample_rate_hz,
                 rejection_sigma=self._rejection_sigma,
                 min_rejection_distance=self._min_rejection_distance,
+                cluster_method=self._cluster_method,
+                algorithm_name=self.name,
             )
             tpls = model.fit(
                 snips,
@@ -563,3 +553,29 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
     def reset(self) -> None:
         self._models.clear()
         self._detector.reset()
+
+
+@register_sorter
+class PCAKMeansSpatialSorter(SpatialMultiChannelSorter):
+    """多通道联合 PCA + K-means 分选（K 在 1…最大聚类数之间自动选择）。"""
+
+    name = "pca_kmeans_multichannel"
+    display_name = "PCA + K-means"
+    supports_multichannel = True
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("cluster_method", "kmeans")
+        super().__init__(**kwargs)
+
+
+@register_sorter
+class PCABayesSpatialSorter(SpatialMultiChannelSorter):
+    """多通道联合 PCA + 贝叶斯 EM（变分贝叶斯 GMM）分选。"""
+
+    name = "pca_bayes_multichannel"
+    display_name = "PCA + Bayesian EM"
+    supports_multichannel = True
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("cluster_method", "bayes")
+        super().__init__(**kwargs)
