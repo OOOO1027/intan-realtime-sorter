@@ -25,7 +25,21 @@ jobs:
 
       - name: Build standalone executable with PyInstaller
         run: |
-          uv run pyinstaller --noconfirm --windowed --onedir --name IntanRealtimeSorter src/intan_realtime_sorter/app.py
+          uv run pyinstaller --noconfirm --onedir --name IntanRealtimeSorter `
+            --collect-submodules intan_realtime_sorter `
+            --collect-all pyqtgraph `
+            --hidden-import sklearn.utils._typedefs `
+            --hidden-import sklearn.neighbors._partition_nodes `
+            scripts/pyinstaller_entry.py
+
+      - name: Smoke test Windows executable
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          .\dist\IntanRealtimeSorter\IntanRealtimeSorter.exe --list-sorters
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\IntanRealtimeSorter\IntanRealtimeSorter.exe --mock --seconds 0.8 --channels 4 --sorter pca_gmm_online
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Create distributable zip archive
         shell: pwsh
