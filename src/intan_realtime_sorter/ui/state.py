@@ -7,7 +7,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -133,9 +133,7 @@ def parse_channel_query_with_warnings(
         raise ValueError(f"无法识别的通道标识：{token}")
 
     if not selected:
-        raise ValueError(
-            f"所选通道全部超出当前范围 [0, {num_channels - 1}]：{', '.join(ignored)}"
-        )
+        raise ValueError(f"所选通道全部超出当前范围 [0, {num_channels - 1}]：{', '.join(ignored)}")
 
     if max_select is not None and max_select > 0:
         return selected[:max_select], ignored
@@ -329,6 +327,41 @@ class RasterSnapshot:
     window_start_s: float
     window_end_s: float
     version: int = 0
+    event_count: int = 0  # 筛选后、抽样前的窗口内缓存事件数
+    history_truncated: bool = False  # 环形缓存已覆盖窗口内的部分历史
+
+
+def _sample_raster_events(
+    by_row: dict[tuple[int, int], list[int]], total: int, limit: int
+) -> list[tuple[int, tuple[int, int]]]:
+    """按轨道保留首尾事件，其余名额按各轨道剩余事件数分配，避免周期抽样漏掉整行。"""
+    endpoints = sum(min(2, len(ts)) for ts in by_row.values())
+    if total <= limit or endpoints > limit:
+        points = sorted((ts, key) for key, times in by_row.items() for ts in times)
+        if total <= limit:
+            return points
+        # 预算不足以覆盖所有轨道首尾时，仍保证整个窗口均匀取点。
+        if limit == 1:
+            return points[-1:]
+        return [points[i] for i in np.linspace(0, total - 1, limit, dtype=int)]
+
+    remaining = limit - endpoints
+    available = total - endpoints
+    points = []
+    for key, times in by_row.items():
+        times.sort()
+        minimum = min(2, len(times))
+        extra = len(times) - minimum
+        quota = remaining * extra // available if available else 0
+        remaining -= quota
+        available -= extra
+        if quota == extra:
+            points.extend((ts, key) for ts in times)
+        else:
+            indices = np.linspace(0, len(times) - 1, minimum + quota, dtype=int)
+            points.extend((times[i], key) for i in indices)
+    points.sort()
+    return points
 
 
 @dataclass(slots=True)
@@ -358,6 +391,12 @@ class StatusSnapshot:
     last_batch_latency_ms: float = 0.0
     avg_batch_latency_ms: float = 0.0
     dropped_count: int = 0
+    dropped_events: int | None = None
+    stream_gaps: int = 0
+    layout_switches: int = 0
+    pending_waveform_blocks: int | None = None
+    peak_block_latency_ms: float = 0.0
+    fit_duration_ms: float = 0.0
     active_channel_count: int = 0
     total_channels: int = 1024
     calibrated_channel_count: int = 0
@@ -503,17 +542,46 @@ class UIStateStore:
         self._template_version: int = 0
         self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
-        self._latest_timestamp: int = 0
+        self._raster_discarded_through: int | None = None
+        self._latest_timestamp: int | None = None
+        self._timeline_start = 0
+        self._waveform_next_timestamp: int | None = None
         self._focused_channel: int = self._active_channels[0] if self._active_channels else 0
         self._trace_maxlen: int = 30000
         self._trace_chunks: deque[np.ndarray] = deque()
         self._trace_total_samples: int = 0
         self._trace_version: int = 0
+        self._trace_next_timestamp: int | None = None
         self._latency_window: deque[float] = deque(maxlen=30)
         self._status = StatusSnapshot(
             active_channel_count=len(self._active_channels),
             total_channels=num_channels,
         )
+
+    def reset_session(self) -> None:
+        """保留用户选项，丢弃上一个数据源的所有样本、时间轴和计数。"""
+        with self._lock:
+            self._rate_tracker.clear()
+            self._channel_buffers.clear()
+            self._templates_by_channel.clear()
+            self._template_version += 1
+            self._raster_events.clear()
+            self._raster_discarded_through = None
+            self._raster_version += 1
+            self._latest_timestamp = None
+            self._timeline_start = 0
+            self._waveform_next_timestamp = None
+            self._trace_chunks.clear()
+            self._trace_total_samples = 0
+            self._trace_next_timestamp = None
+            self._trace_version += 1
+            self._latency_window.clear()
+            self._status = StatusSnapshot(
+                sorter_name=self._status.sorter_name,
+                sorter_display_name=self._status.sorter_display_name,
+                active_channel_count=len(self._active_channels),
+                total_channels=self._num_channels,
+            )
 
     def set_metadata(self, metadata: AcquisitionMetadata) -> None:
         with self._lock:
@@ -530,11 +598,10 @@ class UIStateStore:
                     )
                     for idx in range(metadata.num_channels)
                 ]
-            if self._rate_tracker.num_channels != metadata.num_channels:
-                self._rate_tracker = RollingRateTracker(num_channels=metadata.num_channels)
-            else:
-                self._rate_tracker.clear()
-            self._status.total_channels = metadata.num_channels
+            self._rate_tracker = RollingRateTracker(num_channels=metadata.num_channels)
+            active = [c for c in self._active_channels if 0 <= c < metadata.num_channels]
+            self.set_active_channels(active or list(range(min(16, metadata.num_channels))))
+            self.reset_session()
 
     @property
     def channels(self) -> list[ChannelConfig]:
@@ -554,15 +621,20 @@ class UIStateStore:
         with self._lock:
             self._active_channels = [int(ch) for ch in channel_indices]
             self._status.active_channel_count = len(self._active_channels)
+            if self._active_channels and self._focused_channel not in self._active_channels:
+                self.set_focused_channel(self._active_channels[0])
 
-    def record_spike_events(
-        self, events: Sequence[SpikeEvent], now_s: float | None = None
-    ) -> None:
+    def record_spike_events(self, events: Sequence[SpikeEvent], now_s: float | None = None) -> None:
         with self._lock:
             self._rate_tracker.add_events(events, now_s=now_s)
+            previous_ts = self._latest_timestamp
             for ev in events:
-                if ev.timestamp > self._latest_timestamp:
+                if ev.timestamp < self._timeline_start:
+                    self._timeline_start = ev.timestamp
+                if self._latest_timestamp is None or ev.timestamp > self._latest_timestamp:
                     self._latest_timestamp = ev.timestamp
+            if self._latest_timestamp != previous_ts:
+                self._raster_version += 1
 
     def record_snippets(self, snippets: Sequence[SpikeSnippet]) -> None:
         if not snippets:
@@ -574,8 +646,16 @@ class UIStateStore:
                     buf = ChannelSnippetBuffer()
                     self._channel_buffers[snip.channel_index] = buf
                 buf.append(snip)
+                if len(self._raster_events) == self._raster_events.maxlen:
+                    dropped = self._raster_events[0][0]
+                    if (
+                        self._raster_discarded_through is None
+                        or dropped > self._raster_discarded_through
+                    ):
+                        self._raster_discarded_through = dropped
                 self._raster_events.append((snip.timestamp, snip.channel_index, snip.unit_id))
-                if snip.timestamp > self._latest_timestamp:
+                self._timeline_start = min(self._timeline_start, snip.timestamp)
+                if self._latest_timestamp is None or snip.timestamp > self._latest_timestamp:
                     self._latest_timestamp = snip.timestamp
             self._raster_version += 1
 
@@ -612,7 +692,9 @@ class UIStateStore:
             self._status.calibrated_channel_count = 0
             self._status.total_unit_count = 0
 
-    def update_metrics(self, batch_latency_ms: float | None, dropped_count: int) -> None:
+    def update_metrics(
+        self, batch_latency_ms: float | None, dropped_count: int, dropped_events: int | None = None
+    ) -> None:
         with self._lock:
             if batch_latency_ms is not None:
                 self._latency_window.append(float(batch_latency_ms))
@@ -620,13 +702,26 @@ class UIStateStore:
                 self._status.avg_batch_latency_ms = float(
                     sum(self._latency_window) / len(self._latency_window)
                 )
+                self._status.peak_block_latency_ms = max(self._latency_window)
             self._status.dropped_count = int(dropped_count)
+            self._status.dropped_events = dropped_events
+
+    def set_stream_metrics(self, gaps: int, switches: int, pending_blocks: int | None) -> None:
+        with self._lock:
+            self._status.stream_gaps = gaps
+            self._status.layout_switches = switches
+            self._status.pending_waveform_blocks = pending_blocks
+
+    def set_fit_duration(self, duration_ms: float) -> None:
+        with self._lock:
+            self._status.fit_duration_ms = duration_ms
 
     def reset_latency_metrics(self) -> None:
         with self._lock:
             self._latency_window.clear()
             self._status.last_batch_latency_ms = 0.0
             self._status.avg_batch_latency_ms = 0.0
+            self._status.peak_block_latency_ms = 0.0
 
     @property
     def raster_version(self) -> int:
@@ -645,6 +740,7 @@ class UIStateStore:
                 self._focused_channel = ch
                 self._trace_chunks.clear()
                 self._trace_total_samples = 0
+                self._trace_next_timestamp = None
                 self._trace_version += 1
 
     def record_focused_trace(self, block: WaveformBlock) -> None:
@@ -655,19 +751,43 @@ class UIStateStore:
             return
         with self._lock:
             focused = self._focused_channel
-            appended = False
+            previous_ts = self._latest_timestamp
+            trace_changed = False
             for block in blocks:
+                end = int(block.timestamp_start) + block.samples_uv.shape[1]
+                self._timeline_start = min(self._timeline_start, int(block.timestamp_start))
+                if self._latest_timestamp is None or end - 1 > self._latest_timestamp:
+                    self._latest_timestamp = end - 1
+                if (
+                    self._waveform_next_timestamp is not None
+                    and block.timestamp_start != self._waveform_next_timestamp
+                ):
+                    # 实时 ISI 与散点只使用最近连续采样段；历史栅格仍可显示缺口两侧。
+                    for buf in self._channel_buffers.values():
+                        buf.detail_snippets.clear()
+                self._waveform_next_timestamp = end
                 matches = np.nonzero(block.channel_indices == focused)[0]
+                # 丢块、回跳或未订阅聚焦通道时，不把两段波形拼成连续记录。
+                if self._trace_next_timestamp is not None and (
+                    block.timestamp_start != self._trace_next_timestamp or not matches.size
+                ):
+                    self._trace_chunks.clear()
+                    self._trace_total_samples = 0
+                    self._trace_next_timestamp = None
+                    trace_changed = True
                 if matches.size == 0:
                     continue
                 row = block.samples_uv[int(matches[0])].astype(np.float32, copy=True)
                 self._trace_chunks.append(row)
                 self._trace_total_samples += int(row.shape[0])
-                appended = True
-            if appended:
+                self._trace_next_timestamp = end
+                trace_changed = True
+            # 无脉冲时也按波形时钟推动 Raster 窗口，避免旧事件一直滞留。
+            if self._latest_timestamp != previous_ts:
+                self._raster_version += 1
+            if trace_changed:
                 while (
-                    self._trace_total_samples > self._trace_maxlen
-                    and len(self._trace_chunks) > 1
+                    self._trace_total_samples > self._trace_maxlen and len(self._trace_chunks) > 1
                 ):
                     dropped = self._trace_chunks.popleft()
                     self._trace_total_samples -= int(dropped.shape[0])
@@ -677,9 +797,7 @@ class UIStateStore:
         with self._lock:
             ch = self._focused_channel
             ch_name = (
-                self._channels[ch].native_name
-                if 0 <= ch < len(self._channels)
-                else f"Ch-{ch:03d}"
+                self._channels[ch].native_name if 0 <= ch < len(self._channels) else f"Ch-{ch:03d}"
             )
             sr = max(1.0, self._sample_rate_hz)
             if not self._trace_chunks:
@@ -880,100 +998,55 @@ class UIStateStore:
         include_unsorted: bool = True,
         max_points: int = 2400,
     ) -> RasterSnapshot:
+        if max_points < 1:
+            raise ValueError("max_points 必须为正数")
+        active_set = set(int(ch) for ch in active_channels)
         with self._lock:
             sr = max(1.0, self._sample_rate_hz)
-            win_samples = int(round(window_seconds * sr))
-            end_ts = self._latest_timestamp
-            start_ts = max(0, end_ts - win_samples)
-            cutoff_ts = start_ts - (win_samples // 10)
-            active_set = set(int(ch) for ch in active_channels)
-
-            row_keys_set: set[tuple[int, int]] = set()
-            for ch in active_channels:
+            end_ts = self._latest_timestamp or 0
+            start_ts = max(self._timeline_start, end_ts - int(round(window_seconds * sr)))
+            version = self._raster_version
+            truncated = (
+                self._raster_discarded_through is not None
+                and self._raster_discarded_through >= start_ts
+            )
+            # 拷贝有界缓存中的元组引用，耗时的筛选与抽样在锁外执行。
+            history = tuple(self._raster_events)
+            row_keys: set[tuple[int, int]] = set()
+            for ch in active_set:
                 for tpl in self._templates_by_channel.get(ch, []):
-                    row_keys_set.add((ch, tpl.unit_id))
+                    row_keys.add((ch, tpl.unit_id))
                 buf = self._channel_buffers.get(ch)
                 if buf is not None:
-                    for uid in buf.observed_units:
-                        if uid > 0:
-                            row_keys_set.add((ch, uid))
+                    row_keys.update((ch, uid) for uid in buf.observed_units if uid > 0)
 
-            filtered_events: list[tuple[int, int, int]] = []
-            for ts, ch, uid in reversed(self._raster_events):
-                if ts < cutoff_ts:
-                    break
-                if ch not in active_set:
-                    continue
-                if ts < start_ts:
-                    continue
-                if uid == 0 and not include_unsorted:
-                    continue
-                filtered_events.append((ts, ch, uid))
-                row_keys_set.add((ch, uid))
-                if len(filtered_events) >= max_points:
-                    break
-            filtered_events.reverse()
+        # 跨通道的分选结果可能以任意顺序到达，不能看到旧时间戳就终止扫描。
+        by_row: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for ts, ch, uid in history:
+            if start_ts <= ts <= end_ts and ch in active_set and (include_unsorted or uid > 0):
+                by_row[(ch, uid)].append(ts)
+        event_count = sum(map(len, by_row.values()))
+        row_keys.update(by_row)
+        if not row_keys:
+            row_keys.update((ch, 0) for ch in active_channels[:8])
 
-            if not row_keys_set and active_channels:
-                for ch in active_channels[: min(8, len(active_channels))]:
-                    row_keys_set.add((ch, 0))
-
-            # 对同一通道内把已分选单元排在未分选(0)前面，按 (ch, uid==0, uid) 排序
-            sorted_keys = sorted(row_keys_set, key=lambda item: (item[0], item[1] == 0, item[1]))
-            row_map = {key: idx for idx, key in enumerate(sorted_keys)}
-            row_labels = [format_raster_unit_label(ch, uid) for ch, uid in sorted_keys]
-            row_unit_ids = [uid for _, uid in sorted_keys]
-
-            if not filtered_events:
-                return RasterSnapshot(
-                    row_labels=row_labels,
-                    row_unit_ids=row_unit_ids,
-                    x_seconds=np.empty(0, dtype=np.float64),
-                    y_rows=np.empty(0, dtype=np.float32),
-                    point_unit_ids=np.empty(0, dtype=np.int32),
-                    window_start_s=start_ts / sr,
-                    window_end_s=max(end_ts / sr, window_seconds),
-                    version=self._raster_version,
-                )
-
-            x_sec = np.asarray([ts / sr for ts, _, _ in filtered_events], dtype=np.float64)
-            y_rows = np.asarray(
-                [row_map[(ch, uid)] for _, ch, uid in filtered_events], dtype=np.float32
-            )
-            p_uids = np.asarray([uid for _, _, uid in filtered_events], dtype=np.int32)
-            win_end_s = max(end_ts / sr, window_seconds)
-            win_start_s = max(0.0, win_end_s - window_seconds)
-
-            return RasterSnapshot(
-                row_labels=row_labels,
-                row_unit_ids=row_unit_ids,
-                x_seconds=x_sec,
-                y_rows=y_rows,
-                point_unit_ids=p_uids,
-                window_start_s=win_start_s,
-                window_end_s=win_end_s,
-                version=self._raster_version,
-            )
+        # 对同一通道内把已分选单元排在未分选(0)前面。
+        keys = sorted(row_keys, key=lambda item: (item[0], item[1] == 0, item[1]))
+        row_map = {key: idx for idx, key in enumerate(keys)}
+        points = _sample_raster_events(by_row, event_count, max_points)
+        return RasterSnapshot(
+            row_labels=[format_raster_unit_label(ch, uid) for ch, uid in keys],
+            row_unit_ids=[uid for _, uid in keys],
+            x_seconds=np.asarray([ts / sr for ts, _ in points], dtype=np.float64),
+            y_rows=np.asarray([row_map[key] for _, key in points], dtype=np.float32),
+            point_unit_ids=np.asarray([key[1] for _, key in points], dtype=np.int32),
+            window_start_s=start_ts / sr,
+            window_end_s=start_ts / sr + window_seconds,
+            version=version,
+            event_count=event_count,
+            history_truncated=truncated,
+        )
 
     def get_status_snapshot(self) -> StatusSnapshot:
         with self._lock:
-            s = self._status
-            return StatusSnapshot(
-                connected=s.connected,
-                running=s.running,
-                sorter_name=s.sorter_name,
-                sorter_display_name=s.sorter_display_name,
-                is_calibrated=s.is_calibrated,
-                calibrating=s.calibrating,
-                calib_progress=s.calib_progress,
-                calib_message=s.calib_message,
-                last_batch_latency_ms=s.last_batch_latency_ms,
-                avg_batch_latency_ms=s.avg_batch_latency_ms,
-                dropped_count=s.dropped_count,
-                active_channel_count=s.active_channel_count,
-                total_channels=s.total_channels,
-                calibrated_channel_count=s.calibrated_channel_count,
-                total_unit_count=s.total_unit_count,
-                suppressed_artifact_count=s.suppressed_artifact_count,
-                last_error=s.last_error,
-            )
+            return replace(self._status)

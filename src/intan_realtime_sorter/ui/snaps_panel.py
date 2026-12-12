@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .state import UIStateStore, build_nan_joined_curves
+from .state import MAX_DISPLAY_UNITS, UIStateStore, build_nan_joined_curves
 from .theme import (
     ACCENT_PRIMARY,
     BG_PLOT,
@@ -27,7 +27,7 @@ from .theme import (
     get_unit_color_rgba,
 )
 
-MAX_SNAP_UNITS = 4
+MAX_SNAP_UNITS = MAX_DISPLAY_UNITS
 MAX_SNAP_WAVEFORMS = 80
 
 
@@ -114,7 +114,7 @@ class TDTSnapsWorkbench(QFrame):
         self.trace_plot.addItem(self.trace_thr_line)
         body_layout.addWidget(self.trace_plot)
 
-        # 2. 下方三栏：左侧放大叠加 | 中左 2D 特征簇 | 右侧 U0 + Unit 1..4 独立 Snaps
+        # 2. 下方三栏：左侧放大叠加 | 中左 2D 特征簇 | 右侧分单元 Snaps
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(6)
 
@@ -200,7 +200,7 @@ class TDTSnapsWorkbench(QFrame):
         self.pca_empty_text.setPos(0.0, 0.0)
         bottom_row.addWidget(self.pca_plot, stretch=22)
 
-        # 2C. 右侧：U0 + Unit 1..4 逐单元分格 Snaps 视图
+        # 2C. 右侧：未分选触发与逐单元分格 Snaps 视图
         snaps_strip = QFrame()
         snaps_strip.setStyleSheet(
             f"background-color: {BG_PLOT}; border: 1px solid {BORDER_COLOR}; border-radius: 4px;"
@@ -209,6 +209,7 @@ class TDTSnapsWorkbench(QFrame):
         snaps_layout.setContentsMargins(4, 4, 4, 4)
         snaps_layout.setSpacing(4)
 
+        self._snap_boxes: dict[int, QFrame] = {}
         self.snap_plots: dict[int, pg.PlotWidget] = {}
         self.snap_wave_curves: dict[int, pg.PlotDataItem] = {}
         self.snap_tpl_curves: dict[int, pg.PlotDataItem] = {}
@@ -260,6 +261,8 @@ class TDTSnapsWorkbench(QFrame):
             box_layout.addWidget(p, stretch=1)
             snaps_layout.addWidget(box, stretch=1)
 
+            self._snap_boxes[uid] = box
+            box.setVisible(uid <= 4)
             self.snap_plots[uid] = p
             self.snap_wave_curves[uid] = w_curve
             self.snap_tpl_curves[uid] = t_curve
@@ -424,6 +427,11 @@ class TDTSnapsWorkbench(QFrame):
             return
         self._last_channel_version = snap.version
 
+        # 高编号单元仅在有模板或近期事件时占用空间，低密度数据仍保留原布局。
+        tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
+        for uid in range(5, MAX_SNAP_UNITS + 1):
+            self._snap_boxes[uid].setVisible(uid in tpl_by_uid or uid in detail.timestamps_by_unit)
+
         sample_len = 0
         if snap.raw_waveforms:
             sample_len = snap.raw_waveforms[0].shape[0]
@@ -461,9 +469,8 @@ class TDTSnapsWorkbench(QFrame):
             else:
                 self._set_curve_data("snap_u0", self.snap_wave_curves[0], [], [])
             self._set_curve_data("snap_t0", self.snap_tpl_curves[0], [], [])
-            self.snap_headers[0].setText(f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})")
+            self.snap_headers[0].setText(f"U0 离群 ({len(detail.timestamps_by_unit.get(0, ()))})")
 
-            tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
             for uid in range(1, MAX_SNAP_UNITS + 1):
                 wfs = snap.unit_waveforms.get(uid, [])[-MAX_SNAP_WAVEFORMS:]
                 if wfs:

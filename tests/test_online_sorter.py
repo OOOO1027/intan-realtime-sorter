@@ -323,7 +323,97 @@ def test_spatial_multichannel_sorter_probe_geometry_and_dedup() -> None:
     # 验证无 ProbeGeometry 时也可直接热切换使用
     sorter_no_geom = create_sorter("spatial_pca_gmm")
     sorter_no_geom.configure(sample_rate_hz=30000.0, thresholds_uv=-45.0)
-    assert len(sorter_no_geom.calibrate(blocks[:36])) >= 1
+    fallback = sorter_no_geom.calibrate(blocks[:36])
+    assert fallback
+    assert all(t.extra["grouping_source"] == "channel_index_fallback" for t in fallback)
+    assert all(t.extra["grouping_source"] == "probe_geometry" for t in templates)
+
+
+def test_spatial_predictions_require_same_calibration_channels_even_if_reordered() -> None:
+    rng = np.random.default_rng(0)
+    template = _build_synthetic_templates(rng)[0]
+
+    def block(idx: int, channels: list[int]) -> WaveformBlock:
+        samples = rng.normal(0.0, 5.0, (len(channels), 128)).astype(np.float32)
+        samples[0, 35:95] += template * rng.uniform(0.91, 1.09)
+        return WaveformBlock(idx * 128, 30000.0, np.array(channels, dtype=np.int32), samples)
+
+    sorter = SpatialMultiChannelSorter()
+    sorter.configure(30000.0)
+    fitted = sorter.calibrate([block(i, [0, 1, 2, 3]) for i in range(100)])
+    assert fitted and all(t.extra["calibration_channels"] == [0, 1, 2, 3] for t in fitted)
+
+    def online(start: int, channels: list[int]) -> list[SpikeSnippet]:
+        return [
+            snip for i in range(start, start + 30)
+            for snip in sorter.process_block(block(i, channels))
+        ]
+
+    missing_primary = online(100, [1, 2, 3])
+    assert len(missing_primary) == 30
+    assert all(
+        s.channel_index == 1 and s.unit_id == 0 and s.feature_coords is None
+        for s in missing_primary
+    )
+    restored = online(130, [0, 3, 1, 2])
+    assert sum(s.channel_index == 0 and s.unit_id > 0 for s in restored) >= 28
+    assert all(s.unit_id == 0 for s in online(160, [0, 1, 2]))
+
+    # 校准时就只使用部分电极，成员相同的重排可复用，等宽换电极和增加电极均不可。
+    subset = sorter.calibrate([block(i, [0, 2, 3]) for i in range(100)])
+    assert subset and all(t.extra["calibration_channels"] == [0, 2, 3] for t in subset)
+    original_blocks = [block(i, [0, 2, 3]) for i in range(100, 130)]
+    original = [s for b in original_blocks for s in sorter.process_block(b)]
+    assert any(s.unit_id > 0 for s in original)
+    permutation = [2, 0, 1]
+    reordered: list[SpikeSnippet] = []
+    for b in original_blocks:
+        permuted = WaveformBlock(
+            b.timestamp_start, b.sample_rate_hz,
+            b.channel_indices[permutation], b.samples_uv[permutation],
+        )
+        reordered.extend(sorter.process_block(permuted))
+    assert [(s.timestamp, s.channel_index, s.unit_id) for s in reordered] == [
+        (s.timestamp, s.channel_index, s.unit_id) for s in original
+    ]
+    for start, channels in [(130, [0, 1, 3]), (160, [0, 1, 2, 3])]:
+        changed = online(start, channels)
+        assert len(changed) == 30
+        assert all(s.channel_index == 0 and s.unit_id == 0 for s in changed)
+
+
+def test_spatial_mixed_calibration_skips_only_the_changed_group() -> None:
+    blocks = _make_synthetic_blocks(n_blocks=50)
+    # Ch0 所在组在校准中增加了 Ch2，Ch4 所在组不受影响。
+    for i, block in enumerate(blocks):
+        block.channel_indices = np.array([0, 4], dtype=np.int32)
+        if i >= 25:
+            block.channel_indices = np.array([0, 4, 2], dtype=np.int32)
+            block.samples_uv = np.vstack([block.samples_uv, np.zeros(128, dtype=np.float32)])
+    sorter = SpatialMultiChannelSorter()
+    sorter.configure(30000.0)
+    templates = sorter.calibrate(blocks)
+    assert templates and all(t.channel_index == 4 for t in templates)
+    out = sorter.process_block(blocks[0])
+    assert any(s.channel_index == 0 and s.unit_id == 0 for s in out)
+    assert any(s.channel_index == 4 and s.unit_id > 0 for s in out)
+
+
+def test_partial_geometry_fallback_never_overwrites_a_known_group() -> None:
+    geom = ProbeGeometry(
+        channel_indices=np.array([0], dtype=np.int32),
+        positions_um=np.array([[0.0, 0.0]], dtype=np.float32),
+        group_ids=np.array([-1], dtype=np.int32),
+    )
+    sorter = SpatialMultiChannelSorter()
+    sorter.configure(30000.0, probe_geometry=geom)
+    # 两通道均有同步信号。Ch0 已配置显式组号 -1，Ch1 需单独回退。
+    templates = sorter.calibrate(_make_synthetic_blocks(n_blocks=40))
+    assert {t.channel_index for t in templates} == {0, 1}
+    assert all(
+        t.extra["group_channels"] == ([0] if t.channel_index == 0 else [1, 2, 3])
+        for t in templates
+    )
 
 
 def test_hybrid_template_match_sorter_and_external_calibrator_hook() -> None:
@@ -332,7 +422,10 @@ def test_hybrid_template_match_sorter_and_external_calibrator_hook() -> None:
     # 1. 内建 SVD + 混合模板匹配回退模式
     sorter = HybridTemplateMatchSorter()
     sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
+    assert sorter.calibration_backend is None
     templates = sorter.calibrate(blocks[:36])
+    assert sorter.calibration_backend == "builtin_svd_fallback"
+    assert "SpikeInterface" not in sorter.display_name
     assert sorter.is_calibrated
     assert len(templates) >= 2
     for tpl in templates:
@@ -371,10 +464,19 @@ def test_hybrid_template_match_sorter_and_external_calibrator_hook() -> None:
     ext_sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
     ext_tpls = ext_sorter.calibrate(blocks[:10])
     assert hook_called is True
+    assert ext_sorter.calibration_backend == "external_templates"
+    assert all(tpl.extra["calibration_backend"] == "mock_si" for tpl in ext_tpls)
     assert len(ext_tpls) == 2
     assert all(tpl.feature_center is not None for tpl in ext_tpls)
     ext_out = ext_sorter.process_block(blocks[40])
     assert any(s.channel_index == 0 and s.unit_id > 0 for s in ext_out)
+    ext_sorter.reset()
+    assert ext_sorter.calibration_backend is None
+    loaded = ext_sorter.load_templates([UnitTemplate(0, 1, t1)])
+    assert loaded[0].extra["calibration_backend"] == "external_templates"
+    assert "isi_violation_rate" not in loaded[0].extra
+    with pytest.warns(RuntimeWarning, match="内置 SVD/GMM"):
+        HybridTemplateMatchSorter(use_spikeinterface=True)
 
 
 def test_all_registered_sorters_hotswap_and_32_64ch_latency_under_5ms() -> None:
@@ -526,6 +628,8 @@ def test_pca_gmm_avoids_over_splitting_two_templates() -> None:
         sorter.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
         sorter.calibrate(blocks)
         unit_counts = [len(sorter.get_templates(channel_index=ch)) for ch in range(num_ch)]
+        under_split_channels = sum(1 for count in unit_counts if count < 2)
+        assert under_split_channels == 0, f"{mode} 未分出两个单元：{unit_counts}"
         over_split_channels = sum(1 for count in unit_counts if count > 2)
         assert over_split_channels / num_ch <= 0.10, (
             f"mode={mode} 过分裂通道过多：{over_split_channels}/{num_ch} ({unit_counts})"
@@ -569,9 +673,14 @@ def test_hybrid_sorter_low_snr_20khz_real_like_recall_and_artifact_rejection() -
     online_snips: list[SpikeSnippet] = []
     for blk in test_blocks:
         online_snips.extend(sorter.process_block(blk))
-    assert len(online_snips) >= 25
-    matched_ratio = sum(1 for s in online_snips if s.unit_id > 0) / len(online_snips)
-    assert matched_ratio >= 0.80, f"低信噪比条件下混合匹配召回率过低：{matched_ratio:.3f}"
+    # 每块注入一次，按 ±5 点做一对一匹配。漏检、误检和拒识都影响评分。
+    assigned = [s.timestamp for s in online_snips if s.unit_id > 0]
+    truth = [blk.timestamp_start + 40 for blk in test_blocks]
+    matched = sum(any(abs(ts - peak) <= 5 for ts in assigned) for peak in truth)
+    recall = matched / len(truth)
+    precision = matched / max(len(assigned), 1)
+    assert recall >= 0.80, f"低信噪比召回率过低：{recall:.3f}"
+    assert precision >= 0.85, f"低信噪比精确率过低：{precision:.3f}"
 
     # 巨幅异常伪迹脉冲仍应被拒识为 unit_id == 0
     art_samples = np.zeros((1, 128), dtype=np.float32)
@@ -652,3 +761,118 @@ def test_coincident_artifact_rejection_blocks_r08_style_stim_and_preserves_neura
     baseline.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
     base_out = baseline.process_block(blocks[60])
     assert any(s.channel_index >= 15 for s in base_out)
+
+
+_CLUSTERING = ("pca_gmm_online", "spatial_pca_gmm", "spikeinterface_hybrid")
+
+
+@pytest.mark.parametrize("name", (*_CLUSTERING, "threshold_only"))
+def test_channel_override_preserves_global_threshold_and_configure_resets(name: str) -> None:
+    sorter = create_sorter(name)
+    sorter.configure(30000.0, thresholds_uv=-80.0)
+    sorter.calibrate(_make_synthetic_blocks(n_blocks=40))
+    assert sorter.is_calibrated
+    sorter.configure(20000.0, thresholds_uv=-80.0)
+    assert not sorter.is_calibrated
+    assert not sorter.get_templates()
+    sorter.set_channel_threshold(0, -55.0)
+    samples = np.zeros((2, 128), dtype=np.float32)
+    samples[:, 40] = -60.0
+    block = WaveformBlock(0, 20000.0, np.array([0, 5], dtype=np.int32), samples)
+    assert [s.channel_index for s in sorter.process_block(block)] == [0]
+
+
+@pytest.mark.parametrize("name", _CLUSTERING)
+def test_coincident_rejection_and_group_dedup_match_whole_at_all_phases(name: str) -> None:
+    channels = np.arange(32, dtype=np.int32)
+    phases = 75 + 257 * np.arange(128)
+    trace = np.zeros((32, 128 * 259), dtype=np.float32)
+    trace[:8, phases] = -100.0
+    trace[8:16, phases + 2] = -110.0
+    # 同组双通道脉冲与前面的共模伪迹相隔足够远，检验有效信号不会随窗口丢失。
+    trace[20, phases + 38] = -90.0
+    trace[21, phases + 41] = -120.0
+    trace[24, phases + 40] = -105.0  # 另一组更早胜出，不应被 Ch21 抢先发布
+
+    def detect(chunk_size: int) -> list[tuple[int, int]]:
+        sorter = create_sorter(name)
+        sorter.configure(30000.0)
+        output = []
+        for start in range(0, trace.shape[1], chunk_size):
+            block = WaveformBlock(start, 30000.0, channels, trace[:, start : start + chunk_size])
+            output.extend((s.timestamp, s.channel_index) for s in sorter.process_block(block))
+        assert sorter.suppressed_artifact_count == len(phases) * 16
+        return output
+
+    expected = [(peak + 41, 21) for peak in phases]
+    expected += [(peak + 40, 24) for peak in phases]
+    if name != "spatial_pca_gmm":
+        expected += [(peak + 38, 20) for peak in phases]
+    expected.sort()
+    assert detect(trace.shape[1]) == expected
+    assert detect(128) == expected
+
+
+@pytest.mark.parametrize("name", _CLUSTERING)
+def test_overlapping_artifact_windows_count_each_event_once(name: str) -> None:
+    sorter = create_sorter(name)
+    sorter.configure(30000.0)
+    channels = np.arange(32, dtype=np.int32)
+    trace = np.zeros((32, 256), dtype=np.float32)
+    # 共发窗为 18 点，中间一组同时属于左右两窗，分块后仍应参与第二个窗。
+    trace[:8, 57] = -100.0
+    trace[8:16, 75] = -100.0
+    trace[16:24, 93] = -100.0
+    for start in (0, 128):
+        block = WaveformBlock(start, 30000.0, channels, trace[:, start : start + 128])
+        assert not sorter.process_block(block)
+    assert sorter.suppressed_artifact_count == 24
+
+
+@pytest.mark.parametrize("name", _CLUSTERING)
+@pytest.mark.parametrize("change", ["timestamp", "channels", "reset"])
+def test_pending_candidates_do_not_cross_discontinuities(name: str, change: str) -> None:
+    sorter = create_sorter(name)
+    sorter.configure(30000.0)
+    channels = np.arange(32, dtype=np.int32)
+    samples = np.zeros((32, 128), dtype=np.float32)
+    samples[0, 75] = -100.0
+    if name == "spatial_pca_gmm":
+        samples[1, 55] = -100.0  # 已通过共模判定，待组内去重
+    assert not sorter.process_block(WaveformBlock(0, 30000.0, channels, samples))
+    if change == "reset":
+        sorter.reset()
+    if change == "channels":
+        channels = channels[::-1]
+    ts = 129 if change == "timestamp" else 128
+    assert not sorter.process_block(WaveformBlock(ts, 30000.0, channels, np.zeros_like(samples)))
+
+
+@pytest.mark.parametrize("name", _CLUSTERING)
+def test_rare_separated_unit_survives_calibration_and_matches_heldout_spikes(name: str) -> None:
+    rng = np.random.default_rng(134)
+    templates = _build_synthetic_templates(rng)
+    channels = np.array([0], dtype=np.int32)
+
+    def event(idx: int, label: int) -> WaveformBlock:
+        samples = rng.normal(0.0, 3.0, size=(1, 128)).astype(np.float32)
+        samples[0, 20:80] += templates[label]
+        return WaveformBlock(idx * 128, 30000.0, channels, samples)
+
+    sorter = create_sorter(name)
+    sorter.configure(30000.0)
+    rare = set(rng.choice(200, size=15, replace=False))
+    fitted = sorter.calibrate([event(i, int(i in rare)) for i in range(200)])
+    assert len(fitted) == 2
+    predictions = np.zeros((2, 50), dtype=np.int32)
+    for idx in range(100):
+        out = sorter.process_block(event(200 + idx, idx % 2))
+        assert len(out) == 1 and abs(out[0].timestamp - (200 + idx) * 128 - 40) <= 5
+        predictions[idx % 2, idx // 2] = out[0].unit_id
+    # 固定全局标签置换后逐类验收，拒识不计为正确。
+    assert max(
+        min(np.mean(predictions[0] == a), np.mean(predictions[1] == b))
+        for a, b in ((1, 2), (2, 1))
+    ) >= 0.95
+    # 同一单元波形的微小随机扰动不应被当作低占比新单元。
+    assert len(sorter.calibrate([event(i, 0) for i in range(200)])) == 1

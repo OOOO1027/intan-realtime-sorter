@@ -1,5 +1,8 @@
 """RHXClient 的 TCP 协议回归测试：用本地假 RHX 服务端替代真机硬件。
 
+默认走本机 TCP。禁止监听端口的环境可显式指定 INTAN_TEST_SOCKETPAIR=1，
+仅将建连替换成本地双向字节流，保留协议、分包、断流与重连断言。
+
 假服务端严格按 Intan RHX 3.5.2 的帧格式生成数据：
 
 * ``5000``：``;`` 分隔的文本命令，``get`` 回 ``Return: <参数> <值>``（无换行），``set`` 无回执；
@@ -13,10 +16,12 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import socket
 import threading
 import time
 from collections.abc import Iterator
+from queue import Queue
 from typing import Any
 
 import numpy as np
@@ -26,6 +31,7 @@ from intan_realtime_sorter.core.types import SpikeEvent, WaveformBlock
 from intan_realtime_sorter.io.rhx_client import (
     RHXClient,
     RHXConnectionConfig,
+    RHXProtocolError,
     channel_index_from_native_name,
     native_channel_name,
     waveform_block_dtype,
@@ -60,6 +66,38 @@ _TCP_SOCKET_NAMES = {
 }
 
 
+class _PairSocket(socket.socket):
+    def setsockopt(self, level: int, optname: int, value: Any) -> None:
+        # Unix 本地字节流没有 Nagle 算法；其余选项均使用真实 socket。
+        if (level, optname) != (socket.IPPROTO_TCP, socket.TCP_NODELAY):
+            super().setsockopt(level, optname, value)
+
+
+class _PairListener:
+    """按连接创建独立 socketpair，确保断开重连时没有跨连接共享的字节。"""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.pending: Queue[socket.socket | None] = Queue()
+
+    def getsockname(self) -> tuple[str, int]:
+        return "local", self.port
+
+    def connect(self) -> socket.socket:
+        client, server = socket.socketpair()
+        self.pending.put(_PairSocket(fileno=server.detach()))
+        return _PairSocket(fileno=client.detach())
+
+    def accept(self) -> tuple[socket.socket, tuple[str, int]]:
+        conn = self.pending.get()
+        if conn is None:
+            raise OSError("测试监听已关闭")
+        return conn, self.getsockname()
+
+    def close(self) -> None:
+        self.pending.put(None)
+
+
 class _FakeRHX:
     """最小可用的 Intan RHX TCP 服务端替身（仅覆盖本仓库用到的命令与数据流）。"""
 
@@ -73,12 +111,18 @@ class _FakeRHX:
         thresholds: dict[int, float] | None = None,
         data_port_status: str = "Pending",
         split_command_replies: bool = False,
+        pause_third_waveform: bool = False,
     ) -> None:
         self.channels_per_port = list(channels_per_port)
         self.controller_type = controller_type
         self.sample_rate = sample_rate
         self.extra_words_per_frame = extra_words_per_frame
         self.split_command_replies = split_command_replies
+        self.pause_third_waveform = pause_third_waveform
+        self.partial_sent = threading.Event()
+        self.resume_waveform = threading.Event()
+        self.waveform_conn: socket.socket | None = None
+        self.pairs: dict[int, _PairListener] = {}
         self.data_port_status = {
             "TCPWaveformDataSocket": data_port_status,
             "TCPSpikeDataSocket": data_port_status,
@@ -124,8 +168,11 @@ class _FakeRHX:
 
     # ---- 生命周期 -------------------------------------------------------
 
-    @staticmethod
-    def _listen() -> socket.socket:
+    def _listen(self) -> socket.socket | _PairListener:
+        if os.environ.get("INTAN_TEST_SOCKETPAIR") == "1":
+            port = 5000 + len(self.pairs)
+            self.pairs[port] = _PairListener(port)
+            return self.pairs[port]
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
@@ -139,6 +186,7 @@ class _FakeRHX:
 
     def close(self) -> None:
         self.stop.set()
+        self.resume_waveform.set()
         for sock in (self._cmd_server, self._wave_server, self._spike_server):
             with contextlib.suppress(OSError):
                 sock.close()
@@ -204,9 +252,11 @@ class _FakeRHX:
             reply = self._reply_for_get(param).encode("latin-1")
             if self.split_command_replies and len(reply) > 2:
                 if param == "runmode":
-                    # 哨兵延迟到达，确保客户端不能只靠前一条回执提前返回。
+                    # 将哨兵本身拆为 RunMode R 和 un，以覆盖半截哨兵。
                     time.sleep(0.01)
-                    conn.sendall(reply)
+                    conn.sendall(reply[:-2])
+                    time.sleep(0.01)
+                    conn.sendall(reply[-2:])
                 else:
                     conn.sendall(reply[:-1])
                     time.sleep(0.01)
@@ -308,6 +358,8 @@ class _FakeRHX:
             ]
 
     def _serve_waveform(self) -> None:
+        # 重开 TCP 数据连接不会让 RHX 的采集时钟从零开始。
+        timestamp = 0
         while not self.stop.is_set():
             try:
                 conn, _ = self._wave_server.accept()
@@ -315,8 +367,8 @@ class _FakeRHX:
                 return
             with self.lock:
                 self._connections.append(conn)
+                self.waveform_conn = conn
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            timestamp = 0
             period = _FRAMES / self.sample_rate / 2.0  # 2 倍速推流，缩短测试时间
             with contextlib.suppress(OSError), conn:
                 while not self.stop.is_set():
@@ -331,8 +383,15 @@ class _FakeRHX:
                         frames["words"][:, position] = (
                             32768 + channel * 8 + BAND_ORDER.index(band)
                         )
-                    conn.sendall(np.uint32(_WAVE_MAGIC).tobytes() + frames.tobytes())
+                    packet = np.uint32(_WAVE_MAGIC).tobytes() + frames.tobytes()
+                    if self.pause_third_waveform and timestamp == 2 * _FRAMES:
+                        self.pause_third_waveform = False
+                        conn.sendall(packet[:200])
+                        self.partial_sent.set()
+                        self.resume_waveform.wait(timeout=10.0)
+                        packet = packet[200:]
                     timestamp += _FRAMES
+                    conn.sendall(packet)
                     time.sleep(period)
 
     # ---- 5002 Spike 端口 ------------------------------------------------
@@ -376,14 +435,20 @@ class _FakeRHX:
 
 
 def _make_client(server: _FakeRHX) -> RHXClient:
-    return RHXClient(
-        RHXConnectionConfig(
-            command_port=server.cmd_port,
-            waveform_port=server.wave_port,
-            spike_port=server.spike_port,
-            socket_timeout_s=3.0,
-        )
+    config = RHXConnectionConfig(
+        command_port=server.cmd_port,
+        waveform_port=server.wave_port,
+        spike_port=server.spike_port,
+        socket_timeout_s=3.0,
     )
+    if not server.pairs:
+        return RHXClient(config)
+
+    class _PairClient(RHXClient):
+        def _connect_socket(self, port: int, label: str) -> socket.socket:
+            return server.pairs[port].connect()
+
+    return _PairClient(config)
 
 
 @contextlib.contextmanager
@@ -588,6 +653,66 @@ def test_dynamic_channel_switch_across_regions() -> None:
             client.stop_acquisition()
 
 
+def test_same_width_switch_discards_queued_blocks_and_inflight_bytes() -> None:
+    """旧通道队列和跨切换的旧半包都不能以新通道身份出现。"""
+    with _running_client(channels_per_port=(4,), pause_third_waveform=True) as (server, client):
+        client.connect()
+        client.set_active_waveform_channels([0, 1])
+        client.start_acquisition()
+        assert server.partial_sent.wait(timeout=3.0)
+        assert _wait_until(lambda: client.pending_waveform_blocks >= 2)
+
+        client.set_active_waveform_channels([2, 3])
+        server.resume_waveform.set()
+        assert client.layout_switches == 1
+        assert client.get_dropped_count() >= 2
+        blocks = _collect_blocks(client, count=4)
+        assert len(blocks) >= 4
+        for block in blocks:
+            _assert_block_mapping(block, [2, 3])
+        assert client.last_error is None
+
+
+def test_waveform_eof_marks_client_disconnected() -> None:
+    """即使 Spike 和命令连接仍存活，波形端口 EOF 也必须通知消费端。"""
+    with _running_client(channels_per_port=(4,)) as (server, client):
+        client.connect()
+        client.start_acquisition()
+        assert _collect_blocks(client)
+        assert server.waveform_conn is not None
+        server.waveform_conn.shutdown(socket.SHUT_WR)
+        assert _wait_until(lambda: bool(client.last_error) and not client.is_connected())
+        assert "波形" in client.last_error
+
+
+def test_partial_waveform_timeout_despite_ongoing_spikes() -> None:
+    """冻结在波形半包时，其他端口仍有流量也不能被视为波形流正常。"""
+    with _running_client(channels_per_port=(4,), pause_third_waveform=True) as (server, client):
+        client.config.waveform_timeout_s = 0.5
+        client.connect()
+        client.start_acquisition()
+        assert server.partial_sent.wait(timeout=3.0)
+        assert _collect_events(client, count=6, timeout=1.0)
+        assert _wait_until(lambda: not client.is_connected(), timeout=3.0)
+        assert "未收到有效波形" in (client.last_error or "")
+
+
+def test_switch_rejects_unconfirmed_channel_changes(monkeypatch) -> None:
+    """模拟设备收到 set 却未应用，客户端应拒绝切换并等待重连。"""
+    with _running_client(channels_per_port=(4,)) as (server, client):
+        client.connect()
+        client.set_active_waveform_channels([0, 1])
+        client.start_acquisition()
+        assert _collect_blocks(client)
+        monkeypatch.setattr(server, "_apply_set", lambda param, value: None)
+        with pytest.raises(RHXProtocolError, match="未生效"):
+            client.set_active_waveform_channels([2, 3])
+        assert not client.is_connected()
+        assert client.last_error
+        assert client.active_waveform_channels == (0, 1)
+        assert not client.poll_waveform_blocks()
+
+
 def test_foreign_band_words_do_not_shift_channels() -> None:
     with _running_client(
         channels_per_port=(128,) * 8,
@@ -730,3 +855,73 @@ def test_guard_paths_raise_clear_errors() -> None:
             client.set_active_waveform_channels([16])
         with pytest.raises(ValueError):
             client.set_channel_threshold(16, -50.0)
+
+
+def test_switch_verifies_unchanged_channels_and_foreign_bands() -> None:
+    """外部替换等宽通道，旧计划只写 1/2，却还必须校验 0/3。"""
+    with _running_client(channels_per_port=(4,), pause_third_waveform=True) as (server, client):
+        client.connect()
+        client.set_active_waveform_channels([0, 1])
+        client.start_acquisition()
+        assert server.partial_sent.wait(timeout=3)
+        with server.lock:
+            server.flags[(0, "high")] = False
+            server.flags[(3, "high")] = True
+        with pytest.raises(RHXProtocolError, match="未生效"):
+            client.set_active_waveform_channels([0, 2])
+        assert not client.is_connected()
+        assert not client.poll_waveform_blocks()
+
+
+def test_threshold_readback_failure_never_commits_local_values(monkeypatch) -> None:
+    with _running_client(channels_per_port=(4,)) as (server, client):
+        meta = client.connect()
+        client.set_channel_thresholds([0, 1], -50.6)
+        assert meta.channels[1].threshold_uv == server.thresholds[1] == -51
+        monkeypatch.setattr(server, "_apply_set", lambda param, value: None)
+        with pytest.raises(RHXProtocolError, match="阈值回读"):
+            client.set_channel_thresholds([0, 1], -65)
+        assert meta.channels[1].threshold_uv == -51
+        assert not client.is_connected()
+
+
+def test_worker_rhx_switch_fault_then_reconnect_clears_old_session():
+    from intan_realtime_sorter.ui.state import UIStateStore
+    from intan_realtime_sorter.ui.worker import AcquisitionWorker
+
+    state = UIStateStore(num_channels=4)
+    state.set_active_channels([0, 1])
+    worker = AcquisitionWorker(state, "threshold_only", global_threshold_uv=-50.6)
+    with _running_client(channels_per_port=(4,)) as (server, client):
+        try:
+            worker.connect(client)
+            assert worker.global_threshold_uv == server.thresholds[1] == -51
+            worker.start_acquisition()
+            assert _wait_until(lambda: state.get_focused_trace_snapshot().samples_uv.size)
+            worker.set_active_channels([2, 3])
+            assert _wait_until(lambda: state.get_focused_trace_snapshot().samples_uv.size)
+            trace = state.get_focused_trace_snapshot()
+            assert trace.channel_index == 2
+            np.testing.assert_allclose(trace.samples_uv, _expected_uv(2), atol=1e-4)
+            assert state.get_status_snapshot().layout_switches == 1
+            worker.request_calibration(5)
+            assert server.waveform_conn is not None
+            server.waveform_conn.shutdown(socket.SHUT_WR)
+            assert _wait_until(lambda: bool(state.get_status_snapshot().last_error))
+            status = state.get_status_snapshot()
+            assert "波形" in status.last_error
+            assert not status.running and not status.connected and not status.calibrating
+            assert not worker.is_running and not worker.is_connected
+            with _running_client(channels_per_port=(2,), sample_rate=20000) as (_, second):
+                worker.connect(second)
+                assert not state.get_focused_trace_snapshot().samples_uv.size
+                assert state.get_status_snapshot().layout_switches == 0
+                assert not state.get_status_snapshot().last_error
+                worker.start_acquisition()
+                assert _wait_until(lambda: state.get_focused_trace_snapshot().samples_uv.size)
+                trace = state.get_focused_trace_snapshot()
+                assert trace.sample_rate_hz == 20000 and trace.channel_index == 0
+                np.testing.assert_allclose(trace.samples_uv, _expected_uv(0), atol=1e-4)
+                worker.disconnect()
+        finally:
+            worker.disconnect()

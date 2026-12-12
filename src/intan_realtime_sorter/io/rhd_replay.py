@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 import numpy as np
-from scipy.signal import butter, sosfilt, sosfilt_zi
+from scipy.signal import butter, sosfilt
 
 from ..core.ring_buffer import BoundedRingBuffer
 from ..core.types import AcquisitionMetadata, ChannelConfig, SpikeEvent, WaveformBlock
@@ -148,7 +148,9 @@ def read_rhd_header(path: str | Path) -> RHDHeader:
     )
     if bytes_per_block <= 0:
         raise ValueError("RHD 文件数据块字节数异常为 0")
-    num_data_blocks = max(0, (filesize - header_bytes) // bytes_per_block)
+    num_data_blocks, trailing_bytes = divmod(filesize - header_bytes, bytes_per_block)
+    if trailing_bytes:
+        raise ValueError("RHD 文件末尾存在不完整的数据块")
 
     return RHDHeader(
         version_major=major,
@@ -169,8 +171,29 @@ def read_rhd_header(path: str | Path) -> RHDHeader:
     )
 
 
+def _timestamp_runs(
+    timestamps: np.ndarray, previous: int | None
+) -> Iterator[tuple[int, slice]]:
+    """恢复 32 位计数器回绕，并把缺采样点两侧划为独立的连续片段。"""
+    if previous is None:
+        previous = int(timestamps[0]) - 1
+    # 首个时间戳保留文件指定的符号，后续按模 2**32 的增量展开。
+    steps = np.diff(timestamps.astype(np.int64), prepend=previous) & 0xFFFFFFFF
+    if np.any((steps == 0) | (steps >= 2**31)):
+        raise ValueError("RHD 时间戳重复或回退，无法恢复连续采样时序")
+    start = 0
+    timestamp = previous + int(steps[0])
+    for boundary in (np.flatnonzero(steps[1:] != 1) + 1).tolist():
+        yield timestamp, slice(start, boundary)
+        timestamp += boundary - start - 1 + int(steps[boundary])
+        start = boundary
+    yield timestamp, slice(start, len(timestamps))
+
+
 class RHDReplaySource(BaseDataSource):
     """基于本地 Intan .rhd 文件的实时/高速回放数据源（自动实时因果带通滤波）。"""
+
+    restart_resets_timeline = True
 
     def __init__(
         self,
@@ -192,7 +215,6 @@ class RHDReplaySource(BaseDataSource):
         self._active_channels: list[int] = []
         self._thresholds_uv: dict[int, float] = {}
         self._sos: np.ndarray | None = None
-        self._zi: np.ndarray | None = None
 
         self._waveform_buffer: BoundedRingBuffer[WaveformBlock] = BoundedRingBuffer(
             waveform_buffer_capacity
@@ -201,6 +223,9 @@ class RHDReplaySource(BaseDataSource):
 
         self._connected = False
         self._running = False
+        self._eof = False
+        self._stream_gaps = 0
+        self._last_error: str | None = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
@@ -209,12 +234,33 @@ class RHDReplaySource(BaseDataSource):
     def header(self) -> RHDHeader | None:
         return self._header
 
+    @property
+    def stream_gaps(self) -> int:
+        return self._stream_gaps
+
+    @property
+    def pending_waveform_blocks(self) -> int:
+        return self._waveform_buffer.size
+
+    @property
+    def exhausted(self) -> bool:
+        """非循环回放正常结束且两类缓冲均已读空。"""
+        return self._eof and self._waveform_buffer.size == 0 and self._spike_buffer.size == 0
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
     def connect(self) -> AcquisitionMetadata:
+        if self._running:
+            raise RuntimeError("请先停止正在进行的 RHD 回放")
         if not self._path.is_file():
             raise FileNotFoundError(f"找不到 RHD 文件：{self._path}")
         hdr = read_rhd_header(self._path)
-        self._header = hdr
         num_ch = len(hdr.channels)
+        if not num_ch or hdr.num_data_blocks <= 0:
+            raise ValueError("RHD 文件没有可回放的放大器数据")
+        self._header = hdr
         self._thresholds_uv = {ch.channel_index: ch.threshold_uv for ch in hdr.channels}
         if self._initial_active is not None:
             self._active_channels = [ch for ch in self._initial_active if 0 <= ch < num_ch]
@@ -232,8 +278,10 @@ class RHDReplaySource(BaseDataSource):
             fs=hdr.sample_rate_hz,
             output="sos",
         )
-        self._reset_filter_state()
-
+        self._waveform_buffer = BoundedRingBuffer(self._waveform_buffer.capacity)
+        self._spike_buffer = BoundedRingBuffer(self._spike_buffer.capacity)
+        self._eof = False
+        self._last_error = None
         self._connected = True
         return AcquisitionMetadata(
             sample_rate_hz=hdr.sample_rate_hz,
@@ -242,17 +290,12 @@ class RHDReplaySource(BaseDataSource):
             source_name=f"RHDReplay:{self._path.name}",
         )
 
-    def _reset_filter_state(self) -> None:
-        if self._header is None or self._sos is None:
-            return
-        num_ch = len(self._header.channels)
-        base_zi = sosfilt_zi(self._sos) * 0.0
-        # 形状: (n_sections, num_ch, 2)，兼容 sosfilt(..., axis=1, zi=zi)
-        self._zi = np.repeat(base_zi[:, np.newaxis, :], max(1, num_ch), axis=1).astype(np.float64)
-
     def disconnect(self) -> None:
         self.stop_acquisition()
         self._connected = False
+        self._waveform_buffer.clear()
+        self._spike_buffer.clear()
+        self._eof = False
 
     def is_connected(self) -> bool:
         return self._connected
@@ -262,6 +305,13 @@ class RHDReplaySource(BaseDataSource):
             raise RuntimeError("请先调用 connect() 加载 RHD 文件，再启动回放。")
         if self._running:
             return
+        if self._worker is not None:
+            self.stop_acquisition()
+        self._waveform_buffer = BoundedRingBuffer(self._waveform_buffer.capacity)
+        self._spike_buffer = BoundedRingBuffer(self._spike_buffer.capacity)
+        self._stream_gaps = 0
+        self._last_error = None
+        self._eof = False
         self._stop_event.clear()
         self._running = True
         self._worker = threading.Thread(
@@ -270,10 +320,11 @@ class RHDReplaySource(BaseDataSource):
         self._worker.start()
 
     def stop_acquisition(self) -> None:
-        self._running = False
         self._stop_event.set()
         if self._worker is not None and self._worker.is_alive():
             self._worker.join(timeout=2.0)
+            if self._worker.is_alive():
+                raise TimeoutError("RHD 回放线程未能及时停止")
         self._worker = None
 
     def set_active_waveform_channels(self, channel_indices: Sequence[int]) -> None:
@@ -285,7 +336,9 @@ class RHDReplaySource(BaseDataSource):
             if ch < 0 or ch >= num_ch:
                 raise ValueError(f"通道索引 {ch} 越界，合法范围为 [0, {num_ch})")
         with self._lock:
-            self._active_channels = validated
+            if self._active_channels != validated:
+                self._active_channels = validated
+                self._waveform_buffer.clear()
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
         if self._header is None:
@@ -302,136 +355,140 @@ class RHDReplaySource(BaseDataSource):
     def poll_spike_events(self, max_events: int = 4096) -> list[SpikeEvent]:
         return self._spike_buffer.pop_all(max_events)
 
+    def get_drop_counts(self) -> tuple[int, int]:
+        """返回波形块丢弃量和轻量事件覆盖量。"""
+        blocks = self._waveform_buffer.dropped_count
+        return blocks, self._spike_buffer.dropped_count
+
     def get_dropped_count(self) -> int:
-        return self._waveform_buffer.dropped_count + self._spike_buffer.dropped_count
+        return sum(self.get_drop_counts())
 
     def iter_filtered_blocks(self, max_blocks: int | None = None) -> Iterator[WaveformBlock]:
-        """按顺序同步读取并返回带通滤波后的全部活跃通道 WaveformBlock（用于离线基准测试）。"""
+        """同步读取至多 max_blocks 个文件块。单个块遇到时间缺口时拆分为多个连续片段。"""
         if not self._connected:
             self.connect()
         assert self._header is not None
-        self._reset_filter_state()
         hdr = self._header
+        for timestamp, filtered in self._iter_segments(hdr, max_blocks):
+            with self._lock:
+                channels = np.asarray(self._active_channels, dtype=np.int32)
+            if channels.size:
+                yield WaveformBlock(
+                    timestamp_start=timestamp,
+                    sample_rate_hz=hdr.sample_rate_hz,
+                    channel_indices=channels,
+                    samples_uv=np.ascontiguousarray(filtered[channels]),
+                )
+
+    def _iter_segments(
+        self, hdr: RHDHeader, max_blocks: int | None = None
+    ) -> Iterator[tuple[int, np.ndarray]]:
+        """同步和后台回放共用解码逻辑，每次遍历有独立的滤波状态。"""
+        assert self._sos is not None
+        sos = self._sos
         num_amp = len(hdr.channels)
         spb = hdr.samples_per_block
-        amp_bytes = spb * num_amp * 2
-        ts_bytes = spb * 4
-        tail_bytes = hdr.bytes_per_block - ts_bytes - amp_bytes
-
+        ts_dtype = "<i4" if hdr.timestamp_signed else "<u4"
+        previous: int | None = None
+        zi = np.zeros((len(sos), num_amp, 2), dtype=np.float64)
         limit = hdr.num_data_blocks if max_blocks is None else min(max_blocks, hdr.num_data_blocks)
         with self._path.open("rb") as fid:
             fid.seek(hdr.header_bytes)
             for _ in range(limit):
-                ts_raw = fid.read(ts_bytes)
-                amp_raw = fid.read(amp_bytes)
-                if len(ts_raw) < ts_bytes or len(amp_raw) < amp_bytes:
-                    break
-                if tail_bytes > 0:
-                    fid.seek(tail_bytes, os.SEEK_CUR)
-                ts_dtype = "<i4" if hdr.timestamp_signed else "<u4"
-                ts_start = int(np.frombuffer(ts_raw, dtype=ts_dtype)[0])
-                filtered = self._filter_amplifier_block(amp_raw, num_amp, spb)
-                with self._lock:
-                    active = list(self._active_channels)
-                if active:
-                    ch_arr = np.asarray(active, dtype=np.int32)
-                    yield WaveformBlock(
-                        timestamp_start=ts_start,
-                        sample_rate_hz=hdr.sample_rate_hz,
-                        channel_indices=ch_arr,
-                        samples_uv=np.ascontiguousarray(filtered[ch_arr], dtype=np.float32),
-                    )
-
-    def _filter_amplifier_block(self, amp_raw: bytes, num_amp: int, spb: int) -> np.ndarray:
-        assert self._sos is not None and self._zi is not None
-        counts = np.frombuffer(amp_raw, dtype="<u2").reshape(num_amp, spb)
-        raw_uv = (counts.astype(np.float64) - _ADC_ZERO_OFFSET) * _ADC_TO_UV_SCALE
-        filtered, self._zi = sosfilt(self._sos, raw_uv, axis=1, zi=self._zi)
-        return filtered.astype(np.float32)
+                data = fid.read(hdr.bytes_per_block)
+                if len(data) != hdr.bytes_per_block:
+                    raise ValueError("RHD 回放期间文件被截断")
+                timestamps = np.frombuffer(data, dtype=ts_dtype, count=spb)
+                counts = np.frombuffer(data, dtype="<u2", count=num_amp * spb, offset=spb * 4)
+                raw_uv = (
+                    counts.reshape(num_amp, spb).astype(np.float64) - _ADC_ZERO_OFFSET
+                ) * _ADC_TO_UV_SCALE
+                for timestamp, span in _timestamp_runs(timestamps, previous):
+                    if previous is not None and timestamp != previous + 1:
+                        zi.fill(0.0)
+                    filtered, zi = sosfilt(sos, raw_uv[:, span], axis=1, zi=zi)
+                    previous = timestamp + filtered.shape[1] - 1
+                    yield timestamp, filtered.astype(np.float32)
 
     def _run_loop(self) -> None:
         assert self._header is not None
-        hdr = self._header
-        num_amp = len(hdr.channels)
-        spb = hdr.samples_per_block
-        ts_bytes = spb * 4
-        amp_bytes = spb * num_amp * 2
-        tail_bytes = hdr.bytes_per_block - ts_bytes - amp_bytes
+        try:
+            self._stream(self._header)
+        except Exception as exc:
+            self._last_error = f"RHD 回放失败：{exc}"
+        finally:
+            self._running = False
+            self._eof = (
+                not self._loop and not self._stop_event.is_set() and self._last_error is None
+            )
 
+    def _stream(self, hdr: RHDHeader) -> None:
         loop_offset = 0
         stream_start_t = time.perf_counter()
-        emitted_samples = 0
-        with self._path.open("rb") as fid:
-            while not self._stop_event.is_set():
-                fid.seek(hdr.header_bytes)
-                self._reset_filter_state()
-                prev_last: np.ndarray | None = None
-                last_ts_end = 0
-                for blk_idx in range(hdr.num_data_blocks):
-                    if self._stop_event.is_set():
-                        return
-                    ts_raw = fid.read(ts_bytes)
-                    amp_raw = fid.read(amp_bytes)
-                    if len(ts_raw) < ts_bytes or len(amp_raw) < amp_bytes:
-                        break
-                    if tail_bytes > 0:
-                        fid.seek(tail_bytes, os.SEEK_CUR)
-
-                    ts_arr = np.frombuffer(ts_raw, dtype="<i4" if hdr.timestamp_signed else "<u4")
-                    ts_start = int(ts_arr[0]) + loop_offset
-                    if blk_idx == hdr.num_data_blocks - 1:
-                        last_ts_end = int(ts_arr[-1]) + 1
-
-                    filtered = self._filter_amplifier_block(amp_raw, num_amp, spb)
-                    with self._lock:
-                        active = list(self._active_channels)
-                        thresholds = np.asarray(
-                            [self._thresholds_uv.get(ch, -50.0) for ch in range(num_amp)],
-                            dtype=np.float32,
-                        )
-
-                    # 全通道轻量过阈值检测（补齐跨块边界 index 0，驱动全局热图发放率）
-                    if prev_last is not None:
-                        boundary_cross = (filtered[:, 0] <= thresholds) & (prev_last > thresholds)
-                        for ch_idx in np.nonzero(boundary_cross)[0].tolist():
-                            self._spike_buffer.push(
-                                SpikeEvent(timestamp=ts_start, channel_index=ch_idx)
-                            )
-
-                    crossings = (filtered[:, 1:] <= thresholds[:, None]) & (
-                        filtered[:, :-1] > thresholds[:, None]
-                    )
-                    ch_hits, sample_hits = np.nonzero(crossings)
-                    for ch_idx, s_idx in zip(ch_hits.tolist(), sample_hits.tolist()):
-                        self._spike_buffer.push(
-                            SpikeEvent(timestamp=ts_start + s_idx + 1, channel_index=ch_idx)
-                        )
-                    prev_last = filtered[:, -1].copy()
-
-                    if active:
-                        ch_arr = np.asarray(active, dtype=np.int32)
-                        self._waveform_buffer.push(
-                            WaveformBlock(
-                                timestamp_start=ts_start,
-                                sample_rate_hz=hdr.sample_rate_hz,
-                                channel_indices=ch_arr,
-                                samples_uv=np.ascontiguousarray(filtered[ch_arr], dtype=np.float32),
-                            )
-                        )
-
-                    emitted_samples += spb
-                    if self._realtime:
-                        target_t = stream_start_t + (emitted_samples / hdr.sample_rate_hz)
-                        now = time.perf_counter()
-                        sleep_s = target_t - now
-                        if sleep_s > 0.001:
-                            time.sleep(sleep_s)
-                        elif sleep_s < -0.5:
-                            # 防止休眠或长时间挂起恢复后瞬间突发追赶
-                            stream_start_t = now - (emitted_samples / hdr.sample_rate_hz)
-                    else:
-                        time.sleep(0.0002)
-
-                if not self._loop:
+        first_timestamp: int | None = None
+        while not self._stop_event.is_set():
+            previous_end: int | None = None
+            prev_last: np.ndarray | None = None
+            for timestamp, filtered in self._iter_segments(hdr):
+                if self._stop_event.is_set():
                     return
-                loop_offset += max(spb * hdr.num_data_blocks, last_ts_end)
+                if first_timestamp is None:
+                    first_timestamp = timestamp
+                ts_start = timestamp + loop_offset
+                if self._realtime:
+                    # 按采样时钟调度，保留空档。长空档期间允许立即停止。
+                    elapsed = (ts_start - first_timestamp) / hdr.sample_rate_hz
+                    now = time.perf_counter()
+                    delay = stream_start_t + elapsed - now
+                    if delay > 0 and self._stop_event.wait(delay):
+                        return
+                    if delay < -0.5:
+                        stream_start_t = now - elapsed
+                if previous_end is not None and ts_start != previous_end:
+                    self._stream_gaps += 1
+                    prev_last = None
+                self._emit_segment(hdr, ts_start, filtered, prev_last)
+                previous_end = ts_start + filtered.shape[1]
+                prev_last = filtered[:, -1].copy()
+                if not self._realtime:
+                    time.sleep(0.0002)
+            if not self._loop:
+                return
+            assert previous_end is not None and first_timestamp is not None
+            # previous_end 已含上一轮偏移量；只扣除一次文件的首时间戳。
+            loop_offset = previous_end - first_timestamp
+
+    def _emit_segment(
+        self, hdr: RHDHeader, ts_start: int, filtered: np.ndarray, prev_last: np.ndarray | None
+    ) -> None:
+        with self._lock:
+            thresholds = np.asarray(
+                [self._thresholds_uv[ch] for ch in range(len(hdr.channels))], dtype=np.float32
+            )
+
+        # 仅对连续片段的边界判定首采样点过阈，绝不跨缺口拼接。
+        if prev_last is not None:
+            boundary = (filtered[:, 0] <= thresholds) & (prev_last > thresholds)
+            for ch_idx in np.flatnonzero(boundary).tolist():
+                self._spike_buffer.push(SpikeEvent(timestamp=ts_start, channel_index=ch_idx))
+        crossings = (filtered[:, 1:] <= thresholds[:, None]) & (
+            filtered[:, :-1] > thresholds[:, None]
+        )
+        sample_hits, ch_hits = np.nonzero(crossings.T)
+        for s_idx, ch_idx in zip(sample_hits.tolist(), ch_hits.tolist()):
+            self._spike_buffer.push(
+                SpikeEvent(timestamp=ts_start + s_idx + 1, channel_index=ch_idx)
+            )
+
+        # 通道切换与入队共用同一把锁，避免切换确认后旧布局再次入队。
+        with self._lock:
+            if self._active_channels:
+                channels = np.asarray(self._active_channels, dtype=np.int32)
+                self._waveform_buffer.push(
+                    WaveformBlock(
+                        timestamp_start=ts_start,
+                        sample_rate_hz=hdr.sample_rate_hz,
+                        channel_indices=channels,
+                        samples_uv=np.ascontiguousarray(filtered[channels]),
+                    )
+                )

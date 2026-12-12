@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStatusBar,
     QTabWidget,
@@ -28,12 +31,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..io import BaseDataSource, MockDataSource, RHDReplaySource, RHXClient
+from .. import __version__
+from ..io import BaseDataSource, MockDataSource, RHDReplaySource, RHXClient, read_rhd_header
 from ..sorting import list_sorters
 from .channel_detail_dialog import ChannelDetailDialog
 from .channel_grid import ChannelComparisonGrid
 from .heatmap_panel import HeatmapOverviewPanel
 from .raster_panel import JointRasterPanel
+from .session_report import session_report
 from .snaps_panel import TDTSnapsWorkbench
 from .state import (
     UIStateStore,
@@ -78,13 +83,21 @@ class MainWindow(QMainWindow):
         source_factory: Callable[[str], BaseDataSource] | None = None,
         calib_duration_s: float = 2.5,
         parent: QWidget | None = None,
+        *,
+        rhd_path: str | None = None,
+        initial_channel_count: int | None = None,
     ) -> None:
         super().__init__(parent)
         self._source_factory = source_factory or _default_source_factory
+        self._rhd_path = rhd_path
+        self._connected_key: str | None = None
         self._calib_duration_s = float(calib_duration_s)
-        self._grid_size = 32 if int(default_grid_size) == 32 else 16
+        self._grid_size = default_grid_size if default_grid_size in (16, 32, 64) else 16
         self._state = UIStateStore(num_channels=1024, sample_rate_hz=30000.0)
-        self._state.set_active_channels(list(range(self._grid_size)))
+        count = self._grid_size if initial_channel_count is None else initial_channel_count
+        if not 1 <= count <= self._grid_size:
+            raise ValueError("初始观察通道数超出所选网格范围")
+        self._state.set_active_channels(list(range(count)))
 
         available_sorters = list_sorters()
         registered_names = {item["name"] for item in available_sorters}
@@ -109,15 +122,16 @@ class MainWindow(QMainWindow):
         self._last_total_units: int = 0
         self._last_calib_style_key: str = ""
         self._last_dropped_warn: bool | None = None
+        self._last_displayed_error = ""
         self._ui_timer_active: bool = True
         self._ui_target_interval_ms: float = 30.0
 
-        self.setWindowTitle("Intan 1024 通道实时 Spike 分选监控系统")
+        self.setWindowTitle(f"Intan 实时分选 · {__version__}")
         self.resize(1360, 840)
         self.setStyleSheet(build_dark_stylesheet())
 
         self._setup_ui(available_sorters, default_source, initial_sorter)
-        self._sync_controls_state()
+        self._source_changed()
 
         # 非堆叠单次重装精准定时器（目标 ~33 FPS），避免 Windows 事件循环回调堆积
         self._ui_timer = QTimer(self)
@@ -162,14 +176,17 @@ class MainWindow(QMainWindow):
         row1.setSpacing(8)
         row1.addWidget(QLabel("数据源："))
         self.source_combo = QComboBox()
-        self.source_combo.addItem("MockDataSource（离线模拟）", "mock")
-        self.source_combo.addItem("RHXClient（Intan RHX TCP）", "rhx")
-        if default_source == "rhd":
-            self.source_combo.addItem("RHDReplay（本地 .rhd 回放）", "rhd")
+        self.source_combo.addItem("离线模拟", "mock")
+        self.source_combo.addItem("Intan RHX", "rhx")
+        self.source_combo.addItem("本地 RHD 回放", "rhd")
         src_idx = self.source_combo.findData(default_source)
         if src_idx >= 0:
             self.source_combo.setCurrentIndex(src_idx)
         row1.addWidget(self.source_combo)
+        self.open_replay_btn = QPushButton("打开回放…")
+        self.open_replay_btn.setToolTip("选择本地 .rhd 文件。请先停止当前采集并断开 RHX。")
+        self.open_replay_btn.clicked.connect(self.open_replay_file)
+        row1.addWidget(self.open_replay_btn)
 
         self.connect_btn = QPushButton("连接")
         self.connect_btn.setObjectName("PrimaryButton")
@@ -214,6 +231,10 @@ class MainWindow(QMainWindow):
         self.calib_progress.setFormat("未校准")
         row1.addWidget(self.calib_progress)
         row1.addStretch(1)
+        self.export_btn = QPushButton("导出联调记录")
+        self.export_btn.setToolTip("保存当前设置与性能摘要，不导出文件名、波形或原始日志")
+        self.export_btn.clicked.connect(self.export_session_report)
+        row1.addWidget(self.export_btn)
         ctrl_vbox.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -222,10 +243,13 @@ class MainWindow(QMainWindow):
         self.threshold_spin = QDoubleSpinBox()
         self.threshold_spin.setRange(-500.0, -5.0)
         self.threshold_spin.setSingleStep(5.0)
-        self.threshold_spin.setDecimals(1)
+        self.threshold_spin.setDecimals(0 if default_source == "rhx" else 1)
         self.threshold_spin.setValue(-50.0)
         self.threshold_spin.setSuffix(" µV")
+        self.threshold_spin.setKeyboardTracking(False)
+        self.threshold_spin.setToolTip("RHX 模式会写入激活通道的硬件检波阈值（整数微伏）")
         self.threshold_spin.valueChanged.connect(self._on_threshold_changed)
+        self.source_combo.currentIndexChanged.connect(self._source_changed)
         row2.addWidget(self.threshold_spin)
 
         row2.addWidget(QLabel("显示模式："))
@@ -253,6 +277,8 @@ class MainWindow(QMainWindow):
         self.grid_size_combo = QComboBox()
         self.grid_size_combo.addItem("16 通道", 16)
         self.grid_size_combo.addItem("32 通道", 32)
+        self.grid_size_combo.addItem("64 通道", 64)
+        self.grid_size_combo.setToolTip("按数据源实际通道数限制，超过 32 路自动使用紧凑网格")
         grid_idx = self.grid_size_combo.findData(self._grid_size)
         if grid_idx >= 0:
             self.grid_size_combo.setCurrentIndex(grid_idx)
@@ -270,12 +296,11 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.yscale_combo)
 
         row2.addWidget(self._make_vsep())
-        legend_label = QLabel(
-            "图例：灰白=原始  彩色=分选单元  粗线=模板  双击=聚类与ISI"
-        )
+        legend_label = QLabel("图例：灰白=原始  彩色=分选单元  粗线=模板  双击=聚类与ISI")
         legend_label.setObjectName("MutedLabel")
-        row2.addWidget(legend_label)
-        row2.addStretch(1)
+        legend_label.setToolTip(legend_label.text())
+        legend_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        row2.addWidget(legend_label, stretch=1)
         ctrl_vbox.addLayout(row2)
         root_layout.addWidget(control_bar)
 
@@ -327,8 +352,8 @@ class MainWindow(QMainWindow):
         status_bar = QStatusBar()
         self.setStatusBar(status_bar)
         self.fps_label = QLabel("UI 刷新: 0.0 FPS")
-        self.latency_label = QLabel("分选延迟: 0.00 ms")
-        self.dropped_label = QLabel("丢帧数: 0")
+        self.latency_label = QLabel("分选计算: 0.00 ms/块")
+        self.dropped_label = QLabel("丢帧数: — · 事件丢弃 —")
         self.active_ch_label = QLabel(f"激活通道: {self._grid_size} / 1024")
         self.calib_status_label = QLabel("校准状态: 未校准")
 
@@ -356,11 +381,90 @@ class MainWindow(QMainWindow):
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             QMessageBox.warning(self, title, message)
 
+    def _source_changed(self) -> None:
+        key = self.source_combo.currentData()
+        self.threshold_spin.setDecimals(0 if key == "rhx" else 1)
+        if key == "rhx":
+            self.heatmap_panel.set_filter_hint(
+                "连接会将当前阈值写入选中的 RHX 通道。请先核对阈值与通道。",
+                is_warning=True,
+            )
+        elif key == "rhd":
+            self.heatmap_panel.set_filter_hint(
+                "点击「打开回放…」选择 .rhd 文件，加载后点击「开始回放」。"
+            )
+        else:
+            self.heatmap_panel.set_filter_hint("模拟数据仅用于演示。连接后点击「开始采集」。")
+        self._sync_controls_state()
+
+    def open_replay_file(self) -> bool:
+        """先核对文件头，取消或无效文件均不替换当前数据源。"""
+        if self._worker.is_running or (self._worker.is_connected and self._connected_key == "rhx"):
+            return False
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开 Intan 记录", self._rhd_path or "", "Intan RHD (*.rhd *.RHD)"
+        )
+        if not path:
+            return False
+        try:
+            header = read_rhd_header(path)
+            if not header.channels or header.num_data_blocks < 1:
+                raise ValueError("没有可回放的放大器数据")
+        except Exception as exc:
+            self._report_error("回放文件无效", f"无法读取 RHD 文件，请核对格式与完整性。{exc}")
+            return False
+
+        if self._worker.is_connected:
+            self.disconnect_source()
+        self._rhd_path = path
+        self.source_combo.setCurrentIndex(self.source_combo.findData("rhd"))
+        return self.connect_source()
+
+    def export_session_report(self) -> bool:
+        """保存点按时刻的摘要，刻意不包含文件路径、设备名和原始错误文本。"""
+        if self._connected_key is None:
+            return False
+        report = session_report(
+            self._state.get_status_snapshot(),
+            source=self._connected_key,
+            sample_rate_hz=self._state.sample_rate_hz,
+            threshold_uv=self.worker.global_threshold_uv,
+            artifact_filter=self.artifact_reject_check.isChecked(),
+            fps=self._fps_ema,
+            grid_size=self._grid_size,
+            calibration_seconds=self._calib_duration_s,
+            backend=self.worker.calibration_backend,
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存联调记录", "intan-session.md", "Markdown (*.md)"
+        )
+        if not path:
+            return False
+        target = Path(path)
+        if target.suffix.lower() != ".md":
+            target = Path(path + ".md")
+        try:
+            with target.open("x", encoding="utf-8") as stream:
+                stream.write(report)
+        except FileExistsError:
+            self.heatmap_panel.set_filter_hint("同名文件已存在，请改名保存。", is_error=True)
+            return False
+        except OSError as exc:
+            self.heatmap_panel.set_filter_hint(f"保存失败，{exc}", is_error=True)
+            return False
+        self.heatmap_panel.set_filter_hint("联调记录已保存。分享前请复核实验信息。")
+        return True
+
     def connect_source(self) -> bool:
         """连接当前选中的数据源。"""
         source_key = str(self.source_combo.currentData() or "mock")
         try:
-            source = self._source_factory(source_key)
+            if source_key == "rhd":
+                if not self._rhd_path:
+                    return self.open_replay_file()
+                source = RHDReplaySource(self._rhd_path, realtime=True, loop=True)
+            else:
+                source = self._source_factory(source_key)
             meta = self._worker.connect(source)
         except NotImplementedError as exc:
             self._report_error("数据源暂未实现", str(exc))
@@ -371,18 +475,41 @@ class MainWindow(QMainWindow):
             self._sync_controls_state()
             return False
 
-        self.setWindowTitle(f"Intan {meta.num_channels} 通道实时 Spike 分选监控系统")
-        self.heatmap_panel.set_channels_metadata(meta.channels)
-        self.channel_grid.set_channels_metadata(meta.channels)
-        self._apply_active_channels(self._worker.active_channels[: self._grid_size])
-        self.heatmap_panel.set_filter_hint(
-            f"已连接 {meta.source_name}（{meta.num_channels} 通道 @ {meta.sample_rate_hz:.0f} Hz）"
+        self._connected_key = source_key
+        self.source_combo.setToolTip("")
+        self.setWindowTitle(
+            f"Intan 实时分选 · {__version__} · {self.source_combo.currentText()} · "
+            f"{meta.num_channels} 通道 / {meta.sample_rate_hz:g} Hz"
         )
+        for dialog in list(self._detail_dialogs.values()):
+            dialog.close()
+        self._last_heatmap_active = ()
+        self._last_hidden_tab_t = 0
+        self.heatmap_panel.set_channels_metadata(self._state.channels)
+        self.channel_grid.set_channels_metadata(self._state.channels)
+        self._apply_active_channels(self._worker.active_channels[: self._grid_size])
+        hint = (
+            f"已连接 {self.source_combo.currentText()} · "
+            f"{meta.num_channels} 路 @ {meta.sample_rate_hz:g} Hz"
+        )
+        if source_key == "rhd":
+            hint += " · 点击「开始回放」，文件将循环播放"
+            self.source_combo.setToolTip(Path(self._rhd_path).name)
+        elif source_key == "mock":
+            hint += " · 点击「开始采集」查看合成信号"
+        else:
+            hint += " · 换组会短暂中断波形并写入所选通道阈值"
+        self.heatmap_panel.set_filter_hint(hint)
         self._sync_controls_state()
         return True
 
     def disconnect_source(self) -> None:
         self._worker.disconnect()
+        self._connected_key = None
+        self.setWindowTitle(f"Intan 实时分选 · {__version__}")
+        self.source_combo.setToolTip("")
+        for dialog in list(self._detail_dialogs.values()):
+            dialog.close()
         self.heatmap_panel.set_filter_hint("已断开数据源连接")
         self._sync_controls_state()
 
@@ -393,11 +520,18 @@ class MainWindow(QMainWindow):
             self._report_error("启动采集失败", str(exc))
             self._sync_controls_state()
             return False
+        hint = {
+            "mock": "正在使用合成信号，可点击「校准分选」查看模板。",
+            "rhd": "正在循环回放，停止后再次开始将从头播放。",
+            "rhx": "正在接收 RHX 数据，切换通道组会短暂中断波形。",
+        }
+        self.heatmap_panel.set_filter_hint(hint[self._connected_key])
         self._sync_controls_state()
         return True
 
     def stop_acquisition(self) -> None:
         self._worker.stop_acquisition()
+        self.heatmap_panel.set_filter_hint("已停止，可导出联调记录或断开连接。")
         self._sync_controls_state()
 
     def _on_connect_clicked(self) -> None:
@@ -438,7 +572,15 @@ class MainWindow(QMainWindow):
             self._calib_duration_s = float(dur)
 
     def _on_threshold_changed(self, value: float) -> None:
-        self._worker.set_global_threshold(value)
+        try:
+            self._worker.set_global_threshold(value)
+        except Exception as exc:
+            self.threshold_spin.blockSignals(True)
+            self.threshold_spin.setValue(self._worker.global_threshold_uv)
+            self.threshold_spin.blockSignals(False)
+            self._report_error("阈值更新失败", str(exc))
+            self._sync_controls_state()
+            return
         self.channel_grid.set_threshold_uv(value)
         self.snaps_panel.set_threshold_uv(value)
 
@@ -476,12 +618,15 @@ class MainWindow(QMainWindow):
 
     def _select_focused_channel(self, channel_index: int) -> None:
         ch = int(channel_index)
+        if ch not in self._worker.active_channels:
+            return
         self._state.set_focused_channel(ch)
         self.channel_grid.set_selected_channel(ch)
         self.snaps_panel.set_channel(ch)
 
     def _on_grid_size_changed(self) -> None:
         new_size = int(self.grid_size_combo.currentData() or 16)
+        previous = self._grid_size
         self._grid_size = new_size
         self.heatmap_panel.set_grid_size(new_size)
 
@@ -496,41 +641,44 @@ class MainWindow(QMainWindow):
                     seen.add(ch)
                 if len(expanded) >= new_size:
                     break
-            self._apply_active_channels(expanded)
-        elif len(current) > new_size:
-            self._apply_active_channels(current[:new_size])
+            current = expanded
+        if not self._apply_active_channels(current[:new_size]):
+            self._set_grid_size(previous)
 
-    def _apply_active_channels(self, channel_indices: Sequence[int]) -> None:
+    def _apply_active_channels(self, channel_indices: Sequence[int]) -> bool:
         selected = [int(ch) for ch in channel_indices][: self._grid_size]
         if not selected:
-            return
+            return False
         try:
             self._worker.set_active_channels(selected)
         except Exception as exc:
             self._report_error("切换通道失败", str(exc))
-            return
+            self._sync_controls_state()
+            return False
         self.channel_grid.set_channels(selected)
-        if self._state.focused_channel not in selected:
-            self._select_focused_channel(selected[0])
+        self._select_focused_channel(self._state.focused_channel)
         self._sync_controls_state()
+        return True
+
+    def _set_grid_size(self, size: int) -> None:
+        self.grid_size_combo.blockSignals(True)
+        self.grid_size_combo.setCurrentIndex(self.grid_size_combo.findData(size))
+        self.grid_size_combo.blockSignals(False)
+        self._grid_size = size
+        self.heatmap_panel.set_grid_size(size)
 
     def _on_top_n_requested(self, top_n: int) -> None:
-        target_size = 32 if top_n >= 32 else 16
-        if self._grid_size != target_size:
-            idx = self.grid_size_combo.findData(target_size)
-            if idx >= 0:
-                self.grid_size_combo.blockSignals(True)
-                self.grid_size_combo.setCurrentIndex(idx)
-                self.grid_size_combo.blockSignals(False)
-            self._grid_size = target_size
-            self.heatmap_panel.set_grid_size(target_size)
-
+        target_size = 64 if top_n >= 64 else (32 if top_n >= 32 else 16)
+        previous = self._grid_size
         rates = self._state.get_firing_rates()
         top_channels = select_top_active_channels(rates, top_n=target_size)
         if not top_channels:
             self.heatmap_panel.set_filter_hint("当前暂无可用通道数据", is_error=True)
             return
-        self._apply_active_channels(top_channels)
+        self._set_grid_size(target_size)
+        if not self._apply_active_channels(top_channels):
+            self._set_grid_size(previous)
+            return
         self.heatmap_panel.set_filter_hint(
             f"已锁定全阵列最活跃 Top {len(top_channels)} 通道："
             f"{top_channels[:6]}{'...' if len(top_channels) > 6 else ''}"
@@ -548,7 +696,8 @@ class MainWindow(QMainWindow):
                 is_error=True,
             )
             return
-        self._apply_active_channels(sorted_channels)
+        if not self._apply_active_channels(sorted_channels):
+            return
         self.heatmap_panel.set_filter_hint(
             f"仅看已分选单元通道（共 {len(sorted_channels)} 个）："
             f"{sorted_channels[:8]}{'...' if len(sorted_channels) > 8 else ''}"
@@ -557,11 +706,10 @@ class MainWindow(QMainWindow):
     def _on_reset_channels_requested(self) -> None:
         total = self._state.get_status_snapshot().total_channels
         default_channels = list(range(min(self._grid_size, total)))
-        self._apply_active_channels(default_channels)
+        if not self._apply_active_channels(default_channels):
+            return
         self.heatmap_panel.search_input.clear()
-        self.heatmap_panel.set_filter_hint(
-            f"已重置为默认连续通道（0–{default_channels[-1]}）"
-        )
+        self.heatmap_panel.set_filter_hint(f"已重置为默认连续通道（0–{default_channels[-1]}）")
 
     def _open_channel_detail(self, channel_index: int) -> None:
         existing = self._detail_dialogs.get(channel_index)
@@ -587,9 +735,16 @@ class MainWindow(QMainWindow):
         status = self._state.get_status_snapshot()
 
         self.source_combo.setEnabled(not connected)
+        self.open_replay_btn.setEnabled(
+            not running and not (connected and self._connected_key == "rhx")
+        )
+        self.export_btn.setEnabled(self._connected_key is not None)
         self.connect_btn.setText("断开" if connected else "连接")
         self.acquire_btn.setEnabled(connected)
-        self.acquire_btn.setText("停止采集" if running else "开始采集")
+        if self.source_combo.currentData() == "rhd":
+            self.acquire_btn.setText("停止回放" if running else "开始回放")
+        else:
+            self.acquire_btn.setText("停止采集" if running else "开始采集")
         self.calibrate_btn.setEnabled(connected and running and not status.calibrating)
 
     def _on_timer_timeout(self) -> None:
@@ -597,7 +752,14 @@ class MainWindow(QMainWindow):
         self._on_ui_tick()
         if self._ui_timer_active:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            delay_ms = max(4, int(round(self._ui_target_interval_ms - elapsed_ms)))
+            # Qt 在本次回调返回后才绘图。高密度网格为绘图和采集留出时间，
+            # 避免上一次绘图刚结束就再次排队。
+            status = self._state.get_status_snapshot()
+            interval = self._ui_target_interval_ms
+            if status.active_channel_count > 32:
+                busy = status.calibrating or (status.pending_waveform_blocks or 0) > 8
+                interval = 100.0 if busy else 60.0
+            delay_ms = max(4, int(round(interval - elapsed_ms)))
             self._ui_timer.start(delay_ms)
 
     def _on_ui_tick(self) -> None:
@@ -647,8 +809,30 @@ class MainWindow(QMainWindow):
             self._refresh_open_dialogs()
 
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
-        self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms/块")
-        self.dropped_label.setText(f"丢帧数: {status.dropped_count}")
+        backlog = status.pending_waveform_blocks
+        queue = "" if backlog is None else f" · 待处理 {backlog} 块"
+        self.latency_label.setText(f"分选计算: {status.avg_batch_latency_ms:.2f} ms/块{queue}")
+        self.latency_label.setToolTip(
+            f"最近 30 块计算耗时，峰值 {status.peak_block_latency_ms:.2f} ms。"
+            f"最近一次校准拟合 {status.fit_duration_ms:.1f} ms。"
+            "不含采集、等待后续采样、排队及绘图时间。"
+        )
+        diagnostics = ""
+        if status.stream_gaps or status.layout_switches:
+            diagnostics = f" · 异常 {status.stream_gaps} · 换组 {status.layout_switches}"
+        if status.dropped_events is None and not status.dropped_count:
+            drops = "丢帧数: — · 事件丢弃 —"
+        elif status.dropped_events is None:
+            drops = f"丢弃条目: {status.dropped_count}"
+        else:
+            blocks = status.dropped_count - status.dropped_events
+            drops = f"丢帧数: {blocks} 块 · 事件丢弃 {status.dropped_events}"
+        self.dropped_label.setText(drops + diagnostics)
+        self.dropped_label.setToolTip(
+            "丢帧数包括覆盖的波形块、坏块及换组丢弃块。事件丢弃单列。"
+            "仅提供合计的数据源显示丢弃条目。"
+            "异常为时间戳跳变或坏块次数。换组会短暂中断波形，间断可能同时计入异常。"
+        )
         self.active_ch_label.setText(
             f"激活通道: {status.active_channel_count} / {status.total_channels}"
         )
@@ -660,17 +844,26 @@ class MainWindow(QMainWindow):
         status_text = f"校准状态: {status.calib_message}"
         if status.suppressed_artifact_count > 0:
             status_text = f"{status_text} | 已屏蔽伪迹: {status.suppressed_artifact_count}"
+        if status.last_error != self._last_displayed_error:
+            self._last_displayed_error = status.last_error
+            if status.last_error:
+                self.heatmap_panel.set_filter_hint(status.last_error, is_error=True)
+        if status.last_error:
+            status_text = status.last_error
+        self.calib_status_label.setToolTip(status_text)
+        if status.last_error and len(status_text) > 36:
+            status_text = status_text[:35] + "…"
         self.calib_status_label.setText(status_text)
 
-        if status.calibrating:
+        if status.last_error:
+            style_key = "error"
+            calib_color = ACCENT_DANGER
+        elif status.calibrating:
             style_key = "calibrating"
             calib_color = ACCENT_WARNING
         elif status.is_calibrated:
             style_key = "calibrated"
             calib_color = ACCENT_SUCCESS
-        elif status.last_error:
-            style_key = "error"
-            calib_color = ACCENT_DANGER
         else:
             style_key = "idle"
             calib_color = TEXT_MUTED
@@ -679,7 +872,7 @@ class MainWindow(QMainWindow):
             self._last_calib_style_key = style_key
             self.calib_status_label.setStyleSheet(f"color: {calib_color};")
 
-        dropped_warn = status.dropped_count > 0
+        dropped_warn = status.dropped_count > 0 or status.stream_gaps > 0
         if dropped_warn != self._last_dropped_warn:
             self._last_dropped_warn = dropped_warn
             drop_color = ACCENT_WARNING if dropped_warn else ACCENT_PRIMARY
@@ -720,6 +913,7 @@ def launch_gui(
     auto_connect: bool = True,
     auto_start: bool = False,
     rhd_path: str | None = None,
+    initial_channel_count: int | None = None,
 ) -> int:
     """配置 pyqtgraph 与 PySide6 应用并启动主监控窗口。"""
     pg.setConfigOptions(antialias=False, useOpenGL=False)
@@ -728,20 +922,14 @@ def launch_gui(
     if app is None:
         app = QApplication(sys.argv)
 
-    def _source_factory(source_key: str) -> BaseDataSource:
-        if source_key == "rhd":
-            if not rhd_path:
-                raise ValueError("未指定 .rhd 回放文件路径（请通过 --rhd 传入）")
-            return RHDReplaySource(rhd_path=rhd_path, realtime=True, loop=True)
-        return _default_source_factory(source_key)
-
     window = MainWindow(
         default_source=default_source,
         default_sorter=default_sorter,
         default_grid_size=default_grid_size,
         auto_connect=auto_connect,
         auto_start=auto_start,
-        source_factory=_source_factory,
+        rhd_path=rhd_path,
+        initial_channel_count=initial_channel_count,
     )
     # 防止在外部已创建 QApplication 的场景下局部引用被提前垃圾回收
     app._intan_main_window = window  # type: ignore[attr-defined]

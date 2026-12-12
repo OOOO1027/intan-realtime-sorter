@@ -188,12 +188,19 @@ class JointRasterPanel(QFrame):
 
         self.plot_widget.setXRange(snap.window_start_s, snap.window_end_s, padding=0.01)
 
+        count_label = "缓存脉冲" if snap.history_truncated else "窗口内脉冲"
+        info = f"单元轨道: {len(snap.row_labels)} | {count_label}: {snap.event_count}"
+        if snap.x_seconds.size < snap.event_count:
+            info += f"（抽样显示 {snap.x_seconds.size}）"
+        if snap.history_truncated:
+            info += " | 部分历史已覆盖"
+        self._info_label.setText(info)
+
         if snap.x_seconds.size == 0:
             for uid, item in self._scatter_items.items():
                 if self._bucket_has_data[uid]:
                     item.setData(x=[], y=[])
                     self._bucket_has_data[uid] = False
-            self._info_label.setText(f"单元轨道: {len(snap.row_labels)} | 窗口内脉冲: 0")
             return
 
         uids = snap.point_unit_ids
@@ -206,7 +213,3 @@ class JointRasterPanel(QFrame):
             elif self._bucket_has_data[uid]:
                 item.setData(x=[], y=[])
                 self._bucket_has_data[uid] = False
-
-        self._info_label.setText(
-            f"单元轨道: {len(snap.row_labels)} | 窗口内脉冲: {snap.x_seconds.size}"
-        )

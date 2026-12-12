@@ -819,3 +819,193 @@ def test_channel_grid_skips_offscreen_tiles_and_repaints_on_scroll(qapp) -> None
     finally:
         grid.close()
         qapp.processEvents()
+
+
+def test_window_reports_stream_fault_and_keeps_layout_if_switch_rejected(qapp):
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    class RefusingSource(MockDataSource):
+        last_error = None
+
+        def set_active_waveform_channels(self, channel_indices):
+            if 31 in channel_indices:
+                raise RuntimeError("通道 31 不可用")
+            super().set_active_waveform_channels(channel_indices)
+
+    source = RefusingSource(num_channels=32)
+    win = MainWindow(source_factory=lambda _: source, auto_connect=True, auto_start=True)
+    try:
+        win.grid_size_combo.setCurrentIndex(win.grid_size_combo.findData(32))
+        assert win.grid_size_combo.currentData() == 16
+        assert win.worker.active_channels == win.channel_grid.active_channels == list(range(16))
+        assert win.state.get_active_channels() == source._active_channels == list(range(16))
+        win._on_ui_tick()
+        assert "不可用" in win.calib_status_label.text()
+        win.state.set_calibration_status(False, 100, "已校准", True)
+        source.last_error = "5001 波形连接已关闭"
+        assert _pump_events_until(qapp, lambda: not win.worker.is_running)
+        win._on_ui_tick()
+        assert "5001" in win.calib_status_label.text()
+        assert "5001" in win.heatmap_panel.filter_hint_label.text()
+        assert win.connect_btn.text() == "连接" and not win.acquire_btn.isEnabled()
+    finally:
+        win.close()
+
+
+def test_replay_picker_cancel_and_invalid_file_preserve_source(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    source = MockDataSource(num_channels=8)
+    win = MainWindow(source_factory=lambda _: source, auto_connect=True)
+    try:
+        invalid = tmp_path / "损坏的 合成记录.rhd"
+        invalid.write_bytes(b"not an Intan header")
+        choices = iter(["", str(invalid)])
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (next(choices), ""))
+        assert win.open_replay_btn.isEnabled()
+        assert not win.open_replay_file()
+        assert not win.state.get_status_snapshot().last_error
+        assert not win.open_replay_file()
+        assert "RHD" in win.state.get_status_snapshot().last_error
+        assert source.is_connected() and win.source_combo.currentData() == "mock"
+        assert win.worker.active_channels == list(range(8))
+        assert win.acquire_btn.isEnabled() and not win.worker.is_running
+    finally:
+        win.close()
+
+
+def test_replay_picker_unicode_path_loops_and_locks_during_playback(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+    from test_rhd_replay import _build_synthetic_rhd
+
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    path = tmp_path / "合成记录 仅测试.rhd"
+    _build_synthetic_rhd(path, num_channels=4, num_blocks=2)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+    source = MockDataSource(num_channels=8)
+    win = MainWindow(source_factory=lambda _: source, auto_connect=True)
+    try:
+        win.open_replay_btn.click()
+        assert not source.is_connected()
+        assert win.source_combo.currentData() == "rhd"
+        assert win.source_combo.toolTip() == path.name
+        assert win.worker.active_channels == [0, 1, 2, 3]
+        assert win.state.sample_rate_hz == 20000
+        assert win.acquire_btn.text() == "开始回放"
+        assert win.worker.is_connected and not win.worker.is_running
+
+        def unexpected_picker(*_):
+            pytest.fail("回放运行期间不应再次打开文件对话框")
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", unexpected_picker)
+        for _ in range(2):
+            win.acquire_btn.click()
+            assert win.worker.is_running and win.acquire_btn.text() == "停止回放"
+            assert not win.source_combo.isEnabled() and not win.open_replay_btn.isEnabled()
+            assert not win.open_replay_file()
+            # 累积的连续波形必须超过文件总时长，才能证明确实进入下一轮。
+            assert _pump_events_until(
+                qapp,
+                lambda: win.state.get_focused_trace_snapshot().duration_s > 2 * 128 / 20000,
+            )
+            win.acquire_btn.click()
+            assert win.worker.is_connected and not win.worker.is_running
+            assert win.open_replay_btn.isEnabled() and win.acquire_btn.text() == "开始回放"
+            assert win.export_btn.isEnabled() and not win.calibrate_btn.isEnabled()
+        win.connect_btn.click()
+        assert win.source_combo.isEnabled() and not win.export_btn.isEnabled()
+        assert not win.source_combo.toolTip()
+    finally:
+        win.close()
+
+
+def test_replay_picker_cannot_replace_connected_rhx(qapp, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    source = MockDataSource(num_channels=8)
+    win = MainWindow(default_source="rhx", source_factory=lambda _: source, auto_connect=True)
+    try:
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: pytest.fail("不应弹窗"))
+        assert not win.open_replay_btn.isEnabled()
+        assert not win.open_replay_file()
+        assert source.is_connected() and not win.worker.is_running
+        win.disconnect_source()
+        assert win.open_replay_btn.isEnabled()
+    finally:
+        win.close()
+
+
+def test_export_session_report_is_private_exclusive_and_session_scoped(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+    from test_rhd_replay import _build_synthetic_rhd
+
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    path = tmp_path / "私有标记 记录.rhd"
+    _build_synthetic_rhd(path, num_channels=4)
+    target = tmp_path / "联调 记录.md"
+    choices = iter(["", str(target.with_suffix("")), str(target)])
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_: (next(choices), ""))
+    win = MainWindow(default_source="rhd", rhd_path=str(path))
+    try:
+        assert not win.export_btn.isEnabled() and not win.export_session_report()
+        assert win.connect_source() and win.export_btn.isEnabled()
+        win.threshold_spin.setValue(-64.5)
+        win.state.set_error(f"原始错误文本 {path}")
+        win.state.set_calibration_status(False, 0, f"私有校准消息 {path}")
+        win.state.record_snippets(
+            [SpikeSnippet(12345678, 0, np.full(60, -98765.0, dtype=np.float32), 1)]
+        )
+        assert not win.export_session_report() and not target.exists()
+        win.export_btn.click()
+        report = target.read_text(encoding="utf-8")
+        assert "本地 RHD 回放" in report and "20000 Hz" in report and "-64.5 µV" in report
+        assert "| 存在错误提示 | 是 |" in report
+        for private in (
+            str(tmp_path), path.stem, "原始错误文本", "私有校准消息", "12345678", "98765"
+        ):
+            assert private not in report
+
+        win.threshold_spin.setValue(-70.0)
+        assert not win.export_session_report()
+        assert "已存在" in win.heatmap_panel.filter_hint_label.text()
+        assert target.read_text(encoding="utf-8") == report
+        win.disconnect_source()
+        assert not win.export_btn.isEnabled() and not win.export_session_report()
+    finally:
+        win.close()
+
+
+def test_initial_eight_channels_and_top64_restore_top16(qapp, monkeypatch):
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    source = _SpyMockSource(num_channels=96)
+    win = MainWindow(initial_channel_count=8, source_factory=lambda _: source, auto_connect=True)
+    try:
+        win.show()
+        qapp.processEvents()
+        first = list(range(8))
+        assert win.grid_size_combo.currentData() == 16
+        assert source.channel_switch_history[-1] == win.channel_grid.active_channels == first
+        assert win.state.get_active_channels() == win.worker.active_channels == first
+        rates = np.arange(96, dtype=np.float32)
+        monkeypatch.setattr(win.state, "get_firing_rates", lambda: rates)
+        grid = win.channel_grid
+        for size, button in [(64, win.heatmap_panel.top64_btn), (16, win.heatmap_panel.top16_btn)]:
+            button.click()
+            qapp.processEvents()
+            selected = list(range(95, 95 - size, -1))
+            assert win.grid_size_combo.currentData() == size
+            assert win.worker.active_channels == source.channel_switch_history[-1] == selected
+            assert win.state.get_active_channels() == grid.active_channels == selected
+            assert win.state.focused_channel == win.snaps_panel.focused_channel == 95
+            assert grid._compact.isVisible() == (size == 64)
+            assert grid._tiles[0].isVisible() == (size == 16)
+    finally:
+        win.close()
+        qapp.processEvents()

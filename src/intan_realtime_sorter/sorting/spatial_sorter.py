@@ -4,20 +4,61 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import numpy as np
 from sklearn.decomposition import PCA
-from sklearn.mixture import GaussianMixture
 
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
 from .online_sorter import (
+    _fit_gmm_labels,
     _StreamingBlockDetector,
     compute_isi_violation_rate,
     estimate_noise_std_uv,
     merge_similar_clusters,
 )
 from .registry import register_sorter
+
+
+class _SpatialBlockDetector(_StreamingBlockDetector):
+    """在共模判决后，再等组内去重窗口结束。校准和在线各自保存上下文。"""
+
+    def __init__(self, group_window_samples: int, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._group_window = group_window_samples
+        self._tail_len += group_window_samples + 2  # 提取主峰 ±2 点各通道幅值
+        self.pending_groups: dict[int, list[tuple[int, SpikeSnippet]]] = {}
+
+    def _clear_context(self) -> None:
+        super()._clear_context()
+        self.pending_groups.clear()
+
+    def group_winners(self, gid: int, snippets: list[SpikeSnippet]) -> list[SpikeSnippet]:
+        """按首个峰值起窗，仅保留窗内负峰最深的通道。"""
+        clusters = self.pending_groups.pop(gid, [])
+        for snip in sorted(snippets, key=lambda s: (s.timestamp, s.channel_index)):
+            if not clusters or snip.timestamp - clusters[-1][0] > self._group_window:
+                clusters.append((snip.timestamp, snip))
+            elif snip.waveform_uv.min() < clusters[-1][1].waveform_uv.min():
+                clusters[-1] = clusters[-1][0], snip
+
+        # 各组按获胜峰值而非起窗时间统一发布，避免晚出的峰值排在另一组早峰之前。
+        winners: list[SpikeSnippet] = []
+        for start, winner in clusters:
+            if winner.timestamp + self._group_window < self.stable_before:
+                winners.append(winner)
+            else:
+                self.pending_groups.setdefault(gid, []).append((start, winner))
+        return winners
+
+
+class _GroupEvents(NamedTuple):
+    """实际参与空间特征的通道，按通道号排序，不依赖波形矩阵行序。"""
+
+    channels: tuple[int, ...]
+    winners: list[SpikeSnippet]
+    features: np.ndarray
 
 
 class _SpatialGroupModel:
@@ -27,6 +68,7 @@ class _SpatialGroupModel:
         self,
         group_id: int,
         group_channels: list[int],
+        calibration_channels: tuple[int, ...],
         n_components: int = 3,
         sample_rate_hz: float = 30000.0,
         rejection_sigma: float = 4.0,
@@ -34,6 +76,7 @@ class _SpatialGroupModel:
     ) -> None:
         self.group_id = group_id
         self.group_channels = sorted(group_channels)
+        self.calibration_channels = calibration_channels
         self.n_components = n_components
         self.sample_rate_hz = sample_rate_hz
         self.rejection_sigma = float(rejection_sigma)
@@ -78,36 +121,7 @@ class _SpatialGroupModel:
         projected64 = pca.fit_transform(spatial_vectors).astype(np.float64)
         projected = projected64.astype(np.float32)
 
-        min_cluster_size = max(5, int(0.08 * n_samples))
-        max_k = min(max_units, max(1, n_samples // max(6, min_cluster_size)))
-        best_gmm: GaussianMixture | None = None
-        best_bic = float("inf")
-        for k in range(1, max_k + 1):
-            gmm = GaussianMixture(
-                n_components=k,
-                covariance_type="full",
-                reg_covar=1e-2,
-                random_state=random_state,
-            )
-            try:
-                gmm.fit(projected64)
-                cand_labels = gmm.predict(projected64)
-                if k > 1:
-                    _, counts = np.unique(cand_labels, return_counts=True)
-                    if int(np.min(counts)) < min_cluster_size:
-                        continue
-                bic = float(gmm.bic(projected64))
-            except ValueError:
-                continue
-            if bic < best_bic:
-                best_bic = bic
-                best_gmm = gmm
-
-        if best_gmm is None:
-            labels = np.zeros(n_samples, dtype=np.int32)
-        else:
-            labels = best_gmm.predict(projected64)
-
+        labels = _fit_gmm_labels(projected64, max_units, random_state)
         waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
         all_ts = np.asarray([s.timestamp for s in snippets], dtype=np.int64)
         winner_chs = np.asarray([s.channel_index for s in snippets], dtype=np.int32)
@@ -184,6 +198,7 @@ class _SpatialGroupModel:
                         "algorithm": "spatial_pca_gmm",
                         "group_id": self.group_id,
                         "group_channels": list(self.group_channels),
+                        "calibration_channels": list(self.calibration_channels),
                         "n_calib_spikes": int(np.sum(mask)),
                         "isi_violation_rate": isi_viol,
                         "snr": snr,
@@ -205,15 +220,12 @@ class _SpatialGroupModel:
         self._cluster_unit_ids = np.asarray(unit_ids, dtype=np.int32)
         return self.templates
 
-    def predict(
-        self,
-        snippets: Sequence[SpikeSnippet],
-        spatial_vectors: np.ndarray,
-    ) -> list[SpikeSnippet]:
-        if not snippets:
-            return []
-        if not self.is_calibrated:
-            return list(snippets)
+    def predict(self, events: _GroupEvents) -> list[SpikeSnippet]:
+        # 变更邻域后，即使维数相同也不能沿用旧主通道、投影或单元编号。
+        if events.channels != self.calibration_channels or not self.is_calibrated:
+            return events.winners
+        snippets = events.winners
+        spatial_vectors = events.features
 
         assert self._pca_mean is not None
         assert self._pca_components_T is not None
@@ -261,7 +273,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
     """基于 ProbeGeometry 的多通道局部联合聚类分选器（支持跨通道同步去重）。"""
 
     name = "spatial_pca_gmm"
-    display_name = "多通道空间联合分选 (ProbeGeometry + PCA/GMM)"
+    display_name = "空间 PCA/GMM (无坐标时按通道号分组)"
     supports_multichannel = True
 
     def __init__(
@@ -311,6 +323,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         self._probe_geometry: ProbeGeometry | None = None
         self._ch_to_group: dict[int, int] = {}
         self._group_channels: dict[int, list[int]] = {}
+        self._fallback_groups: set[int] = set()
         self._models: dict[int, _SpatialGroupModel] = {}
         self._detector = self._make_detector()
 
@@ -332,8 +345,9 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
     def _coincidence_window_samples(self) -> int:
         return max(2, int(round(2.0 * self._coincidence_window_ms * self._sample_rate_hz / 1000.0)))
 
-    def _make_detector(self) -> _StreamingBlockDetector:
-        return _StreamingBlockDetector(
+    def _make_detector(self) -> _SpatialBlockDetector:
+        return _SpatialBlockDetector(
+            group_window_samples=self._coincidence_samples,
             pre_samples=self._pre_samples,
             post_samples=self._post_samples,
             refractory_samples=self._refractory_samples(),
@@ -349,9 +363,10 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         thresholds_uv: dict[int, float] | float = -50.0,
         probe_geometry: ProbeGeometry | None = None,
     ) -> None:
+        self.reset()
         self._sample_rate_hz = float(sample_rate_hz)
         self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+            thresholds_uv.copy() if isinstance(thresholds_uv, dict) else float(thresholds_uv)
         )
         if probe_geometry is not None:
             probe_geometry.validate()
@@ -368,6 +383,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
     def _rebuild_spatial_groups(self, probe_geometry: ProbeGeometry | None) -> None:
         self._ch_to_group.clear()
         self._group_channels.clear()
+        self._fallback_groups.clear()
         if probe_geometry is None or probe_geometry.channel_indices.size == 0:
             return
 
@@ -417,66 +433,61 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         gid = self._ch_to_group.get(channel_index)
         if gid is not None:
             return gid, self._group_channels[gid]
-        # 未提供探针坐标时按连续 max_group_size 通道自动划分局部电极组
+        # 若只提供部分几何，回退分组不得覆盖已有电极归属或与显式组号相撞。
+        base = (channel_index // self._max_group_size) * self._max_group_size
+        members = [
+            ch for ch in range(base, base + self._max_group_size) if ch not in self._ch_to_group
+        ]
         auto_gid = -1 - (channel_index // self._max_group_size)
-        if auto_gid not in self._group_channels:
-            base = (channel_index // self._max_group_size) * self._max_group_size
-            members = list(range(base, base + self._max_group_size))
-            self._group_channels[auto_gid] = members
-            for ch in members:
-                self._ch_to_group[ch] = auto_gid
-        return auto_gid, self._group_channels[auto_gid]
+        while auto_gid in self._group_channels:
+            auto_gid -= 1
+        self._group_channels[auto_gid] = members
+        self._fallback_groups.add(auto_gid)
+        for ch in members:
+            self._ch_to_group[ch] = auto_gid
+        return auto_gid, members
 
     def _extract_group_events(
         self,
         block: WaveformBlock,
-        detector: _StreamingBlockDetector,
-    ) -> dict[int, tuple[list[SpikeSnippet], np.ndarray]]:
+        detector: _SpatialBlockDetector,
+    ) -> dict[int, _GroupEvents]:
         """检测并按空间组去重同时间戳跨通道重复触发，提取波形+空间幅值联合向量。"""
         raw_snippets, combined_samples, combined_ts_start = detector.process_block(
             block,
             thresholds_uv=self._thresholds_uv,
         )
-        if not raw_snippets:
+        if not raw_snippets and not detector.pending_groups:
             return {}
 
         ch_to_row = {int(ch): row for row, ch in enumerate(block.channel_indices.tolist())}
-        per_group_raw: dict[int, list[SpikeSnippet]] = defaultdict(list)
+        per_group_raw: dict[int, list[SpikeSnippet]] = defaultdict(
+            list, {gid: [] for gid in detector.pending_groups}
+        )
         for snip in raw_snippets:
             gid, _ = self._resolve_group(snip.channel_index)
             per_group_raw[gid].append(snip)
 
         n_samples = combined_samples.shape[1]
-        extracted: dict[int, tuple[list[SpikeSnippet], np.ndarray]] = {}
+        extracted: dict[int, _GroupEvents] = {}
 
         for gid, snips in per_group_raw.items():
-            # 按时间和峰值深度排序，做同组时间窗内共发去重（只保留负峰最深的主通道）
-            snips.sort(key=lambda s: s.timestamp)
-            winners: list[SpikeSnippet] = []
-            cluster: list[SpikeSnippet] = [snips[0]]
-            for snip in snips[1:]:
-                if snip.timestamp - cluster[0].timestamp <= self._coincidence_samples:
-                    cluster.append(snip)
-                else:
-                    winners.append(min(cluster, key=lambda s: float(np.min(s.waveform_uv))))
-                    cluster = [snip]
-            winners.append(min(cluster, key=lambda s: float(np.min(s.waveform_uv))))
+            winners = detector.group_winners(gid, snips)
+            if not winners:
+                continue
 
-            group_chs = self._group_channels[gid]
-            g_len = len(group_chs)
+            # 组中未订阅的通道不是零幅值测量，不参与建模。
+            channels = tuple(ch for ch in self._group_channels[gid] if ch in ch_to_row)
+            rows = [ch_to_row[ch] for ch in channels]
             feat_rows: list[np.ndarray] = []
             for win in winners:
                 peak_idx = win.timestamp - combined_ts_start
                 lo = max(0, peak_idx - 2)
                 hi = min(n_samples, peak_idx + 3)
-                spatial_amps = np.zeros(g_len, dtype=np.float32)
-                for slot_idx, ch in enumerate(group_chs):
-                    row = ch_to_row.get(ch)
-                    if row is not None and lo < hi:
-                        spatial_amps[slot_idx] = float(np.min(combined_samples[row, lo:hi]))
+                spatial_amps = combined_samples[rows, lo:hi].min(axis=1)
                 feat_rows.append(np.concatenate([win.waveform_uv, spatial_amps]))
 
-            extracted[gid] = (winners, np.vstack(feat_rows).astype(np.float32))
+            extracted[gid] = _GroupEvents(channels, winners, np.vstack(feat_rows))
 
         return extracted
 
@@ -500,24 +511,28 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         calib_detector = self._make_detector()
         group_snips: dict[int, list[SpikeSnippet]] = defaultdict(list)
         group_feats: dict[int, list[np.ndarray]] = defaultdict(list)
+        layouts: dict[int, set[tuple[int, ...]]] = defaultdict(set)
 
         for block in blocks:
             extracted = self._extract_group_events(block, calib_detector)
-            for gid, (winners, feats) in extracted.items():
-                group_snips[gid].extend(winners)
-                group_feats[gid].append(feats)
+            for gid, events in extracted.items():
+                layouts[gid].add(events.channels)
+                group_snips[gid].extend(events.winners)
+                group_feats[gid].append(events.features)
 
         self._models.clear()
         self._detector.reset()
         all_templates: list[UnitTemplate] = []
         for gid in sorted(group_snips):
             snips = group_snips[gid]
-            if len(snips) < self._min_calib_spikes:
+            # 混合邻域校准会让相同特征维度代表不同电极，仅跳过受影响的组。
+            if len(layouts[gid]) != 1 or len(snips) < self._min_calib_spikes:
                 continue
             feat_mat = np.vstack(group_feats[gid]).astype(np.float32)
             model = _SpatialGroupModel(
                 group_id=gid,
                 group_channels=self._group_channels[gid],
+                calibration_channels=next(iter(layouts[gid])),
                 n_components=self._n_components,
                 sample_rate_hz=self._sample_rate_hz,
                 rejection_sigma=self._rejection_sigma,
@@ -531,6 +546,11 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
                 per_ch_noise=per_ch_noise,
             )
             if tpls:
+                grouping = (
+                    "channel_index_fallback" if gid in self._fallback_groups else "probe_geometry"
+                )
+                for tpl in tpls:
+                    tpl.extra["grouping_source"] = grouping
                 self._models[gid] = model
                 all_templates.extend(tpls)
 
@@ -542,12 +562,9 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
             return []
 
         results: list[SpikeSnippet] = []
-        for gid, (winners, feats) in extracted.items():
+        for gid, events in extracted.items():
             model = self._models.get(gid)
-            if model is not None and model.is_calibrated:
-                results.extend(model.predict(winners, feats))
-            else:
-                results.extend(winners)
+            results.extend(model.predict(events) if model is not None else events.winners)
 
         results.sort(key=lambda s: (s.timestamp, s.channel_index))
         return results

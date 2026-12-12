@@ -148,3 +148,16 @@ def test_mock_source_contract_and_channel_switching() -> None:
     finally:
         source.disconnect()
         assert source.is_connected() is False
+
+
+def test_mock_global_events_are_independent_of_waveform_subscription():
+    left = MockDataSource(num_channels=64, active_channels=[0, 1], seed=43)
+    right = MockDataSource(num_channels=64, active_channels=list(range(32, 64)), seed=43)
+    for i in range(40):
+        if i == 10:
+            left.set_active_waveform_channels([22, 21, 20])
+        left._emit_one_block()
+        right._emit_one_block()
+    events = left.poll_spike_events()
+    assert events == right.poll_spike_events()
+    assert {ev.channel_index for ev in events} == set(range(64))

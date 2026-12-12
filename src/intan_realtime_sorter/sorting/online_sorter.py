@@ -121,18 +121,39 @@ def merge_similar_clusters(
     return np.asarray([remap[int(x)] for x in merged.tolist()], dtype=np.int32)
 
 
-def _select_gmm_labels(
-    projected64: np.ndarray,
-    waveforms: np.ndarray,
-    max_units: int,
-    random_state: int = 42,
-) -> np.ndarray:
-    """带最小簇规模约束的 BIC GMM 聚类，并在聚类后合并同类子簇。"""
-    n_samples = waveforms.shape[0]
-    min_cluster_size = max(5, int(0.08 * n_samples))
-    max_k = min(max_units, max(1, n_samples // max(6, min_cluster_size)))
+def _valid_cluster_sizes(
+    projected: np.ndarray, labels: np.ndarray, n_components: int
+) -> bool:
+    """保留常规最小簇约束，低占比簇须有足够样本且与其他簇明显分离。"""
+    counts = np.bincount(labels, minlength=n_components)
+    min_size = max(5, int(0.08 * len(labels)))
+    if counts.min() >= min_size:
+        return True
+    if counts.min() < 12:
+        return False
 
-    best_gmm: GaussianMixture | None = None
+    # 仅对低于 8% 的候选簇额外检验，要求两簇的 95% 特征半径不相交。
+    clusters = [projected[labels == i] for i in range(n_components)]
+    centers = np.vstack([points.mean(axis=0) for points in clusters])
+    radii = np.array([
+        np.percentile(np.linalg.norm(points - center, axis=1), 95)
+        for points, center in zip(clusters, centers)
+    ])
+    for idx in np.flatnonzero(counts < min_size):
+        distances = np.linalg.norm(centers - centers[idx], axis=1)
+        distances[idx] = np.inf
+        if np.any(distances <= radii + radii[idx]):
+            return False
+    return True
+
+
+def _fit_gmm_labels(
+    projected64: np.ndarray, max_units: int, random_state: int
+) -> np.ndarray:
+    """按 BIC 选出有足够样本支持的 GMM，合并相似模板由各插件按空间分组执行。"""
+    n_samples = projected64.shape[0]
+    max_k = min(max_units, max(1, n_samples // 6))
+    best_labels = np.zeros(n_samples, dtype=np.int32)
     best_bic = float("inf")
     for k in range(1, max_k + 1):
         gmm = GaussianMixture(
@@ -144,21 +165,24 @@ def _select_gmm_labels(
         try:
             gmm.fit(projected64)
             cand_labels = gmm.predict(projected64)
-            if k > 1:
-                _, counts = np.unique(cand_labels, return_counts=True)
-                if int(np.min(counts)) < min_cluster_size:
-                    continue
+            if k > 1 and not _valid_cluster_sizes(projected64, cand_labels, k):
+                continue
             bic = float(gmm.bic(projected64))
         except ValueError:
             continue
         if bic < best_bic:
             best_bic = bic
-            best_gmm = gmm
+            best_labels = cand_labels
+    return best_labels
 
-    if best_gmm is None:
-        return np.zeros(n_samples, dtype=np.int32)
 
-    raw_labels = best_gmm.predict(projected64)
+def _select_gmm_labels(
+    projected64: np.ndarray,
+    waveforms: np.ndarray,
+    max_units: int,
+    random_state: int = 42,
+) -> np.ndarray:
+    raw_labels = _fit_gmm_labels(projected64, max_units, random_state)
     return merge_similar_clusters(raw_labels, waveforms)
 
 
@@ -168,8 +192,12 @@ def _build_threshold_array(
 ) -> np.ndarray:
     num_channels = channel_indices.shape[0]
     if isinstance(thresholds_uv, dict):
+        # dict.get 不会调用 defaultdict 的 default_factory，需显式保留全局阈值。
+        default = -50.0
+        if isinstance(thresholds_uv, defaultdict) and thresholds_uv.default_factory is not None:
+            default = float(thresholds_uv.default_factory())
         return np.fromiter(
-            (float(thresholds_uv.get(int(ch), -50.0)) for ch in channel_indices.tolist()),
+            (thresholds_uv.get(ch, default) for ch in channel_indices.tolist()),
             dtype=np.float32,
             count=num_channels,
         )[:, None]
@@ -264,14 +292,19 @@ class _StreamingBlockDetector:
         self.coincidence_min_channels = max(2, int(coincidence_min_channels))
         self.coincidence_window_samples = max(0, int(coincidence_window_samples))
 
-        self._tail_len = self.pre_samples + self.post_samples + self.peak_search_window + 1
+        self._tail_len = (
+            self.pre_samples + self.post_samples + self.peak_search_window
+            + self.coincidence_window_samples + 1
+        )
         self._tail: np.ndarray | None = None
         self._tail_ts_start: int = 0
         self._tail_end_ts: int = 0
         self._next_cross_ts: int = 0
         self._channel_indices: np.ndarray | None = None
         self._next_allowed_ts: dict[int, int] = {}
-        self._recent_event_ts: list[tuple[int, int]] = []
+        self._pending: list[tuple[SpikeSnippet, bool]] = []
+        self._sample_rate_hz: float | None = None
+        self.stable_before: int = 0
         self._suppressed_artifact_count: int = 0
 
     @property
@@ -284,82 +317,70 @@ class _StreamingBlockDetector:
         self._tail_end_ts = 0
         self._next_cross_ts = 0
         self._channel_indices = None
-        self._next_allowed_ts.clear()
-        self._recent_event_ts.clear()
+        self._sample_rate_hz = None
+        self._clear_context()
         self._suppressed_artifact_count = 0
+
+    def _clear_context(self) -> None:
+        self._next_allowed_ts.clear()
+        self._pending.clear()
+        self.stable_before = 0
 
     def _filter_coincident_artifacts(
         self,
         snippets: list[SpikeSnippet],
         num_channels: int,
     ) -> list[SpikeSnippet]:
-        """抑制短时间窗内跨多通道同步触发的电刺激/共模伪迹（O(N) 滑窗）。"""
-        if (
-            not self.reject_coincident_artifacts
-            or not snippets
-            or num_channels < self.coincidence_min_channels
-        ):
+        """只发布完整经过共发判定窗的事件，等待期间保留其伪迹判定。"""
+        self.stable_before = self._next_cross_ts
+        if not self.reject_coincident_artifacts or num_channels < self.coincidence_min_channels:
+            # 若用户关闭过滤，仍尊重已判定的结果，未判定的事件随本块释放。
+            if self._pending:
+                snippets = [s for s, rejected in self._pending if not rejected] + snippets
+                self._pending.clear()
             return snippets
 
-        min_hits = max(6, int(math.ceil(self.coincidence_artifact_ratio * num_channels)))
         win = self.coincidence_window_samples
-        max_hist_ts = max(s.timestamp for s in snippets)
-        recent = [
-            (ts, ch)
-            for ts, ch in self._recent_event_ts
-            if max_hist_ts - ts <= win * 2
-        ]
+        # 后续过阈的对齐峰值只会出现在 _next_cross_ts 或之后。窗口两端均含。
+        self.stable_before -= win
+        if not snippets and not self._pending:
+            return []
+        min_hits = max(6, math.ceil(self.coincidence_artifact_ratio * num_channels))
+        if not self._pending and len(snippets) < min_hits:
+            if all(s.timestamp < self.stable_before for s in snippets):
+                return snippets
 
-        if len(snippets) + len(recent) < min_hits:
-            combined_tail = recent + [(s.timestamp, s.channel_index) for s in snippets]
-            combined_tail.sort(key=lambda item: item[0])
-            cutoff = max_hist_ts - win
-            self._recent_event_ts = [
-                item for item in combined_tail if item[0] >= cutoff
-            ][-(num_channels * 2) :]
-            return snippets
+        entries = self._pending
+        entries.extend((s, False) for s in snippets)
+        entries.sort(key=lambda item: item[0].timestamp)
+        if len(entries) >= min_hits:
+            counts: dict[int, int] = defaultdict(int)
+            left = marked_end = 0
+            for right, (snip, _) in enumerate(entries):
+                counts[snip.channel_index] += 1
+                while snip.timestamp - entries[left][0].timestamp > win:
+                    ch = entries[left][0].channel_index
+                    counts[ch] -= 1
+                    if counts[ch] == 0:
+                        del counts[ch]
+                    left += 1
+                if len(counts) >= min_hits:
+                    for pos in range(max(left, marked_end), right + 1):
+                        candidate, rejected = entries[pos]
+                        if not rejected:
+                            self._suppressed_artifact_count += 1
+                            entries[pos] = candidate, True
+                    marked_end = right + 1
 
-        # 合并只读历史上下文（idx = -1）与当前片段（idx >= 0）
-        entries: list[tuple[int, int, int]] = [
-            (ts, ch, -1) for ts, ch in recent
-        ]
-        entries.extend((s.timestamp, s.channel_index, idx) for idx, s in enumerate(snippets))
-        entries.sort(key=lambda item: item[0])
-
-        rejected = [False] * len(snippets)
-        ch_counts: dict[int, int] = defaultdict(int)
-        distinct_ch = 0
-        left = 0
-        marked_until = -1
-
-        for right, (ts_r, ch_r, _) in enumerate(entries):
-            if ch_counts[ch_r] == 0:
-                distinct_ch += 1
-            ch_counts[ch_r] += 1
-
-            while ts_r - entries[left][0] > win:
-                ch_l = entries[left][1]
-                ch_counts[ch_l] -= 1
-                if ch_counts[ch_l] == 0:
-                    distinct_ch -= 1
-                left += 1
-
-            if distinct_ch >= min_hits:
-                mark_start = max(left, marked_until + 1)
-                for pos in range(mark_start, right + 1):
-                    snip_idx = entries[pos][2]
-                    if snip_idx >= 0:
-                        rejected[snip_idx] = True
-                marked_until = right
-
-        cutoff = max_hist_ts - win
-        self._recent_event_ts = [
-            (ts, ch) for ts, ch, _ in entries if ts >= cutoff
-        ][-(num_channels * 2) :]
-
-        kept = [snip for idx, snip in enumerate(snippets) if not rejected[idx]]
-        self._suppressed_artifact_count += len(snippets) - len(kept)
-        return kept
+        ready: list[SpikeSnippet] = []
+        self._pending = []
+        for candidate, rejected in entries:
+            if candidate.timestamp >= self.stable_before:
+                # 已命中的事件仍能参与下一块的重叠窗口，但只计数一次。
+                self._pending.append((candidate, rejected))
+            elif not rejected:
+                ready.append(candidate)
+        return ready
 
     def process_block(
         self,
@@ -376,6 +397,7 @@ class _StreamingBlockDetector:
             self._tail is not None
             and self._channel_indices is not None
             and int(block.timestamp_start) == self._tail_end_ts
+            and block.sample_rate_hz == self._sample_rate_hz
             and np.array_equal(block.channel_indices, self._channel_indices)
         )
 
@@ -385,7 +407,7 @@ class _StreamingBlockDetector:
             combined_ts_start = self._tail_ts_start
             min_cross_idx = max(self.pre_samples, self._next_cross_ts - combined_ts_start)
         else:
-            self._next_allowed_ts.clear()
+            self._clear_context()
             combined = block.samples_uv
             combined_ts_start = int(block.timestamp_start)
             min_cross_idx = self.pre_samples
@@ -443,6 +465,7 @@ class _StreamingBlockDetector:
         self._tail_end_ts = combined_ts_start + comb_len
         self._next_cross_ts = combined_ts_start + safe_cross_end
         self._channel_indices = block.channel_indices.copy()
+        self._sample_rate_hz = block.sample_rate_hz
 
         snippets = self._filter_coincident_artifacts(snippets, num_channels)
         return snippets, combined, combined_ts_start
@@ -711,7 +734,7 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
     @property
     def thresholds_uv(self) -> dict[int, float] | float:
         if isinstance(self._thresholds_uv, dict):
-            return dict(self._thresholds_uv)
+            return self._thresholds_uv.copy()
         return self._thresholds_uv
 
     @property
@@ -747,9 +770,10 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
         thresholds_uv: dict[int, float] | float = -50.0,
         probe_geometry: ProbeGeometry | None = None,
     ) -> None:
+        self.reset()
         self._sample_rate_hz = float(sample_rate_hz)
         self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+            thresholds_uv.copy() if isinstance(thresholds_uv, dict) else float(thresholds_uv)
         )
         if probe_geometry is not None:
             probe_geometry.validate()
@@ -871,9 +895,10 @@ class ThresholdOnlySorter(BaseSpikeSorter):
         thresholds_uv: dict[int, float] | float = -50.0,
         probe_geometry: ProbeGeometry | None = None,
     ) -> None:
+        self.reset()
         self._sample_rate_hz = float(sample_rate_hz)
         self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+            thresholds_uv.copy() if isinstance(thresholds_uv, dict) else float(thresholds_uv)
         )
         if probe_geometry is not None:
             probe_geometry.validate()

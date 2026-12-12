@@ -1,4 +1,4 @@
-"""右侧上半区：多通道原始 vs 分选对比网格（TDT 黑底霓虹、默认隐藏未分选杂波、支持 16/32 通道）。"""
+"""原始波形与分选结果对比，支持 16、32 和 64 通道。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.types import ChannelConfig
+from .compact_grid import CompactChannelCanvas
 from .state import MAX_DISPLAY_UNITS, UIStateStore, build_nan_joined_curves
 from .theme import (
     ACCENT_PRIMARY,
@@ -446,7 +447,7 @@ class ChannelTileWidget(QFrame):
 
 
 class ChannelComparisonGrid(QScrollArea):
-    """管理 16 / 32 个 ChannelTileWidget 的可滚动 4 列对比网格。"""
+    """默认使用四列滚动网格，超过 32 通道时切换为同屏紧凑波形画布。"""
 
     channelSelected = Signal(int)
     channelDoubleClicked = Signal(int)
@@ -460,6 +461,9 @@ class ChannelComparisonGrid(QScrollArea):
         self._grid.setSpacing(6)
         self.setWidget(self._container)
 
+        self._compact = CompactChannelCanvas(self._container)
+        self._compact.clicked.connect(self._on_tile_clicked)
+        self._compact.doubleClicked.connect(self.channelDoubleClicked.emit)
         self._tiles: list[ChannelTileWidget] = []
         self._channels_meta: list[ChannelConfig] = []
         self._active_channels: list[int] = list(range(16))
@@ -490,12 +494,28 @@ class ChannelComparisonGrid(QScrollArea):
 
     def set_channels_metadata(self, channels: Sequence[ChannelConfig]) -> None:
         self._channels_meta = list(channels)
-        self._sync_tile_labels()
+        if len(self._active_channels) > 32:
+            self._sync_compact_labels()
+        else:
+            self._sync_tile_labels()
 
     def set_channels(self, channel_indices: Sequence[int]) -> None:
         self._active_channels = [int(ch) for ch in channel_indices]
         self._rr_cursor = 0
         target = len(self._active_channels)
+        if target > 32:
+            for tile in self._tiles:
+                tile.hide()
+                self._grid.removeWidget(tile)
+            self._sync_compact_labels()
+            self._grid.addWidget(self._compact, 0, 0)
+            self._compact.show()
+            return
+
+        if not self._compact.isHidden():
+            self._compact.hide()
+            self._compact.set_channels([], [])
+            self._grid.removeWidget(self._compact)
 
         while len(self._tiles) < target:
             tile = ChannelTileWidget(channel_index=0)
@@ -528,26 +548,38 @@ class ChannelComparisonGrid(QScrollArea):
 
     def set_selected_channel(self, channel_index: int) -> None:
         self._selected_channel = int(channel_index)
+        self._compact.selected = self._selected_channel
+        self._compact.update()
+        if len(self._active_channels) > 32:
+            return
         for tile in self._tiles[: len(self._active_channels)]:
             tile.set_selected(tile.channel_index == self._selected_channel)
 
     def set_display_mode(self, mode: str) -> None:
         self._display_mode = mode
+        self._compact.mode = self._display_mode
+        self._compact.update()
         for tile in self._tiles:
             tile.set_display_mode(mode)
 
     def set_show_unsorted_in_sort(self, show: bool) -> None:
         self._show_unsorted_in_sort = bool(show)
+        self._compact.show_unsorted = self._show_unsorted_in_sort
+        self._compact.update()
         for tile in self._tiles:
             tile.set_show_unsorted_in_sort(self._show_unsorted_in_sort)
 
     def set_threshold_uv(self, threshold_uv: float) -> None:
         self._threshold_uv = float(threshold_uv)
+        self._compact.threshold_uv = self._threshold_uv
+        self._compact.update()
         for tile in self._tiles:
             tile.set_threshold_uv(self._threshold_uv)
 
     def set_y_scale(self, y_scale: str | float) -> None:
         self._y_scale = y_scale
+        self._compact.y_scale = self._y_scale
+        self._compact.update()
         for tile in self._tiles:
             tile.set_y_scale(y_scale)
 
@@ -555,6 +587,8 @@ class ChannelComparisonGrid(QScrollArea):
         flag = bool(is_calibrated)
         if self._is_calibrated != flag:
             self._is_calibrated = flag
+            self._compact.calibrated = self._is_calibrated
+            self._compact.update()
             for tile in self._tiles:
                 tile.set_calibrated(flag)
 
@@ -601,6 +635,9 @@ class ChannelComparisonGrid(QScrollArea):
         visible_count = len(self._active_channels)
         if visible_count == 0:
             return
+        if visible_count > 32:
+            self._compact.refresh(state, rates_hz)
+            return
 
         vis_rect = self._visible_viewport_rect()
         visible_indices = [
@@ -629,6 +666,11 @@ class ChannelComparisonGrid(QScrollArea):
             else:
                 u_cnt = unit_counts.get(ch, 0) if unit_counts is not None else None
                 tile.refresh_header_only(state, rate, unit_count=u_cnt)
+
+    def _sync_compact_labels(self) -> None:
+        self._compact.set_channels(
+            self._active_channels, [self._channel_name(ch) for ch in self._active_channels]
+        )
 
     def _sync_tile_labels(self) -> None:
         for tile in self._tiles[: len(self._active_channels)]:

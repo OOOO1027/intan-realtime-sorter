@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..sorting import compute_isi_violation_rate
 from .state import UIStateStore
 from .theme import (
     ACCENT_PRIMARY,
@@ -39,7 +38,7 @@ class ChannelDetailDialog(QDialog):
         super().__init__(parent)
         self._channel_index = channel_index
         self._state = state
-        self._selected_unit_id: int | None = None  # None 表示全部已分选单元（无则含未分选）
+        self._selected_unit_id: int | None = None  # None 表示全部已分选单元
 
         self.setWindowTitle(f"通道详情分析 — Ch {channel_index:03d}")
         self.resize(920, 480)
@@ -63,7 +62,7 @@ class ChannelDetailDialog(QDialog):
 
         top_bar.addWidget(QLabel("ISI 目标单元："))
         self.unit_combo = QComboBox()
-        self.unit_combo.addItem("全部单元", None)
+        self.unit_combo.addItem("全部已分选单元", None)
         self.unit_combo.currentIndexChanged.connect(self._on_unit_changed)
         top_bar.addWidget(self.unit_combo)
 
@@ -72,7 +71,7 @@ class ChannelDetailDialog(QDialog):
         top_bar.addWidget(close_btn)
         root.addLayout(top_bar)
 
-        self.isi_stats_label = QLabel("校准期违规率：— | 实时违规率（< 1.5 ms）：0.00%")
+        self.isi_stats_label = QLabel("校准期违规率：— | 实时违规率（< 1.5 ms）：—")
         self.isi_stats_label.setObjectName("MutedLabel")
         root.addWidget(self.isi_stats_label)
 
@@ -145,7 +144,7 @@ class ChannelDetailDialog(QDialog):
             return
         self.unit_combo.blockSignals(True)
         self.unit_combo.clear()
-        self.unit_combo.addItem("全部单元", None)
+        self.unit_combo.addItem("全部已分选单元", None)
         for uid in available_units:
             label = "未分选 (Unit 0)" if uid == 0 else f"Unit {uid}"
             self.unit_combo.addItem(label, uid)
@@ -201,44 +200,41 @@ class ChannelDetailDialog(QDialog):
         self.center_item.setData(center_spots)
         self.no_feature_text.setVisible(len(spots) == 0 and len(center_spots) == 0)
 
-        # 2. 更新实时 ISI 直方图与违规率
-        if self._selected_unit_id is not None:
-            ts_arr = snap.timestamps_by_unit.get(
-                self._selected_unit_id, np.empty(0, dtype=np.int64)
-            )
-            bar_color = get_unit_color_rgba(self._selected_unit_id, 220)
-        else:
-            unit_arrays = [
-                arr for uid, arr in snap.timestamps_by_unit.items() if uid > 0 and arr.size > 0
-            ]
-            if not unit_arrays:
-                unit_arrays = [arr for arr in snap.timestamps_by_unit.values() if arr.size > 0]
-            ts_arr = np.concatenate(unit_arrays) if unit_arrays else np.empty(0, dtype=np.int64)
-            bar_color = (56, 189, 248, 220)
-
-        live_viol = compute_isi_violation_rate(
-            ts_arr, sample_rate_hz=snap.sample_rate_hz, refractory_ms=1.5
+        # 2. 先逐单元求间隔，再按间隔数汇总。不同单元的同步放电不算违规。
+        selected = self._selected_unit_id
+        intervals = [
+            np.diff(np.sort(ts))
+            for uid, ts in snap.timestamps_by_unit.items()
+            if (uid > 0 if selected is None else uid == selected) and ts.size >= 2
+        ]
+        isis_ms = (
+            np.concatenate(intervals) * (1000.0 / snap.sample_rate_hz)
+            if intervals
+            else np.empty(0, dtype=np.float64)
         )
+        bar_color = (
+            get_unit_color_rgba(selected, 220) if selected is not None else (56, 189, 248, 220)
+        )
+        # U0 可能包含多个单元与噪声，仅展示触发间隔，不作单元纯度判断。
+        live_viol = float(np.mean(isis_ms < 1.5)) if isis_ms.size and selected != 0 else None
+        live_text = f"{live_viol:.2%}" if live_viol is not None else "—"
+        if selected == 0:
+            live_text = "未分选，仅显示触发间隔"
         self.isi_stats_label.setText(
-            f"校准期违规率：{calib_text} | 实时违规率（< 1.5 ms）：{live_viol * 100:.2f}%"
+            f"校准期违规率：{calib_text} | 实时违规率（< 1.5 ms）：{live_text}"
+            f"（{isis_ms.size} 个间隔）"
         )
 
-        if ts_arr.size >= 2:
-            sorted_ts = np.sort(ts_arr)
-            isis_ms = np.diff(sorted_ts) * (1000.0 / snap.sample_rate_hz)
-            isis_ms = isis_ms[(isis_ms >= 0.0) & (isis_ms <= 50.0)]
-            counts, _ = np.histogram(isis_ms, bins=np.linspace(0.0, 50.0, 51))
-            max_h = max(5, int(np.max(counts)))
-        else:
-            counts = np.zeros(50, dtype=np.int64)
-            max_h = 5
+        # 50 ms 仅限制图的横轴，长间隔仍参与违规率的分母。
+        counts, _ = np.histogram(isis_ms, bins=np.linspace(0.0, 50.0, 51))
+        max_h = max(5, int(np.max(counts)))
 
         self.isi_bars.setOpts(
             height=counts.astype(np.float32),
             brush=pg.mkBrush(*bar_color),
         )
         self.isi_plot.setYRange(0, max_h * 1.15, padding=0.0)
-        if live_viol > 0.02:
+        if live_viol is not None and live_viol > 0.02:
             self.isi_stats_label.setStyleSheet(f"color: {ACCENT_WARNING}; font-size: 11px;")
         else:
             self.isi_stats_label.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")

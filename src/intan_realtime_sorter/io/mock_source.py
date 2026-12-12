@@ -51,6 +51,8 @@ class MockDataSource(BaseDataSource):
         self._spike_prob_per_block = spike_prob_per_block
         self._realtime = realtime
         self._rng = np.random.default_rng(seed)
+        # 与可见波形的生成解耦，相同种子下换组不能改变全局发放率排行。
+        self._event_rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
 
         default_active = list(range(min(16, num_channels)))
         self._active_channels = (
@@ -82,6 +84,10 @@ class MockDataSource(BaseDataSource):
             )
             for idx in range(self._num_channels)
         ]
+        if not self._connected:
+            self._sample_cursor = 0
+            self._waveform_buffer = BoundedRingBuffer(self._waveform_buffer.capacity)
+            self._spike_buffer = BoundedRingBuffer(self._spike_buffer.capacity)
         self._connected = True
         return AcquisitionMetadata(
             sample_rate_hz=self._sample_rate_hz,
@@ -102,6 +108,8 @@ class MockDataSource(BaseDataSource):
             raise RuntimeError("请先调用 connect() 连接数据源，再启动采集。")
         if self._running:
             return
+        self._waveform_buffer.clear()
+        self._spike_buffer.clear()
         self._stop_event.clear()
         self._running = True
         self._worker = threading.Thread(
@@ -122,7 +130,9 @@ class MockDataSource(BaseDataSource):
             if ch < 0 or ch >= self._num_channels:
                 raise ValueError(f"通道索引 {ch} 越界，合法范围为 [0, {self._num_channels})")
         with self._lock:
-            self._active_channels = validated
+            if self._active_channels != validated:
+                self._active_channels = validated
+                self._waveform_buffer.clear()
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
         if channel_index < 0 or channel_index >= self._num_channels:
@@ -136,21 +146,32 @@ class MockDataSource(BaseDataSource):
     def poll_spike_events(self, max_events: int = 4096) -> list[SpikeEvent]:
         return self._spike_buffer.pop_all(max_events)
 
+    @property
+    def pending_waveform_blocks(self) -> int:
+        return self._waveform_buffer.size
+
+    def get_drop_counts(self) -> tuple[int, int]:
+        """返回波形块丢弃量和轻量事件覆盖量。"""
+        blocks = self._waveform_buffer.dropped_count
+        return blocks, self._spike_buffer.dropped_count
+
     def get_dropped_count(self) -> int:
-        return self._waveform_buffer.dropped_count + self._spike_buffer.dropped_count
+        return sum(self.get_drop_counts())
 
     def _run_loop(self) -> None:
         block_duration = self._block_size / self._sample_rate_hz
+        deadline = time.perf_counter()
         while not self._stop_event.is_set():
-            t0 = time.perf_counter()
             self._emit_one_block()
             if self._realtime:
-                elapsed = time.perf_counter() - t0
-                sleep_s = block_duration - elapsed
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
+                # 按采样时钟定时，避免每次等待的调度误差持续累积。
+                deadline += block_duration
+                now = time.perf_counter()
+                if now - deadline > 0.5:
+                    deadline = now
+                self._stop_event.wait(max(0.0, deadline - now))
             else:
-                time.sleep(0.0005)
+                self._stop_event.wait(0.0005)
 
     def _emit_one_block(self) -> None:
         with self._lock:
@@ -158,6 +179,18 @@ class MockDataSource(BaseDataSource):
 
         ts_start = self._sample_cursor
         self._sample_cursor += self._block_size
+
+        # 先生成全阵列事件，只为观察通道渲染对应波形。两路使用同一个峰值时间。
+        firing = self._event_rng.random(self._num_channels) < self._spike_prob_per_block
+        peaks = self._event_rng.integers(
+            20 if self._block_size >= 64 else 0,
+            self._block_size - 41 if self._block_size >= 64 else self._block_size,
+            size=self._num_channels,
+        )
+        for ch in np.flatnonzero(firing).tolist():
+            self._spike_buffer.push(
+                SpikeEvent(timestamp=ts_start + int(peaks[ch]), channel_index=ch)
+            )
 
         if active:
             channel_indices = np.asarray(active, dtype=np.int32)
@@ -167,27 +200,16 @@ class MockDataSource(BaseDataSource):
 
             # 当块长度 >= 64 时，在各通道安全区间内随机偏移注入异步合成 Spike，避免人工齐步碰撞
             if self._block_size >= 64:
-                max_peak = max(20, self._block_size - 42)
-                min_peak = min(20, max_peak)
                 for row_idx, ch_idx in enumerate(active):
-                    if self._rng.random() < self._spike_prob_per_block:
-                        peak_offset = (
-                            int(self._rng.integers(min_peak, max_peak + 1))
-                            if max_peak > min_peak
-                            else min_peak
-                        )
-                        template = (
-                            self._unit1_template
-                            if (self._rng.random() < 0.5)
-                            else self._unit2_template
-                        )
-                        amp_scale = float(self._rng.uniform(0.92, 1.08))
-                        start = peak_offset - 20
-                        end = start + len(template)
-                        samples[row_idx, start:end] += template * amp_scale
-                        self._spike_buffer.push(
-                            SpikeEvent(timestamp=ts_start + peak_offset, channel_index=ch_idx)
-                        )
+                    if not firing[ch_idx]:
+                        continue
+                    template = (
+                        self._unit1_template if self._rng.random() < 0.5 else self._unit2_template
+                    )
+                    start = int(peaks[ch_idx]) - 20
+                    samples[row_idx, start : start + len(template)] += template * self._rng.uniform(
+                        0.92, 1.08
+                    )
 
             block = WaveformBlock(
                 timestamp_start=ts_start,
@@ -195,15 +217,6 @@ class MockDataSource(BaseDataSource):
                 channel_indices=channel_indices,
                 samples_uv=samples,
             )
-            self._waveform_buffer.push(block)
-
-        # 随机向全 1024 通道发送稀疏后台 SpikeEvent，用于验证全局热图刷新
-        num_bg_events = max(1, self._num_channels // 128)
-        bg_channels = self._rng.integers(0, self._num_channels, size=num_bg_events)
-        for ch in bg_channels:
-            self._spike_buffer.push(
-                SpikeEvent(
-                    timestamp=ts_start + int(self._rng.integers(0, self._block_size)),
-                    channel_index=int(ch),
-                )
-            )
+            with self._lock:
+                if active == self._active_channels:
+                    self._waveform_buffer.push(block)

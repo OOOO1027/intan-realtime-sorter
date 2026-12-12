@@ -1,0 +1,334 @@
+{
+  "schema_version": 1,
+  "app_version": "0.2.0.dev0",
+  "environment": {
+    "system": "Darwin",
+    "release": "27.2.0",
+    "architecture": "arm64",
+    "logical_cpus": 10,
+    "python": "3.11.15",
+    "packages": {
+      "numpy": "2.4.6",
+      "scipy": "1.17.1",
+      "scikit-learn": "1.9.1",
+      "threadpoolctl": "3.8.0"
+    },
+    "thread_limits": {
+      "LOKY_MAX_CPU_COUNT": 4
+    },
+    "thread_pools": [
+      {
+        "internal_api": "openmp",
+        "version": null,
+        "num_threads": 10
+      }
+    ]
+  },
+  "synthetic": {
+    "seed": 42,
+    "sample_rate_hz": 30000.0,
+    "block_size": 128,
+    "threshold_uv": -50.0,
+    "noise_std_uv": 8.0,
+    "spike_probability_per_block": 0.14,
+    "amplitude_scale": [
+      0.92,
+      1.08
+    ],
+    "channels_per_group": 4,
+    "x_step_um": 20.0,
+    "y_step_um": 50.0,
+    "calibration_blocks": 360,
+    "calibration_duration_s": 1.536,
+    "online_duration_s": 8.533333333333333
+  },
+  "plugin_defaults": {
+    "pca_gmm_online": {
+      "n_components": 3,
+      "max_units_per_channel": 4,
+      "min_calib_spikes": 12,
+      "auto_threshold_mode": "manual",
+      "threshold_multiplier": 4.5,
+      "min_abs_threshold_uv": 20.0,
+      "pre_samples": 20,
+      "post_samples": 40,
+      "refractory_ms": 1.0,
+      "peak_search_window": 12,
+      "rejection_sigma": 4.0,
+      "min_rejection_distance": 25.0,
+      "max_abs_artifact_uv": null,
+      "reject_coincident_artifacts": true,
+      "coincidence_artifact_ratio": 0.5,
+      "coincidence_min_channels": 8,
+      "coincidence_window_ms": 0.3
+    },
+    "spatial_pca_gmm": {
+      "n_components": 3,
+      "max_units_per_group": 6,
+      "min_calib_spikes": 12,
+      "spatial_radius_um": 75.0,
+      "max_group_size": 4,
+      "coincidence_samples": 8,
+      "auto_threshold_mode": "manual",
+      "threshold_multiplier": 4.5,
+      "min_abs_threshold_uv": 20.0,
+      "pre_samples": 20,
+      "post_samples": 40,
+      "refractory_ms": 1.0,
+      "rejection_sigma": 4.0,
+      "min_rejection_distance": 18.0,
+      "reject_coincident_artifacts": true,
+      "coincidence_artifact_ratio": 0.5,
+      "coincidence_min_channels": 8,
+      "coincidence_window_ms": 0.3
+    },
+    "spikeinterface_hybrid": {
+      "n_components": 3,
+      "max_units_per_channel": 4,
+      "min_calib_spikes": 12,
+      "min_cosine_similarity": 0.72,
+      "rejection_sigma": 4.0,
+      "min_rejection_distance": 18.0,
+      "auto_threshold_mode": "manual",
+      "threshold_multiplier": 4.5,
+      "min_abs_threshold_uv": 20.0,
+      "pre_samples": 20,
+      "post_samples": 40,
+      "refractory_ms": 1.0,
+      "use_spikeinterface": false,
+      "external_calibrator": null,
+      "reject_coincident_artifacts": true,
+      "coincidence_artifact_ratio": 0.5,
+      "coincidence_min_channels": 8,
+      "coincidence_window_ms": 0.3
+    },
+    "threshold_only": {}
+  },
+  "cross_block": {
+    "seed": 7,
+    "channels": 1,
+    "noise_std_uv": 0,
+    "phases": 128,
+    "stride_samples": 257,
+    "results": [
+      {
+        "sorter": "pca_gmm_online",
+        "whole_count": 128,
+        "chunk_count": 128,
+        "timestamps_equal": true,
+        "passed": true
+      },
+      {
+        "sorter": "spatial_pca_gmm",
+        "whole_count": 128,
+        "chunk_count": 128,
+        "timestamps_equal": true,
+        "passed": true
+      },
+      {
+        "sorter": "spikeinterface_hybrid",
+        "whole_count": 128,
+        "chunk_count": 128,
+        "timestamps_equal": true,
+        "passed": true
+      },
+      {
+        "sorter": "threshold_only",
+        "whole_count": 128,
+        "chunk_count": 128,
+        "timestamps_equal": true,
+        "passed": true
+      }
+    ]
+  },
+  "two_templates": {
+    "channels": 32,
+    "calibration_blocks": 420,
+    "calibration_duration_s": 1.792,
+    "min_exact_ratio": 0.9,
+    "results": [
+      {
+        "sorter": "pca_gmm_online",
+        "overrides": {},
+        "exact_two": 32,
+        "over_two": 0,
+        "under_two": 0,
+        "passed": true
+      },
+      {
+        "sorter": "pca_gmm_online",
+        "overrides": {
+          "auto_threshold_mode": "mad"
+        },
+        "exact_two": 32,
+        "over_two": 0,
+        "under_two": 0,
+        "passed": true
+      },
+      {
+        "sorter": "spikeinterface_hybrid",
+        "overrides": {},
+        "exact_two": 32,
+        "over_two": 0,
+        "under_two": 0,
+        "passed": true
+      }
+    ]
+  },
+  "sla_ms": 5.0,
+  "timings": [
+    {
+      "channels": 32,
+      "sorter": "pca_gmm_online",
+      "calibration_backend": null,
+      "calibration_ms": 769.0942496992648,
+      "templates": 64,
+      "templates_with_features_and_isi": 64,
+      "snippets": 8929,
+      "snippets_with_features": 8929,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.216431021457538,
+      "p95_ms": 0.4174583591520786,
+      "p99_ms": 0.6160511029884219,
+      "max_ms": 0.7956251502037048,
+      "over_budget": 0,
+      "missed_sla": 0,
+      "passed": true
+    },
+    {
+      "channels": 32,
+      "sorter": "spatial_pca_gmm",
+      "calibration_backend": null,
+      "calibration_ms": 443.4063327498734,
+      "templates": 44,
+      "templates_with_features_and_isi": 44,
+      "snippets": 7218,
+      "snippets_with_features": 7218,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.28889829223044217,
+      "p95_ms": 0.5167178111150861,
+      "p99_ms": 0.8371876692399383,
+      "max_ms": 64.07191697508097,
+      "over_budget": 3,
+      "missed_sla": 3,
+      "passed": false
+    },
+    {
+      "channels": 32,
+      "sorter": "spikeinterface_hybrid",
+      "calibration_backend": "builtin_svd_fallback",
+      "calibration_ms": 499.43083291873336,
+      "templates": 64,
+      "templates_with_features_and_isi": 64,
+      "snippets": 8929,
+      "snippets_with_features": 8929,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.12553268461488187,
+      "p95_ms": 0.18985045608133075,
+      "p99_ms": 0.2444711234420538,
+      "max_ms": 0.513917300850153,
+      "over_budget": 0,
+      "missed_sla": 0,
+      "passed": true
+    },
+    {
+      "channels": 32,
+      "sorter": "threshold_only",
+      "calibration_backend": null,
+      "calibration_ms": 0.029750168323516846,
+      "templates": 0,
+      "templates_with_features_and_isi": 0,
+      "snippets": 8929,
+      "snippets_with_features": 0,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.054307719226926565,
+      "p95_ms": 0.0679597957059741,
+      "p99_ms": 0.09288313332945107,
+      "max_ms": 0.1982501707971096,
+      "over_budget": 0,
+      "missed_sla": 0,
+      "passed": true
+    },
+    {
+      "channels": 64,
+      "sorter": "pca_gmm_online",
+      "calibration_backend": null,
+      "calibration_ms": 1056.0120418667793,
+      "templates": 128,
+      "templates_with_features_and_isi": 128,
+      "snippets": 17883,
+      "snippets_with_features": 17883,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.43537084059789777,
+      "p95_ms": 0.8035288890823721,
+      "p99_ms": 1.026893206872046,
+      "max_ms": 1.7174170352518559,
+      "over_budget": 0,
+      "missed_sla": 0,
+      "passed": true
+    },
+    {
+      "channels": 64,
+      "sorter": "spatial_pca_gmm",
+      "calibration_backend": null,
+      "calibration_ms": 1379.2312922887504,
+      "templates": 90,
+      "templates_with_features_and_isi": 90,
+      "snippets": 14506,
+      "snippets_with_features": 14506,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.702605630736798,
+      "p95_ms": 1.3881807914003723,
+      "p99_ms": 2.1947386814281336,
+      "max_ms": 4.466124810278416,
+      "over_budget": 1,
+      "missed_sla": 0,
+      "passed": true
+    },
+    {
+      "channels": 64,
+      "sorter": "spikeinterface_hybrid",
+      "calibration_backend": "builtin_svd_fallback",
+      "calibration_ms": 1970.5482497811317,
+      "templates": 128,
+      "templates_with_features_and_isi": 128,
+      "snippets": 17883,
+      "snippets_with_features": 17883,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.4015539886895567,
+      "p95_ms": 0.6650082534179091,
+      "p99_ms": 1.3369686575606465,
+      "max_ms": 67.63837486505508,
+      "over_budget": 4,
+      "missed_sla": 2,
+      "passed": false
+    },
+    {
+      "channels": 64,
+      "sorter": "threshold_only",
+      "calibration_backend": null,
+      "calibration_ms": 0.07841689512133598,
+      "templates": 0,
+      "templates_with_features_and_isi": 0,
+      "snippets": 17883,
+      "snippets_with_features": 0,
+      "online_blocks": 2000,
+      "block_budget_ms": 4.266666666666667,
+      "mean_ms": 0.13374647893942893,
+      "p95_ms": 0.22085579112172124,
+      "p99_ms": 0.29216832015663385,
+      "max_ms": 0.5235420539975166,
+      "over_budget": 0,
+      "missed_sla": 0,
+      "passed": true
+    }
+  ],
+  "passed": false
+}

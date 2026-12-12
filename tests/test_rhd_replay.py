@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
+from scipy.signal import butter, sosfilt
 
 from intan_realtime_sorter.io.base import BaseDataSource
 from intan_realtime_sorter.io.rhd_replay import RHDReplaySource, read_rhd_header
@@ -26,6 +28,7 @@ def _build_synthetic_rhd(
     num_channels: int = 4,
     num_blocks: int = 8,
     spike_slices: list[tuple[int, int, int]] | None = None,
+    timestamps: np.ndarray | None = None,
 ) -> None:
     buf = bytearray()
     buf.extend(struct.pack("<I", 0xC6912702))
@@ -59,7 +62,11 @@ def _build_synthetic_rhd(
         else [(blk, 45, 51) for blk in range(num_blocks)]
     )
     for blk in range(num_blocks):
-        ts = np.arange(blk * spb, (blk + 1) * spb, dtype="<i4")
+        if timestamps is None:
+            ts = np.arange(blk * spb, (blk + 1) * spb, dtype="<i4")
+        else:
+            ts = timestamps[blk * spb : (blk + 1) * spb].astype("<i4")
+            assert len(ts) == spb
         buf.extend(ts.tobytes())
         amp = np.full((num_channels, spb), 32768, dtype="<u2")
         noise = rng.integers(-25, 25, size=(num_channels, spb))
@@ -110,9 +117,8 @@ def test_read_rhd_header_and_replay_source_contract(tmp_path: Path) -> None:
         found_switched = False
         while time.monotonic() < deadline:
             for blk in source.poll_waveform_blocks(max_blocks=256):
-                if list(blk.channel_indices) == [1, 3]:
-                    found_switched = True
-                    break
+                assert list(blk.channel_indices) == [1, 3]
+                found_switched = True
             if found_switched:
                 break
             time.sleep(0.01)
@@ -192,3 +198,191 @@ def test_rhd_replay_realtime_clock_accuracy(tmp_path: Path) -> None:
         assert 0.33 <= elapsed_s <= 0.50, f"实时回放速度异常：耗时 {elapsed_s:.3f}s（理论 0.384s）"
     finally:
         source.disconnect()
+
+
+def _wait_for_end(source: RHDReplaySource) -> None:
+    assert source._worker is not None
+    source._worker.join(timeout=2.0)
+    assert not source._worker.is_alive()
+
+
+@pytest.mark.parametrize("start", [1000, -160, 2**31 - 73, 2**31 - 128])
+def test_loop_offsets_and_timestamp_rollover(tmp_path: Path, start: int) -> None:
+    path = tmp_path / "clock.rhd"
+    _build_synthetic_rhd(path, num_blocks=2, timestamps=start + np.arange(256))
+    source = RHDReplaySource(path, realtime=False, loop=True)
+    source.connect()
+    try:
+        sync = list(source.iter_filtered_blocks())
+        assert [b.timestamp_start for b in sync] == [start, start + 128]
+        source.start_acquisition()
+        blocks = []
+        deadline = time.monotonic() + 2.0
+        while len(blocks) < 6 and time.monotonic() < deadline:
+            blocks.extend(source.poll_waveform_blocks(max_blocks=6 - len(blocks)))
+            time.sleep(0.002)
+        assert [b.timestamp_start for b in blocks] == [start + 128 * i for i in range(6)]
+        assert not source.exhausted
+    finally:
+        source.disconnect()
+
+
+def test_gaps_split_filter_and_crossing_history(tmp_path: Path) -> None:
+    path = tmp_path / "gaps.rhd"
+    ts = np.arange(256)
+    ts[64:] += 100
+    ts[128:] += 100
+    _build_synthetic_rhd(
+        path, num_channels=2, num_blocks=2,
+        spike_slices=[(0, 64, 72), (1, 12, 18)], timestamps=ts,
+    )
+    source = RHDReplaySource(path, realtime=False, loop=False)
+    source.connect()
+    source.set_channel_threshold(0, -10.0)
+    try:
+        assert len(list(source.iter_filtered_blocks(max_blocks=1))) == 2
+        segments = list(source.iter_filtered_blocks())
+        assert [(b.timestamp_start, b.samples_uv.shape[1]) for b in segments] == [
+            (0, 64), (164, 64), (328, 128)
+        ]
+        # 每段都从独立的零状态开始滤波，不能继承空档前的残余响应。
+        hdr = read_rhd_header(path)
+        data = path.read_bytes()
+        sos = butter(4, [300, 6000], btype="bandpass", fs=20000, output="sos")
+        for block, index, offset in zip(segments, [0, 0, 1], [0, 64, 0]):
+            raw = np.frombuffer(
+                data, dtype="<u2", count=256,
+                offset=hdr.header_bytes + index * hdr.bytes_per_block + 128 * 4,
+            ).reshape(2, 128)
+            segment = raw[:, offset : offset + block.samples_uv.shape[1]]
+            raw_uv = (segment.astype(float) - 32768) * 0.195
+            expected = sosfilt(sos, raw_uv, axis=1).astype(np.float32)
+            np.testing.assert_allclose(block.samples_uv, expected, atol=1e-5)
+        assert segments[0].samples_uv[0, -1] > -10 >= segments[1].samples_uv[0, 0]
+
+        source.start_acquisition()
+        _wait_for_end(source)
+        assert not source.exhausted
+        blocks = source.poll_waveform_blocks()
+        assert [b.timestamp_start for b in blocks] == [0, 164, 328]
+        for offline, streamed in zip(segments, blocks):
+            np.testing.assert_array_equal(offline.samples_uv, streamed.samples_uv)
+        assert not source.exhausted
+        events = source.poll_spike_events()
+        assert all(ev.timestamp != 164 for ev in events)
+        assert any(340 <= ev.timestamp < 350 for ev in events)
+        assert source.exhausted and source.last_error is None
+
+        source.start_acquisition()
+        _wait_for_end(source)
+        assert [b.timestamp_start for b in source.poll_waveform_blocks()] == [0, 164, 328]
+    finally:
+        source.disconnect()
+
+
+@pytest.mark.parametrize(("offset", "step"), [(50, 0), (128, -5)])
+def test_repeated_or_reversed_ticks_end_replay(
+    tmp_path: Path, offset: int, step: int
+) -> None:
+    path = tmp_path / "bad_clock.rhd"
+    ts = np.arange(256)
+    ts[offset:] += step - 1
+    _build_synthetic_rhd(path, num_blocks=2, timestamps=ts)
+    source = RHDReplaySource(path, realtime=False, loop=True)
+    source.connect()
+    try:
+        with pytest.raises(ValueError, match="时间戳"):
+            list(source.iter_filtered_blocks())
+        source.start_acquisition()
+        _wait_for_end(source)
+        assert "时间戳" in (source.last_error or "")
+        assert not source.exhausted
+        assert len(source.poll_waveform_blocks()) == offset // 128
+    finally:
+        source.disconnect()
+
+
+def test_long_timestamp_gap_can_be_interrupted(tmp_path: Path) -> None:
+    path = tmp_path / "long_gap.rhd"
+    ts = np.arange(256)
+    ts[128:] += 20_000 * 5
+    _build_synthetic_rhd(path, num_blocks=2, timestamps=ts)
+    source = RHDReplaySource(path, realtime=True, loop=False)
+    source.connect()
+    source.start_acquisition()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not source.poll_waveform_blocks(max_blocks=1):
+            assert time.monotonic() < deadline
+            time.sleep(0.002)
+        time.sleep(0.05)
+        assert not source.poll_waveform_blocks()
+        source.stop_acquisition()
+        assert not source.exhausted
+        assert source.last_error is None
+    finally:
+        source.disconnect()
+
+
+def test_no_loop_on_empty_or_truncated_data(tmp_path: Path) -> None:
+    path = tmp_path / "invalid.rhd"
+    _build_synthetic_rhd(path, num_blocks=0)
+    with pytest.raises(ValueError, match="没有可回放"):
+        RHDReplaySource(path).connect()
+    _build_synthetic_rhd(path, num_blocks=2)
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="不完整"):
+        RHDReplaySource(path).connect()
+
+
+def test_reconnect_isolates_queues_channels_and_overruns(tmp_path: Path) -> None:
+    path = tmp_path / "queues.rhd"
+    _build_synthetic_rhd(path, num_channels=4, num_blocks=5)
+    source = RHDReplaySource(
+        path, active_channels=[0, 1], waveform_buffer_capacity=2, realtime=False, loop=False
+    )
+    source.connect()
+    try:
+        source.start_acquisition()
+        _wait_for_end(source)
+        assert source.get_dropped_count() == 3
+        source.set_active_waveform_channels([2, 3])
+        assert not source.poll_waveform_blocks()
+        assert not source.exhausted  # 全通道轻量事件仍在独立队列中
+        source.disconnect()
+        source.connect()
+        assert not source.poll_waveform_blocks()
+        assert not source.poll_spike_events()
+        assert not source.exhausted
+        assert source.get_dropped_count() == 0
+        source.start_acquisition()
+        _wait_for_end(source)
+        assert [b.channel_indices.tolist() for b in source.poll_waveform_blocks()] == [
+            [0, 1], [0, 1]
+        ]
+    finally:
+        source.disconnect()
+
+
+def test_worker_restarting_same_replay_replaces_previous_timeline(tmp_path):
+    from intan_realtime_sorter.ui.state import UIStateStore
+    from intan_realtime_sorter.ui.worker import AcquisitionWorker
+
+    path = tmp_path / "restart.rhd"
+    _build_synthetic_rhd(path, num_blocks=12)
+    source = RHDReplaySource(path, loop=False, realtime=False)
+    state = UIStateStore(num_channels=4)
+    worker = AcquisitionWorker(state, "threshold_only")
+    worker.connect(source)
+    try:
+        counts = []
+        for _ in range(2):
+            worker.start_acquisition()
+            deadline = time.monotonic() + 2
+            while worker.is_running and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert not worker.is_running and not state.get_status_snapshot().last_error
+            counts.append(state.get_raster_snapshot([0, 1, 2, 3]).event_count)
+        assert counts[0] > 0 and counts[1] == counts[0]
+    finally:
+        worker.disconnect()

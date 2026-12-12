@@ -1,8 +1,9 @@
-"""混合模板匹配分选插件：支持 SpikeInterface/外部校准建模板 + 实时向量化模板匹配。"""
+"""混合模板匹配分选插件：使用内置 SVD/GMM 或注入外部模板，在线执行向量化匹配。"""
 
 from __future__ import annotations
 
 import importlib.util
+import warnings
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 
@@ -231,7 +232,7 @@ class _ChannelTemplateMatcher:
                 )
             extra = dict(tpl.extra)
             extra.setdefault("algorithm", "spikeinterface_hybrid")
-            extra.setdefault("isi_violation_rate", 0.0)
+            extra.setdefault("calibration_backend", "external_templates")
             enriched.append(
                 UnitTemplate(
                     channel_index=tpl.channel_index,
@@ -274,8 +275,31 @@ class _ChannelTemplateMatcher:
         assert self._max_distances is not None
         assert self._unit_ids is not None
 
-        waveforms = np.vstack([s.waveform_uv for s in snippets]).astype(np.float32)
-        projected = ((waveforms - self._basis_mean) @ self._basis_T).astype(np.float32)
+        if len(snippets) == 1:
+            # 在线短块通常每通道只有一个事件，避免堆叠、行索引和整批归一化分配。
+            snip = snippets[0]
+            wf = snip.waveform_uv
+            dist_sq = (wf @ wf) + self._mean_sq_norms - 2.0 * (self._mean_waveforms @ wf)
+            nearest = int(dist_sq.argmin())
+            core = wf[self._core_start : self._core_end]
+            norm = max(np.sqrt(core @ core), np.float32(1e-6))
+            cosine = (core / norm) @ self._core_norm_waveforms[nearest]
+            passed = (
+                np.sqrt(max(dist_sq[nearest], 0.0)) <= self._max_distances[nearest]
+                and cosine >= self._min_cosines[nearest]
+            )
+            return [
+                SpikeSnippet(
+                    timestamp=snip.timestamp,
+                    channel_index=snip.channel_index,
+                    waveform_uv=wf,
+                    unit_id=int(self._unit_ids[nearest]) if passed else 0,
+                    feature_coords=(wf - self._basis_mean) @ self._basis_T,
+                )
+            ]
+
+        waveforms = np.stack([s.waveform_uv for s in snippets])
+        projected = (waveforms - self._basis_mean) @ self._basis_T
 
         # 全窗 L2 平方距离（零 3D 分配 BLAS 矩阵乘法）+ 主峰核心窗余弦相似度双门限匹配
         wf_sq = np.sum(waveforms * waveforms, axis=1, keepdims=True)
@@ -313,10 +337,10 @@ class _ChannelTemplateMatcher:
 
 @register_sorter
 class HybridTemplateMatchSorter(BaseSpikeSorter):
-    """混合模板匹配插件：支持 SpikeInterface/外部离线建模板 + 在线向量化匹配。"""
+    """内置 SVD/GMM 建模，支持通过 external_calibrator 或 load_templates 注入外部模板。"""
 
     name = "spikeinterface_hybrid"
-    display_name = "混合模板匹配 (SpikeInterface 校准 + 在线匹配)"
+    display_name = "混合模板匹配 (内置 SVD/GMM 或外部模板)"
     supports_multichannel = False
 
     def __init__(
@@ -333,7 +357,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         pre_samples: int = 20,
         post_samples: int = 40,
         refractory_ms: float = 1.0,
-        use_spikeinterface: bool = True,
+        use_spikeinterface: bool = False,
         external_calibrator: ExternalCalibratorFn | None = None,
         reject_coincident_artifacts: bool = True,
         coincidence_artifact_ratio: float = 0.5,
@@ -354,7 +378,14 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         self._pre_samples = int(pre_samples)
         self._post_samples = int(post_samples)
         self._refractory_ms = float(refractory_ms)
-        self._use_spikeinterface = bool(use_spikeinterface)
+        if use_spikeinterface and external_calibrator is None:
+            warnings.warn(
+                "未配置外部校准器，将使用内置 SVD/GMM。"
+                "若要使用 SpikeInterface 模板，请传入 external_calibrator 或用 load_templates。",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        self._calibration_backend: str | None = None
         self._external_calibrator = external_calibrator
         self._reject_coincident_artifacts = bool(reject_coincident_artifacts)
         self._coincidence_artifact_ratio = float(coincidence_artifact_ratio)
@@ -370,6 +401,11 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
     @property
     def is_calibrated(self) -> bool:
         return any(m.is_ready for m in self._matchers.values())
+
+    @property
+    def calibration_backend(self) -> str | None:
+        """实际在用的模板来源，未校准或本次未生成模板时为 None。"""
+        return self._calibration_backend
 
     @property
     def suppressed_artifact_count(self) -> int:
@@ -402,9 +438,10 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         thresholds_uv: dict[int, float] | float = -50.0,
         probe_geometry: ProbeGeometry | None = None,
     ) -> None:
+        self.reset()
         self._sample_rate_hz = float(sample_rate_hz)
         self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
+            thresholds_uv.copy() if isinstance(thresholds_uv, dict) else float(thresholds_uv)
         )
         if probe_geometry is not None:
             probe_geometry.validate()
@@ -423,8 +460,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         for tpl in templates:
             grouped[tpl.channel_index].append(tpl)
 
-        self._matchers.clear()
-        self._detector.reset()
+        self.reset()
         loaded: list[UnitTemplate] = []
         for ch_idx, ch_tpls in sorted(grouped.items()):
             matcher = _ChannelTemplateMatcher(
@@ -438,32 +474,9 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
             matcher.load_templates(ch_tpls)
             self._matchers[ch_idx] = matcher
             loaded.extend(matcher.templates)
+        if loaded:
+            self._calibration_backend = "external_templates"
         return loaded
-
-    def _calibrate_with_spikeinterface(
-        self,
-        blocks: Sequence[WaveformBlock],
-    ) -> list[UnitTemplate] | None:
-        """SpikeInterface 内置离线校准占位入口：当前直接由 `external_calibrator` /
-        `load_templates` 支持外部模板注入，无外部配置时自动回退到内置 SVD+GMM 模板构建。
-        """
-        try:
-            import spikeinterface.core as si  # type: ignore[import-not-found]
-            import spikeinterface.sorters as ss  # type: ignore[import-not-found]
-        except Exception:
-            return None
-
-        if not blocks:
-            return []
-        # 检查是否存在可用的内置轻量排序器（如 spykingcircus2 / mountainsort5）
-        try:
-            installed = set(ss.installed_sorters())
-        except Exception:
-            return None
-        if not installed or not hasattr(si, "NumpyRecording"):
-            return None
-        # 为保持在线校准的确定性与无外部二进制依赖，若无完整离线配置仍回退到内建 SVD
-        return None
 
     def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
         per_ch_samples: dict[int, list[np.ndarray]] = defaultdict(list)
@@ -484,17 +497,12 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
 
         if self._external_calibrator is not None:
             thr_arg: dict[int, float] | float = (
-                dict(self._thresholds_uv)
+                self._thresholds_uv.copy()
                 if isinstance(self._thresholds_uv, dict)
                 else self._thresholds_uv
             )
             ext_templates = self._external_calibrator(blocks, self._sample_rate_hz, thr_arg)
             return self.load_templates(ext_templates)
-
-        if self._use_spikeinterface and is_spikeinterface_available():
-            si_templates = self._calibrate_with_spikeinterface(blocks)
-            if si_templates is not None:
-                return self.load_templates(si_templates)
 
         calib_detector = self._make_detector()
         per_ch_snips: dict[int, list[SpikeSnippet]] = defaultdict(list)
@@ -503,8 +511,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
             for snip in snips:
                 per_ch_snips[snip.channel_index].append(snip)
 
-        self._matchers.clear()
-        self._detector.reset()
+        self.reset()
         all_templates: list[UnitTemplate] = []
         for ch_idx, snips in sorted(per_ch_snips.items()):
             if len(snips) < self._min_calib_spikes:
@@ -527,6 +534,8 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
             if tpls:
                 self._matchers[ch_idx] = matcher
                 all_templates.extend(tpls)
+        if all_templates:
+            self._calibration_backend = "builtin_svd_fallback"
         return all_templates
 
     def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
@@ -561,5 +570,6 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         return templates
 
     def reset(self) -> None:
+        self._calibration_backend = None
         self._matchers.clear()
         self._detector.reset()

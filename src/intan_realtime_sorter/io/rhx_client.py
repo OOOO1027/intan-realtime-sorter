@@ -241,6 +241,7 @@ class RHXConnectionConfig:
     socket_timeout_s: float = 2.0
     waveform_buffer_capacity: int = 512
     spike_buffer_capacity: int = 16384
+    waveform_timeout_s: float = 3.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,7 +330,13 @@ class RHXClient(BaseDataSource):
         self._waveform_sock: socket.socket | None = None
         self._spike_sock: socket.socket | None = None
         self._stop_event = threading.Event()
+        self._waveform_stop = threading.Event()
         self._waveform_thread: threading.Thread | None = None
+        self._next_timestamp: int | None = None
+        self._last_valid_block_s = 0.0
+        self._stream_gaps = 0
+        self._layout_switches = 0
+        self._discarded_blocks = 0
         self._spike_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------
@@ -342,6 +349,13 @@ class RHXClient(BaseDataSource):
             return self._metadata
 
         try:
+            if self._command_sock is not None or self._waveform_thread is not None:
+                self.disconnect()
+            self._last_error = None
+            self._next_timestamp = None
+            self._stream_gaps = self._layout_switches = self._discarded_blocks = 0
+            self._waveform_buffer = BoundedRingBuffer(self.config.waveform_buffer_capacity)
+            self._spike_buffer = BoundedRingBuffer(self.config.spike_buffer_capacity)
             self._command_sock = self._connect_socket(self.config.command_port, "命令")
             self._command_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._command_sock.settimeout(self.config.socket_timeout_s)
@@ -439,7 +453,7 @@ class RHXClient(BaseDataSource):
 
             # 3) 下发并排空；确认无异常后才把计划落的开关写回本地状态。
             self._send_commands(commands)
-            self._query_one("runmode")
+            self._verify_outputs(plan)
             for index, flag, value in plan:
                 self._band_flags[index][flag] = value
             self._rebuild_layout()
@@ -458,14 +472,12 @@ class RHXClient(BaseDataSource):
             raise
 
         self._stop_event.clear()
-        self._waveform_thread = threading.Thread(
-            target=self._waveform_loop, name="RHXWaveformReader", daemon=True
-        )
+        self._waveform_stop.clear()
         self._spike_thread = threading.Thread(
             target=self._spike_loop, name="RHXSpikeReader", daemon=True
         )
         self._running = True
-        self._waveform_thread.start()
+        self._start_waveform_reader()
         self._spike_thread.start()
         logger.info(
             "已启动 RHX 实时接收：%d 路 HIGH 波形 + %d 通道 Spike 事件",
@@ -476,14 +488,18 @@ class RHXClient(BaseDataSource):
     def stop_acquisition(self) -> None:
         """停止两个接收线程并关闭 5001/5002 连接（保留连接与元数据状态）。"""
         self._stop_event.set()
+        self._waveform_stop.set()
         self._running = False
         current = threading.current_thread()
         for thread in (self._waveform_thread, self._spike_thread):
             if thread is not None and thread is not current and thread.is_alive():
                 thread.join(timeout=2.0)
+        self._close_data_sockets()
+        for thread in (self._waveform_thread, self._spike_thread):
+            if thread is not None and thread is not current and thread.is_alive():
+                raise RHXConnectionError("旧接收线程尚未退出，无法重新启动采集")
         self._waveform_thread = None
         self._spike_thread = None
-        self._close_data_sockets()
 
     def set_active_waveform_channels(self, channel_indices: Sequence[int]) -> None:
         """动态切换需要传输 HIGH 连续波形的通道子集（不中断 RHX 采集与录盘）。"""
@@ -494,50 +510,119 @@ class RHXClient(BaseDataSource):
             raise ValueError(f"活动波形通道存在重复索引：{validated}")
         for index in validated:
             if index < 0 or index >= self._num_channels:
-                raise ValueError(
-                    f"通道索引 {index} 越界，合法范围为 [0, {self._num_channels})"
+                raise ValueError(f"通道索引 {index} 越界，合法范围为 [0, {self._num_channels})")
+
+        if not validated:
+            raise ValueError("激活波形通道不能为空")
+        with self._command_lock, self._state_lock:
+            if not self._connected:
+                raise RHXConnectionError(self._last_error or "RHX 已断开")
+            if self._running and validated == self._active_channels:
+                return
+            wanted = set(validated)
+            plan = [
+                (index, "high", index in wanted)
+                for index in sorted(set(self._active_channels) | wanted)
+                if bool(self._band_flags[index]["high"]) != (index in wanted)
+            ]
+            restart = self._running
+            try:
+                if restart:
+                    # 5001 无通道 ID。同宽换组无法从魔数和时间戳区分旧包，必须隔离连接。
+                    # 先终止唯一旧写者（含局部半包），再清队列，5002 保持接收。
+                    self._retire_waveform_reader()
+                self._send_commands(
+                    [
+                        format_enable_high_command(self._native_names[index], enabled)
+                        for index, _, enabled in plan
+                    ]
+                )
+                if restart:
+                    # 除变更项外还需验证保留通道和其他频段，避免沿用过期槽位。
+                    self._discover_band_flags()
+                    actual = {i for i, flags in self._band_flags.items() if flags["high"]}
+                    if actual != wanted:
+                        raise RHXProtocolError("RHX 输出开关未生效，HIGH 通道集合与请求不同")
+                    self._ensure_data_ports_listening(waveform_only=True)
+                    self._waveform_sock = self._open_data_socket(self.config.waveform_port, "波形")
+                    if not self._connected:
+                        raise RHXConnectionError(self._last_error or "RHX 已断开")
+                else:
+                    self._verify_outputs(plan)
+                    for index, flag, enabled in plan:
+                        self._band_flags[index][flag] = enabled
+                self._active_channels = validated
+                self._rebuild_layout()
+                if restart:
+                    self._layout_switches += 1
+                    self._start_waveform_reader()
+            except Exception as exc:
+                # 可能已有部分 set 生效；拒绝继续用旧布局解析，要求重新探测。
+                self._record_error(f"切换波形通道失败，请重连：{exc}")
+                self.disconnect()
+                raise
+
+    def _verify_outputs(self, plan: Sequence[tuple[int, str, bool]]) -> None:
+        if not plan:
+            return
+        params = [f"{self._native_names[i]}.{_ITEM_BY_FLAG[f]}" for i, f, _ in plan]
+        for param, (_, _, enabled), reply in zip(params, plan, self._query_batch(params)):
+            if (reply or "").strip().lower() != str(enabled).lower():
+                raise RHXProtocolError(
+                    f"RHX 输出开关未生效：{param} 应为 {enabled}，收到 {reply!r}"
                 )
 
-        # 通信与本地状态更新整段持锁：既防止命令串包，也保证 _band_flags /
-        # _active_channels / _layout 三者一起切换，读取方不会看到半更新状态。
-        with self._command_lock, self._state_lock:
-            previous = set(self._active_channels)
-            wanted = set(validated)
-            commands: list[str] = []
-            plan: list[tuple[int, bool]] = []
-            for index in sorted(previous | wanted):
-                want_high = index in wanted
-                if bool(self._band_flags.get(index, {}).get("high")) != want_high:
-                    commands.append(
-                        format_enable_high_command(self._native_names[index], want_high)
-                    )
-                    plan.append((index, want_high))
+    def _retire_waveform_reader(self) -> None:
+        self._waveform_stop.set()
+        thread = self._waveform_thread
+        if thread is not None:
+            thread.join(timeout=2.0)
+            if thread.is_alive():
+                raise RHXConnectionError("旧波形接收线程未退出")
+        self._waveform_thread = None
+        sock, self._waveform_sock = self._waveform_sock, None
+        if sock is not None:
+            sock.close()
+        self._discarded_blocks += len(self._waveform_buffer.pop_all())
 
-            self._send_commands(commands)
-            if commands:
-                # 等待 RHX 处理完切换指令，再让接收线程切到新布局（过渡期靠魔数重同步）。
-                self._query_one("runmode")
+    def _start_waveform_reader(self) -> None:
+        self._waveform_resync_streak = 0
+        self._waveform_stop.clear()
+        self._waveform_thread = threading.Thread(
+            target=self._waveform_loop, name="RHXWaveformReader", daemon=True
+        )
+        self._waveform_thread.start()
 
-            # 发送成功后才落库，避免网络半途失败导致本地状态与 RHX 实际状态不一致。
-            for index, want_high in plan:
-                self._band_flags.setdefault(index, {})["high"] = want_high
-            self._active_channels = validated
-            self._rebuild_layout()
+    @staticmethod
+    def normalize_threshold_uv(value: float) -> float:
+        return float(round(value))
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
-        """更新指定通道的 Spike 检测阈值（µV），立即通过 5000 端口下发。"""
-        if not self._connected:
-            raise RuntimeError("请先调用 connect() 连接 Intan RHX，再设置检测阈值。")
-        if channel_index < 0 or channel_index >= self._num_channels:
-            raise ValueError(f"通道索引 {channel_index} 越界，合法范围为 [0, {self._num_channels})")
-        native_name = self._native_names[channel_index]
-        self._send_commands([format_set_threshold_command(native_name, threshold_uv)])
-        self._thresholds_uv[channel_index] = float(threshold_uv)
-        if self._metadata is not None:
-            for config in self._metadata.channels:
-                if config.channel_index == channel_index:
-                    config.threshold_uv = float(threshold_uv)
-                    break
+        self.set_channel_thresholds([channel_index], threshold_uv)
+
+    def set_channel_thresholds(self, channels: Sequence[int], threshold_uv: float) -> None:
+        """批量写入并回读整数微伏值。部分写入失败时不再发布未确认的状态。"""
+        target = int(self.normalize_threshold_uv(threshold_uv))
+        with self._command_lock:
+            if not self._connected:
+                raise RuntimeError("请先调用 connect() 连接 Intan RHX，再设置检测阈值。")
+            if any(ch < 0 or ch >= self._num_channels for ch in channels):
+                raise ValueError(f"通道索引超出范围 [0, {self._num_channels})")
+            names = [self._native_names[ch] for ch in channels]
+            try:
+                self._send_commands([format_set_threshold_command(name, target) for name in names])
+                replies = self._query_batch([f"{name}.{_THRESHOLD_ITEM_NAME}" for name in names])
+                for name, reply in zip(names, replies):
+                    if _parse_number(reply) != target:
+                        raise RHXProtocolError(f"RHX {name} 阈值回读不符，收到 {reply!r}")
+            except Exception as exc:
+                self._record_error(f"无法确认 RHX 阈值，请重连：{exc}")
+                self.disconnect()
+                raise
+            for ch in channels:
+                self._thresholds_uv[ch] = float(target)
+                if self._metadata is not None:
+                    self._metadata.channels[ch].threshold_uv = float(target)
 
     def poll_waveform_blocks(self, max_blocks: int = 32) -> list[WaveformBlock]:
         self._flush_warnings()
@@ -547,8 +632,26 @@ class RHXClient(BaseDataSource):
         self._flush_warnings()
         return self._spike_buffer.pop_all(max_events)
 
+    def get_drop_counts(self) -> tuple[int, int]:
+        """返回波形块丢弃量和轻量事件覆盖量。"""
+        blocks = self._waveform_buffer.dropped_count + self._discarded_blocks
+        return blocks, self._spike_buffer.dropped_count
+
     def get_dropped_count(self) -> int:
-        return self._waveform_buffer.dropped_count + self._spike_buffer.dropped_count
+        return sum(self.get_drop_counts())
+
+    @property
+    def stream_gaps(self) -> int:
+        """时间戳跳变或坏块的次数，单独展示，不能等同于丢失的采样点数。"""
+        return self._stream_gaps
+
+    @property
+    def layout_switches(self) -> int:
+        return self._layout_switches
+
+    @property
+    def pending_waveform_blocks(self) -> int:
+        return self._waveform_buffer.size
 
     # ------------------------------------------------------------------
     # 额外诊断接口
@@ -596,28 +699,43 @@ class RHXClient(BaseDataSource):
                 try:
                     sock.sendall(payload)
                 except OSError as exc:
-                    raise RHXConnectionError(f"向 RHX 命令端口写入失败：{exc}") from exc
+                    self._record_error(f"向 RHX 命令端口写入失败：{exc}")
+                    self._close_command_socket()
+                    raise RHXConnectionError(self._last_error) from exc
                 time.sleep(_COMMAND_PAUSE_S)
 
     def _read_return_markers(self, count: int, deadline: float) -> list[tuple[str, str]]:
-        """读取 ``count`` 个 ``Return:`` 回执标记；``Return:`` 之间没有换行符，只能按标记切分。"""
+        """末尾 RunMode 必须完整；超时后关闭连接，避免迟到回执污染下一批。"""
         sock = self._require_command_socket()
-        while True:
-            matches = _RETURN_MARKER_RE.findall(self._command_rx.decode("latin-1"))
-            if len(matches) >= count:
-                return matches
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return matches
-            try:
-                chunk = sock.recv(65536)
-            except socket.timeout:
-                continue
-            except OSError as exc:
-                raise RHXConnectionError(f"读取 RHX 命令端口失败：{exc}") from exc
-            if not chunk:
-                raise RHXConnectionError("RHX 命令端口连接已被对端关闭。")
-            self._command_rx += chunk
+        try:
+            while True:
+                matches = _RETURN_MARKER_RE.findall(self._command_rx.decode("latin-1"))
+                if len(matches) >= count:
+                    name, mode = matches[-1]
+                    if _marker_matches(name, "runmode") and re.fullmatch(
+                        r"(?:runmode\s+)?(?:run|stop|record|trigger)", mode.strip(), re.I
+                    ):
+                        return matches
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RHXProtocolError("RHX 命令超时，未收到完整回执和 RunMode 哨兵")
+                try:
+                    sock.settimeout(min(self.config.socket_timeout_s, remaining))
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise RHXConnectionError("RHX 命令端口连接已被对端关闭。")
+                self._command_rx += chunk
+        except (RHXConnectionError, RHXProtocolError, OSError) as exc:
+            self._record_error(f"读取 RHX 命令端口失败：{exc}")
+            self._close_command_socket()
+            if isinstance(exc, OSError):
+                raise RHXConnectionError(str(exc)) from exc
+            raise
+        finally:
+            if self._command_sock is sock:
+                sock.settimeout(self.config.socket_timeout_s)
 
     def _query_batch(self, params: Sequence[str]) -> list[str | None]:
         """批量 ``get``：按 ``_COMMAND_BATCH_SIZE`` 拆批，整段持锁保证收发原子完成。
@@ -648,22 +766,13 @@ class RHXClient(BaseDataSource):
         )
         try:
             matches = self._read_return_markers(len(params) + 1, deadline)
-            if len(matches) < len(params) + 1:
-                raise RHXProtocolError(
-                    f"RHX 命令回执不完整：期望 {len(params) + 1} 条，实际 {len(matches)} 条"
-                    "（可能是 RHX 版本不支持某个参数，或命令端口被其它客户端占用）"
-                )
-            values: list[str | None] = []
-            cursor = 0
-            for name in expected:
-                while cursor < len(matches) and not _marker_matches(matches[cursor][0], name):
-                    cursor += 1
-                if cursor >= len(matches):
-                    values.append(None)
-                    continue
-                values.append(matches[cursor][1].strip())
-                cursor += 1
-            return values
+            replies = matches[:-1]
+            if len(replies) != len(expected) or any(
+                not _marker_matches(name, key) or not value.strip()
+                for (name, value), key in zip(replies, expected)
+            ):
+                raise RHXProtocolError("RHX 命令回执数量、顺序或内容异常，拒绝按通道对齐")
+            return [value.strip() for _, value in replies]
         finally:
             self._command_rx.clear()
 
@@ -712,35 +821,24 @@ class RHXClient(BaseDataSource):
         expected_name = "numberamplifierchannels"
         with self._command_lock:
             self._send_commands([f"get {param}", "get runmode"])
-            deadline = time.monotonic() + _PORT_PROBE_TIMEOUT_S
             try:
-                while True:
-                    text = self._command_rx.decode("latin-1")
-                    matches = _RETURN_MARKER_RE.findall(text)
-                    if any(
-                        _marker_matches(name, "runmode") and value.strip()
-                        for name, value in matches
-                    ):
-                        break
-                    if time.monotonic() >= deadline:
-                        break
-                    try:
-                        chunk = self._require_command_socket().recv(65536)
-                    except socket.timeout:
-                        continue
-                    except OSError as exc:
-                        raise RHXConnectionError(f"读取 RHX 命令端口失败：{exc}") from exc
-                    if not chunk:
-                        raise RHXConnectionError("RHX 命令端口连接已被对端关闭。")
-                    self._command_rx += chunk
-
-                text = self._command_rx.decode("latin-1")
-                for name, value in _RETURN_MARKER_RE.findall(text):
-                    if _marker_matches(name, expected_name):
-                        return int(_parse_number(value) or 0)
-                return None
+                matches = self._read_return_markers(1, time.monotonic() + _PORT_PROBE_TIMEOUT_S)
+                if len(matches) == 1:
+                    # 不存在的 SPI 口没有 Return，仅带错误文本和完整哨兵。
+                    if b"unrecognized" in self._command_rx.lower():
+                        return None
+                    raise RHXProtocolError(f"端口 {port_letter} 未返回通道数")
+                name, value = matches[0]
+                value = value.strip()
+                if (
+                    len(matches) != 2
+                    or not _marker_matches(name, expected_name)
+                    or not value.isdecimal()
+                    or int(value) > RHX_FRAMES_PER_BLOCK
+                ):
+                    raise RHXProtocolError(f"端口 {port_letter} 的通道数回执无效")
+                return int(value)
             finally:
-                # 哨兵 runmode 已在上方循环中收齐并随缓冲清空，避免残留在 socket 污染后续批量查询。
                 self._command_rx.clear()
 
     def _read_thresholds(self) -> None:
@@ -749,11 +847,7 @@ class RHXClient(BaseDataSource):
         if not self._native_names:
             return
         params = [f"{name}.{_THRESHOLD_ITEM_NAME}" for name in self._native_names]
-        try:
-            replies = self._query_batch(params)
-        except RHXProtocolError as exc:
-            logger.warning("读取通道阈值失败，回退为默认 -50 µV：%s", exc)
-            return
+        replies = self._query_batch(params)
         for index, reply in enumerate(replies):
             value = _parse_number(reply)
             if value is not None:
@@ -769,6 +863,8 @@ class RHXClient(BaseDataSource):
             params = [f"{name}.{item}" for name in self._native_names]
             replies = self._query_batch(params)
             for index, reply in enumerate(replies):
+                if (reply or "").strip().lower() not in {"true", "false"}:
+                    raise RHXProtocolError(f"无法确认 {params[index]} 的开关状态")
                 self._band_flags[index][flag] = _parse_bool(reply)
 
     # ------------------------------------------------------------------
@@ -844,22 +940,23 @@ class RHXClient(BaseDataSource):
         这里在连接成功时立即改成 ``Pending``，会话结束后端口会自动 ``listen()``。
         """
         sockets = ("TCPCommandSocket", "TCPWaveformDataSocket", "TCPSpikeDataSocket")
-        self._send_commands(
-            [f"set {name}.StatusOnClientDisconnect Pending" for name in sockets]
-        )
+        self._send_commands([f"set {name}.StatusOnClientDisconnect Pending" for name in sockets])
         replies = self._query_batch([f"{name}.StatusOnClientDisconnect" for name in sockets])
         for name, reply in zip(sockets, replies):
             if (reply or "").strip().lower() != "pending":
                 logger.warning("RHX %s 未能切到 Pending（当前返回 %r）", name, reply)
 
-    def _ensure_data_ports_listening(self) -> None:
+    def _ensure_data_ports_listening(self, *, waveform_only: bool = False) -> None:
         """确保 RHX 的 5001/5002 数据端口处于监听状态（等价于 GUI 里的 Connect 按钮）。
 
         ``set <socket>.status Pending`` 在 RHX 内部就是 ``attemptNewConnection()``；
         很多实验员只记得开 Command 端口，忘了点数据端口的 Connect，这里自动补上。
         """
         changed = False
-        for socket_name in ("TCPWaveformDataSocket", "TCPSpikeDataSocket"):
+        names = ["TCPWaveformDataSocket"]
+        if not waveform_only:
+            names.append("TCPSpikeDataSocket")
+        for socket_name in names:
             status = (self._query_one(f"{socket_name}.status") or "").strip().lower()
             if status == "disconnected":
                 self._send_commands([f"set {socket_name}.status pending"])
@@ -873,18 +970,19 @@ class RHXClient(BaseDataSource):
         if changed:
             self._query_one("runmode")
 
-    def _open_data_sockets(self) -> None:
-        for port, label in (
-            (self.config.waveform_port, "波形"),
-            (self.config.spike_port, "Spike"),
-        ):
-            sock = self._connect_socket(port, label)
+    def _open_data_socket(self, port: int, label: str) -> socket.socket:
+        sock = self._connect_socket(port, label)
+        try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _RECV_BUFFER_BYTES)
             sock.settimeout(_RECV_TIMEOUT_S)
-            if label == "波形":
-                self._waveform_sock = sock
-            else:
-                self._spike_sock = sock
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    def _open_data_sockets(self) -> None:
+        self._waveform_sock = self._open_data_socket(self.config.waveform_port, "波形")
+        self._spike_sock = self._open_data_socket(self.config.spike_port, "Spike")
 
     def _close_data_sockets(self) -> None:
         for attr in ("_waveform_sock", "_spike_sock"):
@@ -898,7 +996,10 @@ class RHXClient(BaseDataSource):
                 sock.close()
 
     def _record_error(self, message: str) -> None:
-        self._last_error = message
+        if not self._last_error:
+            self._last_error = message
+        self._connected = self._running = False
+        self._stop_event.set()
         self._queue_warning(message)
 
     def _queue_warning(self, message: str) -> None:
@@ -918,20 +1019,27 @@ class RHXClient(BaseDataSource):
         sock = self._waveform_sock
         assert sock is not None
         buffer = bytearray()
+        self._last_valid_block_s = time.monotonic()
         try:
-            while not self._stop_event.is_set():
+            while not self._stop_event.is_set() and not self._waveform_stop.is_set():
+                if time.monotonic() - self._last_valid_block_s > self.config.waveform_timeout_s:
+                    raise RHXConnectionError(
+                        f"超过 {self.config.waveform_timeout_s:g} 秒未收到有效波形，请检查 RHX "
+                        "运行状态或回放是否结束后重连"
+                    )
                 try:
                     data = sock.recv(_RECV_CHUNK_BYTES)
                 except socket.timeout:
                     continue
                 if not data:
-                    if not self._stop_event.is_set():
+                    if not self._stop_event.is_set() and not self._waveform_stop.is_set():
                         self._record_error("RHX 波形端口连接被对端关闭。")
                     return
                 buffer += data
                 self._consume_waveform(buffer)
         except Exception as exc:  # 线程内任何异常都要留痕，否则界面会静默无数据
-            self._record_error(f"波形接收线程异常退出：{exc}")
+            if not self._stop_event.is_set() and not self._waveform_stop.is_set():
+                self._record_error(f"波形接收线程异常退出：{exc}")
 
     def _spike_loop(self) -> None:
         """5002 接收线程：逐 14 字节事件块解包并推入 Spike 环形缓冲。"""
@@ -951,7 +1059,8 @@ class RHXClient(BaseDataSource):
                 buffer += data
                 self._consume_spikes(buffer)
         except Exception as exc:
-            self._record_error(f"Spike 接收线程异常退出：{exc}")
+            if not self._stop_event.is_set():
+                self._record_error(f"Spike 接收线程异常退出：{exc}")
 
     def _consume_waveform(self, buffer: bytearray) -> None:
         """从字节缓冲中切出完整数据块：魔数对齐 + 128 个逐帧时间戳连续性校验。"""
@@ -975,6 +1084,8 @@ class RHXClient(BaseDataSource):
             if not plausible:
                 # 布局切换、半截数据或其它来源的字干扰：丢弃当前魔数后重新对齐。
                 self._waveform_resync_streak += 1
+                self._discarded_blocks += 1
+                self._stream_gaps += 1
                 if self._waveform_resync_streak >= _MAX_WAVEFORM_RESYNC_STREAK:
                     raise RHXProtocolError(
                         "5001 波形流持续无法对齐：已停止波形解析。"
@@ -985,6 +1096,18 @@ class RHXClient(BaseDataSource):
                 continue
             self._waveform_resync_streak = 0
 
+            expected = self._next_timestamp
+            if expected is not None:
+                timestamp_start = _unwrap_near(timestamp_start, expected)
+                if timestamp_start < expected:
+                    raise RHXProtocolError("波形时间戳回退或重复，请重连以重新建立时间轴")
+                if timestamp_start != expected:
+                    self._stream_gaps += 1
+                    self._queue_warning(
+                        f"波形时间戳跳变，缺少 {timestamp_start - expected} 个采样点"
+                    )
+            self._next_timestamp = timestamp_start + self.config.block_size
+            self._last_valid_block_s = time.monotonic()
             if counts is not None:
                 block = WaveformBlock(
                     timestamp_start=timestamp_start,
@@ -1041,9 +1164,7 @@ class RHXClient(BaseDataSource):
                 continue
             for timestamp, channel_index, spike_id in events:
                 self._spike_buffer.push(
-                    SpikeEvent(
-                        timestamp=timestamp, channel_index=channel_index, spike_id=spike_id
-                    )
+                    SpikeEvent(timestamp=timestamp, channel_index=channel_index, spike_id=spike_id)
                 )
             del buffer[:consumed]
 
@@ -1074,7 +1195,11 @@ class RHXClient(BaseDataSource):
                     self._unknown_spike_names.add(raw_name)
                     self._queue_warning(f"收到未知通道的 Spike 事件并已丢弃：{raw_name!r}")
                 continue
-            events.append((int(chunk["timestamp"]), channel_index, spike_id))
+            timestamp = int(chunk["timestamp"])
+            anchor = self._next_timestamp
+            if anchor is not None:
+                timestamp = _unwrap_near(timestamp, anchor)
+            events.append((timestamp, channel_index, spike_id))
         return count * RHX_SPIKE_CHUNK_BYTES, events
 
     def _resync_spikes(self, buffer: bytearray) -> None:
@@ -1099,14 +1224,11 @@ class RHXClient(BaseDataSource):
         )
 
 
-def _timestamps_plausible(timestamps: np.ndarray) -> bool:
-    """校验 128 个逐帧时间戳是否基本逐点 +1（uint32 回绕也算连续）。
+def _unwrap_near(timestamp: int, anchor: int) -> int:
+    """将 32 位时间戳放到距参考采样点最近的周期。"""
+    return anchor + ((timestamp - anchor + (1 << 31)) % (1 << 32)) - (1 << 31)
 
-    只允许极少数帧因 RHX 侧 FIFO 不连续而跳号：错误布局下时间戳来自采样字本身，
-    相邻差几乎不可能同时命中 ``+1``，因此 95% 的阈值足以区分“布局正确但偶尔丢点”
-    与“布局对不上”。
-    """
-    if timestamps.shape[0] < 2:
-        return True
-    deltas = np.diff(timestamps.astype(np.int64)) % (1 << 32)
-    return bool(np.mean(deltas == 1) >= 0.95)
+
+def _timestamps_plausible(timestamps: np.ndarray) -> bool:
+    """块契约只保留首个时间戳，因此每个间隔都必须为 1，允许 uint32 回绕。"""
+    return bool(np.all(np.diff(timestamps.astype(np.uint32, copy=False)) == 1))
