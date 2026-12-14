@@ -505,10 +505,10 @@ class UIStateStore:
         self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
-        self._focused_channel: int = self._active_channels[0] if self._active_channels else 0
         self._trace_maxlen: int = 30000
-        self._trace_chunks: deque[np.ndarray] = deque()
-        self._trace_total_samples: int = 0
+        # 连续波形按通道缓存：TDT 面板是独立的单通道展示，不再依赖全局“聚焦通道”。
+        self._trace_chunks: dict[int, deque[np.ndarray]] = {}
+        self._trace_totals: dict[int, int] = {}
         self._trace_version: int = 0
         self._latency_window: deque[float] = deque(maxlen=30)
         self._status = StatusSnapshot(
@@ -538,12 +538,17 @@ class UIStateStore:
             self._status.total_channels = metadata.num_channels
 
     def clear_data(self) -> None:
-        """清空所有已累积的 Spike/模板/发放率数据，保留连接、通道和运行状态。"""
+        """清空已累积的 Spike/模板/发放率/连续波形，保留连接、通道和运行状态。"""
         with self._lock:
             self._channel_buffers.clear()
             self._templates_by_channel.clear()
             self._template_version += 1
             self._raster_events.clear()
+            # 连续波形（TDT 顶部 trace）必须一起清：否则清空后下一次刷新会把
+            # 清空前缓存的旧波形原样画回来，看起来像“没清除”。
+            self._trace_chunks.clear()
+            self._trace_totals.clear()
+            self._trace_version += 1
             self._latest_timestamp = 0
             self._latency_window.clear()
             self._rate_tracker.clear()
@@ -590,6 +595,12 @@ class UIStateStore:
         with self._lock:
             self._active_channels = [int(ch) for ch in channel_indices]
             self._status.active_channel_count = len(self._active_channels)
+            # 只保留仍在激活列表内的连续波形，避免已移除通道的采样长期占用内存。
+            keep = set(self._active_channels)
+            for ch in [c for c in self._trace_chunks if c not in keep]:
+                self._trace_chunks.pop(ch, None)
+                self._trace_totals.pop(ch, None)
+                self._trace_version += 1
 
     def record_spike_events(
         self, events: Sequence[SpikeEvent], now_s: float | None = None
@@ -669,56 +680,44 @@ class UIStateStore:
         with self._lock:
             return self._raster_version
 
-    @property
-    def focused_channel(self) -> int:
-        with self._lock:
-            return self._focused_channel
-
-    def set_focused_channel(self, channel_index: int) -> None:
-        ch = int(channel_index)
-        with self._lock:
-            if self._focused_channel != ch:
-                self._focused_channel = ch
-                self._trace_chunks.clear()
-                self._trace_total_samples = 0
-                self._trace_version += 1
-
-    def record_focused_trace(self, block: WaveformBlock) -> None:
-        self.record_focused_trace_blocks((block,))
-
-    def record_focused_trace_blocks(self, blocks: Sequence[WaveformBlock]) -> None:
+    def record_trace_blocks(self, blocks: Sequence[WaveformBlock]) -> None:
+        """按通道累积连续高通波形（每通道保留最近 ``_trace_maxlen`` 个采样）。"""
         if not blocks:
             return
         with self._lock:
-            focused = self._focused_channel
             appended = False
             for block in blocks:
-                matches = np.nonzero(block.channel_indices == focused)[0]
-                if matches.size == 0:
-                    continue
-                row = block.samples_uv[int(matches[0])].astype(np.float32, copy=True)
-                self._trace_chunks.append(row)
-                self._trace_total_samples += int(row.shape[0])
-                appended = True
+                for row_idx, ch_raw in enumerate(block.channel_indices.tolist()):
+                    ch = int(ch_raw)
+                    row = block.samples_uv[row_idx].astype(np.float32, copy=True)
+                    chunks = self._trace_chunks.get(ch)
+                    if chunks is None:
+                        chunks = deque()
+                        self._trace_chunks[ch] = chunks
+                        self._trace_totals[ch] = 0
+                    chunks.append(row)
+                    total = self._trace_totals[ch] + int(row.shape[0])
+                    while total > self._trace_maxlen and len(chunks) > 1:
+                        total -= int(chunks.popleft().shape[0])
+                    self._trace_totals[ch] = total
+                    appended = True
             if appended:
-                while (
-                    self._trace_total_samples > self._trace_maxlen
-                    and len(self._trace_chunks) > 1
-                ):
-                    dropped = self._trace_chunks.popleft()
-                    self._trace_total_samples -= int(dropped.shape[0])
                 self._trace_version += 1
 
-    def get_focused_trace_snapshot(self, max_points: int = 2400) -> FocusedTraceSnapshot:
+    def get_channel_trace_snapshot(
+        self, channel_index: int, max_points: int = 2400
+    ) -> FocusedTraceSnapshot:
+        """返回指定通道的连续波形快照（与其它面板的选中状态无关）。"""
         with self._lock:
-            ch = self._focused_channel
+            ch = int(channel_index)
             ch_name = (
                 self._channels[ch].native_name
                 if 0 <= ch < len(self._channels)
                 else f"Ch-{ch:03d}"
             )
             sr = max(1.0, self._sample_rate_hz)
-            if not self._trace_chunks:
+            chunks = self._trace_chunks.get(ch)
+            if not chunks:
                 return FocusedTraceSnapshot(
                     channel_index=ch,
                     channel_name=ch_name,
@@ -727,7 +726,7 @@ class UIStateStore:
                     duration_s=0.0,
                     version=self._trace_version,
                 )
-            raw = np.concatenate(list(self._trace_chunks))
+            raw = np.concatenate(list(chunks))
             if raw.shape[0] > self._trace_maxlen:
                 raw = raw[-self._trace_maxlen :]
             duration_s = float(raw.shape[0]) / sr

@@ -222,7 +222,8 @@ class MainWindow(QMainWindow):
 
         self.clear_btn = QPushButton("清除数据")
         self.clear_btn.setToolTip(
-            "清空当前已累积的 Spike、模板、发放率与模型，回到无数据状态（不影响连接和采集）"
+            "清空当前已累积的 Spike、模板、发放率与连续波形，回到无数据状态"
+            "（不影响连接和采集）；自动阈值下会重置阈值并重新估计，手动阈值下保留当前阈值"
         )
         self.clear_btn.clicked.connect(self._on_clear_data_clicked)
         row1.addWidget(self.clear_btn)
@@ -349,7 +350,8 @@ class MainWindow(QMainWindow):
         self.spike_panel.channelDoubleClicked.connect(self._open_channel_detail)
 
         self.snaps_panel = TDTSnapsWorkbench()
-        self.snaps_panel.set_channel(self._state.focused_channel)
+        active = self._state.get_active_channels()
+        self.snaps_panel.set_channel(active[0] if active else 0)
         self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
         self.snaps_panel.set_show_unsorted(True)
         self.right_tabs = QTabWidget()
@@ -707,21 +709,32 @@ class MainWindow(QMainWindow):
         for dlg in list(self._detail_dialogs.values()):
             dlg.close()
         self._detail_dialogs.clear()
+        auto_threshold = self.auto_threshold_check.isChecked()
         self.worker.reset_data()
-        self.worker.set_global_threshold(self._manual_threshold_uv)
-        self._set_threshold_display(self._manual_threshold_uv)
+        if auto_threshold:
+            # 自动阈值：回到初始阈值，让后台按清除后的新数据重新估计；
+            # 手动阈值下则保留用户当前设置，不清除时也不改动。
+            self.worker.set_global_threshold(self._manual_threshold_uv)
+            self._set_threshold_display(self._manual_threshold_uv)
         self._last_calibrating = False
         self.spike_panel.reset_data()
         self.snaps_panel.reset_data()
         rates = self._state.get_firing_rates()
         self.heatmap_panel.update_heatmap(rates, self.worker.active_channels, {})
         self._refresh_auto_threshold_label()
-        self.heatmap_panel.set_filter_hint(
-            "已清除当前数据；阈值重置为初始值，模型/自动阈值将重新建立"
-        )
-        self._show_toast(
-            f"已清除当前数据，阈值重置为 {self._manual_threshold_uv:.0f} µV"
-        )
+        if auto_threshold:
+            hint = "已清除当前数据；自动阈值已重置为初始值，将按新数据重新估计"
+            toast = (
+                "已清除当前数据，自动阈值重置为初始值并重新估计"
+                f"（初始 {self._manual_threshold_uv:.0f} µV）"
+            )
+        else:
+            hint = (
+                f"已清除当前数据；保留当前手动阈值 {self._manual_threshold_uv:.0f} µV"
+            )
+            toast = f"已清除当前数据，保留阈值 {self._manual_threshold_uv:.0f} µV"
+        self.heatmap_panel.set_filter_hint(hint)
+        self._show_toast(toast)
         self._sync_controls_state()
 
     def _on_recv_buffer_changed(self, value: float) -> None:
@@ -841,6 +854,7 @@ class MainWindow(QMainWindow):
             self._apply_active_channels(current[:new_size])
 
     def _apply_active_channels(self, channel_indices: Sequence[int]) -> None:
+        """应用激活通道集合；TDT 面板是独立查看器，不跟随这里的任何选择。"""
         selected = [int(ch) for ch in channel_indices][: self._grid_size]
         if not selected:
             return
@@ -850,9 +864,6 @@ class MainWindow(QMainWindow):
             self._report_error("切换通道失败", str(exc))
             return
         self.spike_panel.set_channels(selected)
-        first = selected[0]
-        self._state.set_focused_channel(first)
-        self.snaps_panel.set_channel(first)
         self._sync_controls_state()
 
     def _on_top_n_requested(self, top_n: int) -> None:

@@ -1,4 +1,4 @@
-"""TDT Synapse 风格单通道 Snaps 分选工作台：连续波形 + 放大叠加 + 2D 特征簇 + 分单元 Snaps。"""
+"""TDT Synapse 风格单通道 Snaps：连续波形 + 叠加波形 + 3D 特征簇（2 维展示）+ 单元小窗。"""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
@@ -33,7 +33,7 @@ MAX_SNAP_WAVEFORMS = 80
 
 
 class TDTSnapsWorkbench(QFrame):
-    """仿 TDT Synapse 的选中通道四联动深黑高对比度工作台。"""
+    """仿 TDT Synapse 的单通道四联动查看器：只读展示，不参与通道选择与采集联动。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -44,7 +44,8 @@ class TDTSnapsWorkbench(QFrame):
         self._y_scale: str | float = "auto"
         self._auto_y_bounds: tuple[float, float] | None = None
         self._show_unsorted = False
-        self._collapsed = False
+        self._combo_count: int = 0
+        self._empty_hint: str = ""
 
         self._last_trace_version = -1
         self._last_channel_version = -1
@@ -67,21 +68,28 @@ class TDTSnapsWorkbench(QFrame):
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(6)
 
-        # 标题栏
+        # 标题栏：下拉框只决定“本面板显示哪一路”，不改变左侧通道选择
         header = QHBoxLayout()
         header.setSpacing(8)
         title = QLabel("TDT 单通道分选工作台 (Snaps)")
         title.setStyleSheet("font-size: 13px; font-weight: 600;")
         header.addWidget(title)
 
-        self._info_label = QLabel("当前聚焦：Ch 0 | 发放率 0.0 Hz | 已分选 0 单元")
+        self.channel_combo = QComboBox()
+        self.channel_combo.setEditable(False)
+        self.channel_combo.setMaxVisibleItems(18)
+        self.channel_combo.setMinimumWidth(200)
+        self.channel_combo.setMaximumWidth(280)
+        self.channel_combo.setToolTip(
+            "选择本面板要看的通道（仅影响这个面板，不改变左侧激活通道、也不影响采集）"
+        )
+        self.channel_combo.activated.connect(self._on_channel_combo_activated)
+        header.addWidget(self.channel_combo)
+
+        self._info_label = QLabel("当前通道：Ch 0 | 发放率 0.0 Hz | 已分选 0 单元")
         self._info_label.setStyleSheet(f"color: {ACCENT_PRIMARY}; font-size: 12px;")
         header.addWidget(self._info_label)
         header.addStretch(1)
-
-        self.collapse_btn = QPushButton("收起")
-        self.collapse_btn.clicked.connect(self.toggle_collapsed)
-        header.addWidget(self.collapse_btn)
         root.addLayout(header)
 
         self._body = QWidget()
@@ -115,7 +123,7 @@ class TDTSnapsWorkbench(QFrame):
         self.trace_plot.addItem(self.trace_thr_line)
         body_layout.addWidget(self.trace_plot)
 
-        # 2. 下方三栏：左侧放大叠加 | 中左 2D 特征簇 | 右侧 U0 + Unit 1..4 独立 Snaps
+        # 2. 下方三栏：左侧放大叠加 | 中左 3D 特征簇（2 维展示） | 右侧 U0 + Unit 1..4 独立 Snaps
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(6)
 
@@ -147,13 +155,18 @@ class TDTSnapsWorkbench(QFrame):
             pen=pg.mkPen("#E2E8F0", width=1.0, style=Qt.PenStyle.DashLine),
         )
         self.zoom_plot.addItem(self.zoom_thr_line)
+        self.zoom_empty_text = pg.TextItem(
+            text="暂无波形", color=TEXT_MUTED, anchor=(0.0, 0.5)
+        )
+        self.zoom_plot.addItem(self.zoom_empty_text)
+        self.zoom_empty_text.setPos(0.02, 0.0)
         bottom_row.addWidget(self.zoom_plot, stretch=24)
 
-        # 2B. 2D PCA 特征空间散点图
+        # 2B. 3D PCA 特征空间散点图（取前两维展示）
         self.pca_plot = pg.PlotWidget()
         self.pca_plot.setBackground(BG_PLOT)
         self.pca_plot.setMinimumHeight(175)
-        self.pca_plot.setTitle("2D 特征簇", color=TEXT_MUTED, size="9pt")
+        self.pca_plot.setTitle("3D 特征簇（2 维展示）", color=TEXT_MUTED, size="9pt")
         self.pca_plot.setMouseEnabled(x=False, y=False)
         self.pca_plot.hideButtons()
         self.pca_plot.setMenuEnabled(False)
@@ -168,7 +181,7 @@ class TDTSnapsWorkbench(QFrame):
         self.pca_plot.addItem(self.pca_centers)
 
         self.pca_empty_text = pg.TextItem(
-            text="等待校准生成特征簇",
+            text="暂无特征点",
             color=TEXT_MUTED,
             anchor=(0.5, 0.5),
         )
@@ -187,6 +200,9 @@ class TDTSnapsWorkbench(QFrame):
             " border-radius: 4px; }"
         )
         self.snap_container = QWidget()
+        self.snap_container.setObjectName("SnapContainer")
+        self.snap_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.snap_container.setStyleSheet(f"#SnapContainer {{ background-color: {BG_PLOT}; }}")
         self._snap_layout = QGridLayout(self.snap_container)
         self._snap_layout.setContentsMargins(4, 4, 4, 4)
         self._snap_layout.setSpacing(4)
@@ -199,11 +215,15 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_boxes: dict[int, QFrame] = {}
         self.snap_thr_lines: dict[int, pg.InfiniteLine] = {}
 
-        self._ensure_zoom_unit(1)
-        self._ensure_snap_unit(0)
-        self._ensure_snap_unit(1)
-        self._ensure_scatter(0)
-        self._ensure_scatter(1)
+        # 没有任何单元/波形时的占位提示（U0 不再常驻）
+        self._snap_empty_label = QLabel("暂无数据")
+        self._snap_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._snap_empty_label.setWordWrap(True)
+        self._snap_empty_label.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 11px; border: none; background: transparent;"
+        )
+        self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
+
         bottom_row.addWidget(self.snap_scroll, stretch=54)
         body_layout.addLayout(bottom_row, stretch=1)
         root.addWidget(self._body, stretch=1)
@@ -287,16 +307,18 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_boxes[uid] = box
 
     def _reflow_snap_units(self) -> None:
-        ordered = [0] + sorted(uid for uid in self.snap_plots if uid > 0)
+        ordered = sorted(self.snap_plots)
         for index, uid in enumerate(ordered):
             self._snap_layout.addWidget(self.snap_boxes[uid], index % 2, index // 2)
+        if not ordered:
+            self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
         columns = max(1, (len(ordered) + 1) // 2)
         self.snap_container.setMinimumWidth(columns * 160)
         self._snap_layout.setRowStretch(0, 1)
         self._snap_layout.setRowStretch(1, 1)
 
     def _remove_unit(self, uid: int) -> None:
-        if uid <= 0:
+        if uid < 0:
             return
         curve = self.zoom_unit_curves.pop(uid, None)
         if curve is not None:
@@ -319,53 +341,70 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_thr_lines.pop(uid, None)
 
     def _ensure_units(self, wanted: set[int]) -> None:
-        wanted_set = {0} | {uid for uid in wanted if uid > 0}
-        for uid in [uid for uid in self.snap_plots if uid > 0 and uid not in wanted_set]:
+        """只保留真实存在的单元窗（U0 也只在有未分选片段时才出现）。"""
+        wanted_set = {int(uid) for uid in wanted if int(uid) >= 0}
+        for uid in [uid for uid in self.snap_plots if uid not in wanted_set]:
             self._remove_unit(uid)
         for uid in sorted(wanted_set):
             self._ensure_zoom_unit(uid)
             self._ensure_snap_unit(uid)
             self._ensure_scatter(uid)
+        self._snap_empty_label.setVisible(not wanted_set)
         self._reflow_snap_units()
 
     def _clear_dynamic_units(self) -> None:
-        for uid in [uid for uid in self.snap_plots if uid > 0]:
+        for uid in list(self.snap_plots):
             self._remove_unit(uid)
+        self._snap_empty_label.setVisible(True)
         self._reflow_snap_units()
         self._last_channel_version = -1
         self.snap_scroll.horizontalScrollBar().setValue(0)
 
     def reset_data(self) -> None:
-        """清空 TDT 的 trace/特征/单元小窗，只保留 U0 空窗。"""
+        """清空 TDT 的 trace/特征/单元小窗，回到空状态提示。"""
         self._last_trace_version = -1
         self._last_channel_version = -1
         self._last_rate_text = ""
         self.trace_curve.setData([], [])
         self._clear_dynamic_units()
-        self._ensure_zoom_unit(1)
-        self._ensure_snap_unit(1)
-        self._ensure_scatter(1)
-        self._reflow_snap_units()
-        for uid in list(self.snap_wave_curves):
-            self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
-            self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
-            lbl = "U0 离群" if uid == 0 else f"Unit {uid}"
-            self.snap_headers[uid].setText(f"{lbl} (0)")
-        for uid in list(self.pca_scatters):
-            self.pca_scatters[uid].setData(x=[], y=[])
+        self.zoom_empty_text.setVisible(True)
         self.pca_empty_text.setVisible(True)
 
-    def toggle_collapsed(self) -> None:
-        self._collapsed = not self._collapsed
-        self._body.setVisible(not self._collapsed)
-        self.collapse_btn.setText("展开" if self._collapsed else "收起")
-        if self._collapsed:
-            self.setMaximumHeight(40)
-        else:
-            self.setMaximumHeight(16777215)
-            self._last_trace_version = -1
-            self._last_channel_version = -1
-            self._clear_dynamic_units()
+    # ------------------------------------------------------------------
+    # 聚焦通道下拉框
+    # ------------------------------------------------------------------
+    def _sync_channel_items(self, state: UIStateStore) -> None:
+        """下拉项 = 全部采集通道，由本面板独立管理，与左侧激活通道无关。"""
+        total = int(state.get_status_snapshot().total_channels)
+        if total == self._combo_count:
+            return
+        self._combo_count = total
+        channels = state.channels
+        self.channel_combo.blockSignals(True)
+        try:
+            self.channel_combo.clear()
+            for config in channels:
+                self.channel_combo.addItem(
+                    f"Ch {config.channel_index:03d} · {config.native_name}",
+                    config.channel_index,
+                )
+        finally:
+            self.channel_combo.blockSignals(False)
+        self._sync_combo_to(self._channel_index)
+
+    def _sync_combo_to(self, channel_index: int) -> None:
+        """把下拉框显示对齐到本面板当前通道（不触发选中回调）。"""
+        index = self.channel_combo.findData(int(channel_index))
+        self.channel_combo.blockSignals(True)
+        try:
+            self.channel_combo.setCurrentIndex(index)
+        finally:
+            self.channel_combo.blockSignals(False)
+
+    def _on_channel_combo_activated(self, index: int) -> None:
+        data = self.channel_combo.itemData(index)
+        if data is not None:
+            self.set_channel(int(data))
 
     def set_channel(self, channel_index: int) -> None:
         ch = int(channel_index)
@@ -376,6 +415,7 @@ class TDTSnapsWorkbench(QFrame):
             self._last_auto_y_t = 0.0
             self._last_trace_version = -1
             self._last_channel_version = -1
+        self._sync_combo_to(ch)
 
     def set_threshold_uv(self, threshold_uv: float) -> None:
         self._threshold_uv = float(threshold_uv)
@@ -465,29 +505,26 @@ class TDTSnapsWorkbench(QFrame):
                 p.setXRange(0.0, x_max, padding=0.02)
         return self._x_axis
 
+    def _set_empty_hint(self, is_active: bool) -> None:
+        """右侧无单元窗时的占位说明：区分“未激活”和“已激活但暂无 Spike”。"""
+        text = (
+            "已激活，等待 Spike 数据…"
+            if is_active
+            else "该通道未激活：在左侧总览里选中它，才有波形与 Spike 数据"
+        )
+        if text != self._empty_hint:
+            self._empty_hint = text
+            self._snap_empty_label.setText(text)
+
     def refresh_from_state(self, state: UIStateStore, rates_hz: np.ndarray) -> None:
-        if self._collapsed:
-            return
+        self._sync_channel_items(state)
 
-        ch = state.focused_channel
-        if ch != self._channel_index:
-            self.set_channel(ch)
+        # 本面板的通道只由自己的下拉框决定，不跟随左侧选择/热图点击。
+        ch = self._channel_index
 
-        # 聚焦通道没有 spike 时，自动切到当前有数据的第一路，避免 TDT 全空。
         snap = state.get_channel_snapshot(ch)
-        if not snap.raw_waveforms and not snap.templates:
-            for candidate in state.get_active_channels():
-                if candidate == ch:
-                    continue
-                candidate_snap = state.get_channel_snapshot(candidate)
-                if candidate_snap.raw_waveforms or candidate_snap.templates:
-                    ch = candidate
-                    state.set_focused_channel(ch)
-                    self.set_channel(ch)
-                    snap = candidate_snap
-                    break
-
-        trace_snap = state.get_focused_trace_snapshot(max_points=2000)
+        self.zoom_empty_text.setVisible(not snap.raw_waveforms and not snap.templates)
+        trace_snap = state.get_channel_trace_snapshot(ch, max_points=2000)
         if trace_snap.version != self._last_trace_version:
             self._last_trace_version = trace_snap.version
             if trace_snap.samples_uv.size > 0:
@@ -505,16 +542,22 @@ class TDTSnapsWorkbench(QFrame):
         rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
         version, unit_count = state.get_channel_version_and_unit_count(ch)
         ch_name = state.get_channel_name(ch)
+        is_active = ch in set(state.get_active_channels())
 
         info_text = (
-            f"当前聚焦：{ch_name} (Ch {ch}) | "
+            f"当前通道：{ch_name} (Ch {ch}) | "
             f"发放率 {rate:.1f} Hz | 已分选 {unit_count} 单元"
         )
+        if not is_active:
+            info_text += " | 未激活"
         if info_text != self._last_rate_text:
             self._last_rate_text = info_text
             self._info_label.setText(info_text)
 
-        wanted = {0}
+        self._set_empty_hint(is_active)
+
+        # 只显示真实存在的单元：U0 也只有当该通道存在未分选片段时才出现。
+        wanted: set[int] = set()
         wanted.update(int(uid) for uid in snap.unit_waveforms)
         wanted.update(int(tpl.unit_id) for tpl in snap.templates)
         self._ensure_units(wanted)
@@ -559,15 +602,15 @@ class TDTSnapsWorkbench(QFrame):
             else:
                 self._set_curve_data("zoom_unsorted", self.zoom_unsorted_curve, [], [])
 
-            if u0_wfs:
+            if 0 in self.snap_wave_curves:
                 s0x, s0y = build_nan_joined_curves(u0_wfs, x_axis)
                 self._set_curve_data(
                     "snap_u0", self.snap_wave_curves[0], s0x, s0y, connect="finite"
                 )
-            else:
-                self._set_curve_data("snap_u0", self.snap_wave_curves[0], [], [])
-            self._set_curve_data("snap_t0", self.snap_tpl_curves[0], [], [])
-            self.snap_headers[0].setText(f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})")
+                self._set_curve_data("snap_t0", self.snap_tpl_curves[0], [], [])
+                self.snap_headers[0].setText(
+                    f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})"
+                )
 
             tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
             for uid in sorted(u for u in self.zoom_unit_curves if u > 0):
@@ -599,7 +642,7 @@ class TDTSnapsWorkbench(QFrame):
                 total_u = len(detail.timestamps_by_unit.get(uid, ()))
                 self.snap_headers[uid].setText(f"Unit {uid} ({total_u})")
 
-        # 更新 2D 特征簇散点图
+        # 更新 3D 特征簇散点图（2 维展示）
         has_pts = False
         for uid in list(self.pca_scatters):
             coords = detail.feature_coords_by_unit.get(uid)
