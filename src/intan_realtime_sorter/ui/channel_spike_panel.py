@@ -1,4 +1,4 @@
-"""右侧“每通道一行”的 Spike 视图：叠加波形 | PCA 3D特征空间(展示2维) | 各分类可滑动小窗。"""
+"""右侧“每通道一行”的 Spike 视图：叠加波形 | PCA 3D特征空间(2维展示) | 各分类可滑动小窗。"""
 
 from __future__ import annotations
 
@@ -100,7 +100,7 @@ class _UnitPane(QFrame):
 
 
 class ChannelSpikeRow(QWidget):
-    """一行展示一个通道：左叠加 spike、中 PCA 3D特征空间(展示2维)、右各单元小窗。"""
+    """一行展示一个通道：左叠加 spike、中 PCA 3D特征空间(2维展示)、右各单元小窗。"""
 
     channelDoubleClicked = Signal(int)
 
@@ -199,8 +199,10 @@ class ChannelSpikeRow(QWidget):
         self._channels = list(channels)
         self._version = -1
         self._last_refresh = 0.0
-        self._unit_ids = (-1,)
+        # 先按“当前 unit 集合”把窗格删干净，再置空 unit 记录；顺序反过来会让
+        # _ensure_units 丢掉 previous 集合，旧单元窗（U1/U2…）就再也删不掉。
         self._ensure_units(())
+        self._unit_ids = (-1,)
         self._raw_curve.setData([], [])
         self._feature_hint.setVisible(True)
         self.header.setText(self._header_text(0.0, 0))
@@ -357,7 +359,7 @@ class ChannelSpikePanel(QFrame):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(2)
 
-        header = QLabel("逐通道 Spike 视图：叠加波形 | PCA 3D特征空间(展示2维) | 各分类波形")
+        header = QLabel("逐通道 Spike 视图：叠加波形 | PCA 3D特征空间(2维展示) | 各分类波形")
         header.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         layout.addWidget(header)
 

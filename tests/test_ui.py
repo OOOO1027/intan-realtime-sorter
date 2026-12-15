@@ -304,6 +304,47 @@ def test_clear_data_resets_to_empty_state_and_pauses(qapp) -> None:
         qapp.processEvents()
 
 
+def test_clear_data_keeps_manual_threshold(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", default_grid_size=8, auto_connect=False)
+    try:
+        assert win.auto_threshold_check.isChecked() is False
+        win.threshold_spin.setValue(-80.0)
+        assert win.worker.global_threshold_uv == -80.0
+
+        win._on_clear_data_clicked()
+        # 手动阈值模式下清除数据不动阈值
+        assert win.worker.global_threshold_uv == -80.0
+        assert win.threshold_spin.value() == -80.0
+        assert "保留当前手动阈值" in win.heatmap_panel.filter_hint_label.text()
+        assert "-80" in win.auto_threshold_label.text()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_clear_data_resets_auto_threshold(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", default_grid_size=8, auto_connect=False)
+    try:
+        win.auto_threshold_check.setChecked(True)
+        assert win.worker._auto_threshold_enabled is True
+        win.worker._auto_threshold_values = {0: -30.0, 1: -45.0}
+
+        win._on_clear_data_clicked()
+        # 自动阈值模式：阈值重置为初始值，并等待按新数据重新估计
+        assert win.worker.auto_threshold_values == {}
+        assert win.worker.global_threshold_uv == -50.0
+        assert win.threshold_spin.value() == -50.0
+        assert "3.5σ" in win.auto_threshold_label.text()
+        assert "自动阈值已重置为初始值" in win.heatmap_panel.filter_hint_label.text()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
 def test_connect_button_waits_for_rhx_then_starts(qapp) -> None:
     from intan_realtime_sorter.ui.main_window import MainWindow
 
@@ -491,11 +532,212 @@ def test_tdt_dynamic_units_and_clear_resets_windows(qapp) -> None:
             timeout_s=5.0,
         )
         win._on_clear_data_clicked()
-        assert sorted(win.snaps_panel.snap_plots) == [0, 1]
-        assert "(0)" in win.snaps_panel.snap_headers[0].text()
+        # U0 不再常驻：清空后没有任何单元窗，只显示空状态提示
+        assert win.snaps_panel.snap_plots == {}
+        assert win.snaps_panel._snap_empty_label.isHidden() is False
     finally:
         win.close()
         qapp.processEvents()
+
+
+def test_clear_data_clears_focused_trace_and_tdt_trace_plot(qapp) -> None:
+    from intan_realtime_sorter.core.types import WaveformBlock
+    from intan_realtime_sorter.ui.snaps_panel import TDTSnapsWorkbench
+    from intan_realtime_sorter.ui.state import UIStateStore
+
+    state = UIStateStore(num_channels=1024, sample_rate_hz=30000.0)
+    state.set_active_channels([0])
+    block = WaveformBlock(
+        timestamp_start=0,
+        sample_rate_hz=30000.0,
+        channel_indices=np.array([0], dtype=np.int32),
+        samples_uv=np.linspace(-100.0, 50.0, 128, dtype=np.float32)[None, :],
+    )
+    state.record_trace_blocks([block])
+    assert state.get_channel_trace_snapshot(0).samples_uv.size == 128
+
+    panel = TDTSnapsWorkbench()
+    try:
+        panel.set_channel(0)
+        panel.refresh_from_state(state, state.get_firing_rates())
+        xs, _ys = panel.trace_curve.getData()
+        assert xs is not None and len(xs) == 128
+
+        state.clear_data()
+        panel.reset_data()
+        panel.refresh_from_state(state, state.get_firing_rates())
+        assert state.get_channel_trace_snapshot(0).samples_uv.size == 0
+        xs, _ys = panel.trace_curve.getData()
+        assert xs is None or len(xs) == 0
+    finally:
+        panel.close()
+
+
+def _record_four_unit_snippets(state, channel_index: int) -> None:
+    from intan_realtime_sorter.core.types import SpikeSnippet
+
+    wf = np.linspace(-80.0, 20.0, 60, dtype=np.float32)
+    state.record_snippets(
+        [
+            SpikeSnippet(
+                timestamp=1000 * i,
+                channel_index=channel_index,
+                waveform_uv=wf,
+                unit_id=uid,
+            )
+            for i, uid in enumerate([0, 1, 2, 3])
+        ]
+    )
+
+
+def test_clear_data_resets_row_unit_windows_to_single_u0(qapp) -> None:
+    from intan_realtime_sorter.ui.channel_spike_panel import ChannelSpikePanel
+    from intan_realtime_sorter.ui.state import UIStateStore
+
+    state = UIStateStore(num_channels=1024, sample_rate_hz=30000.0)
+    state.set_active_channels([0, 1])
+    _record_four_unit_snippets(state, 0)
+
+    panel = ChannelSpikePanel()
+    try:
+        panel.set_channels_metadata(state.channels)
+        panel.set_channels([0, 1])
+        panel.refresh_from_state(state, state.get_firing_rates())
+        assert sorted(panel._rows[0]._panes) == [0, 1, 2, 3]
+
+        state.clear_data()
+        panel.reset_data()
+        panel.refresh_from_state(state, state.get_firing_rates())
+        assert sorted(panel._rows[0]._panes) == [0]
+        assert panel._rows[0]._panes[0].title.text().startswith("U0")
+    finally:
+        panel.close()
+
+
+def test_recycled_row_drops_previous_channel_unit_windows(qapp) -> None:
+    from intan_realtime_sorter.ui.channel_spike_panel import ChannelSpikePanel
+    from intan_realtime_sorter.ui.state import UIStateStore
+
+    state = UIStateStore(num_channels=1024, sample_rate_hz=30000.0)
+    state.set_active_channels([0])
+    _record_four_unit_snippets(state, 0)
+
+    panel = ChannelSpikePanel()
+    try:
+        panel.set_channels_metadata(state.channels)
+        panel.set_channels([0])
+        panel.refresh_from_state(state, state.get_firing_rates())
+        assert sorted(panel._rows[0]._panes) == [0, 1, 2, 3]
+
+        # 行视图会复用旧行：ch0 的 4 个单元窗不能残留到 ch5 上。
+        panel.set_channels([5])
+        panel.refresh_from_state(state, state.get_firing_rates())
+        assert panel._rows[5].channel_index == 5
+        assert sorted(panel._rows[5]._panes) == [0]
+    finally:
+        panel.close()
+
+
+def test_tdt_combo_only_switches_its_own_display(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", default_grid_size=16, auto_connect=False)
+    try:
+        panel = win.snaps_panel
+        # 收起按钮及其功能已删除；下拉框不可输入
+        assert not hasattr(panel, "collapse_btn")
+        assert not hasattr(panel, "toggle_collapsed")
+        assert panel.channel_combo.isEditable() is False
+
+        panel.refresh_from_state(win.state, win.state.get_firing_rates())
+        # 下拉项 = 全部 1024 通道，独立于左侧激活集合
+        assert panel.channel_combo.count() == 1024
+        assert panel.channel_combo.itemData(0) == 0
+        assert panel.channel_combo.itemData(1023) == 1023
+        assert panel.channel_combo.currentData() == 0
+
+        before_active = list(win.worker.active_channels)
+        panel.channel_combo.setCurrentIndex(panel.channel_combo.findData(5))
+        panel._on_channel_combo_activated(panel.channel_combo.currentIndex())
+        assert panel.focused_channel == 5
+        # 只切换本面板显示：激活通道、采集、其它面板都不动
+        assert win.worker.active_channels == before_active
+        assert win.spike_panel.active_channels == sorted(before_active)
+        assert "Ch 005" in panel.channel_combo.currentText()
+
+        # 选一个从未激活的通道也不会改变激活集合
+        panel.channel_combo.setCurrentIndex(panel.channel_combo.findData(700))
+        panel._on_channel_combo_activated(panel.channel_combo.currentIndex())
+        panel.refresh_from_state(win.state, win.state.get_firing_rates())
+        assert panel.focused_channel == 700
+        assert win.worker.active_channels == before_active
+        assert panel._snap_empty_label.isHidden() is False
+        assert "未激活" in panel._info_label.text()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_tdt_display_is_not_driven_by_active_channel_changes(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", default_grid_size=16, auto_connect=False)
+    try:
+        panel = win.snaps_panel
+        panel.refresh_from_state(win.state, win.state.get_firing_rates())
+        panel.set_channel(5)
+
+        # 模拟热图/搜索/Top-N 改激活通道：不能把 TDT 的通道带走
+        win._apply_active_channels([7, 8, 9, 5])
+        panel.refresh_from_state(win.state, win.state.get_firing_rates())
+        assert panel.focused_channel == 5
+        assert panel.channel_combo.currentData() == 5
+
+        # 本面板的通道被移出激活列表时也不跳走，只是变成“未激活”空状态
+        win._apply_active_channels([7, 8, 9])
+        panel.refresh_from_state(win.state, win.state.get_firing_rates())
+        assert panel.focused_channel == 5
+        assert panel.channel_combo.currentData() == 5
+        assert "未激活" in panel._info_label.text()
+        assert panel._snap_empty_label.isHidden() is False
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_tdt_u0_window_only_appears_with_unsorted_snippets(qapp) -> None:
+    from intan_realtime_sorter.core.types import SpikeSnippet
+    from intan_realtime_sorter.ui.snaps_panel import TDTSnapsWorkbench
+    from intan_realtime_sorter.ui.state import UIStateStore
+
+    state = UIStateStore(num_channels=1024, sample_rate_hz=30000.0)
+    state.set_active_channels([0])
+    panel = TDTSnapsWorkbench()
+    try:
+        panel.refresh_from_state(state, state.get_firing_rates())
+        # 无数据：没有单元窗，只有空状态提示
+        assert panel.snap_plots == {}
+        assert panel._snap_empty_label.isHidden() is False
+        assert "等待 Spike" in panel._snap_empty_label.text()
+
+        wf = np.linspace(-80.0, 20.0, 60, dtype=np.float32)
+        state.record_snippets(
+            [SpikeSnippet(timestamp=1000, channel_index=0, waveform_uv=wf, unit_id=2)]
+        )
+        panel.refresh_from_state(state, state.get_firing_rates())
+        # 只有 U2，没有常驻的 U0
+        assert sorted(panel.snap_plots) == [2]
+        assert "U0" not in panel.snap_headers
+        assert panel._snap_empty_label.isHidden() is True
+
+        state.record_snippets(
+            [SpikeSnippet(timestamp=2000, channel_index=0, waveform_uv=wf, unit_id=0)]
+        )
+        panel.refresh_from_state(state, state.get_firing_rates())
+        assert sorted(panel.snap_plots) == [0, 2]
+        assert panel.snap_headers[0].text().startswith("U0")
+    finally:
+        panel.close()
 
 
 def test_artifact_rejection_checkbox_defaults_on_and_toggles(qapp) -> None:
