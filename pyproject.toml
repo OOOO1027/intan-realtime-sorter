@@ -29,10 +29,17 @@ build = [
 ]
 
 [project.scripts]
+intan-realtime-sorter-cli = "intan_realtime_sorter.app:main"
+
+[project.gui-scripts]
 intan-realtime-sorter = "intan_realtime_sorter.app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/intan_realtime_sorter"]
+exclude = ["tests", "devtools", ".scratch"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["tests", "devtools", ".scratch", "local_samples"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

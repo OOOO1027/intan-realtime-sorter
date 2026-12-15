@@ -34,3 +34,6 @@ Thumbs.db
 data/
 recordings/
 local_samples/
+
+# 本地运行设置（缓冲区等）
+.intan_realtime_sorter/

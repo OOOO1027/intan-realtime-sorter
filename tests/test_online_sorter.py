@@ -8,13 +8,13 @@ from collections.abc import Sequence
 import numpy as np
 import pytest
 
+from devtools.mock_source import _build_synthetic_templates
 from intan_realtime_sorter.core.types import (
     ProbeGeometry,
     SpikeSnippet,
     UnitTemplate,
     WaveformBlock,
 )
-from intan_realtime_sorter.io.mock_source import _build_synthetic_templates
 from intan_realtime_sorter.sorting import (
     BaseSpikeSorter,
     ChannelOnlineSorter,
@@ -129,7 +129,15 @@ def test_two_stage_online_sorter_separates_units_and_runs_fast() -> None:
 
 def test_sorter_registry_and_pluggable_interface() -> None:
     registered_names = {item["name"] for item in list_sorters()}
-    assert {"pca_gmm_online", "threshold_only"}.issubset(registered_names)
+    assert {"pca_gmm_online", "pca_kmeans", "pca_bayes"}.issubset(registered_names)
+    # SpikeInterface 混合插件保留注册但默认隐藏；threshold_only 已移除
+    assert "spikeinterface_hybrid" not in registered_names
+    assert "spikeinterface_hybrid" in {
+        item["name"] for item in list_sorters(include_hidden=True)
+    }
+    assert "threshold_only" not in {
+        item["name"] for item in list_sorters(include_hidden=True)
+    }
 
     blocks = _make_synthetic_blocks(n_blocks=50)
     sorter = create_sorter("pca_gmm_online")
@@ -150,10 +158,9 @@ def test_sorter_registry_and_pluggable_interface() -> None:
     assert len(post_snips) == 2
     assert all(s.unit_id > 0 and s.feature_coords is not None for s in post_snips)
 
-    # 切换到基线插件验证热插拔
-    baseline = create_sorter("threshold_only")
+    # 未校准的 K-means 插件同样只返回 unit_id=0 的原始片段（基线语义）
+    baseline = create_sorter("pca_kmeans")
     baseline.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
-    baseline.calibrate(blocks[:10])
     base_snips = baseline.process_block(blocks[45])
     assert len(base_snips) == 2
     assert all(s.unit_id == 0 for s in base_snips)
@@ -381,10 +388,18 @@ def test_all_registered_sorters_hotswap_and_32_64ch_latency_under_5ms() -> None:
     registered = {item["name"] for item in list_sorters()}
     assert {
         "pca_gmm_online",
-        "threshold_only",
         "spatial_pca_gmm",
-        "spikeinterface_hybrid",
-    }.issubset(registered)
+        "pca_kmeans",
+        "pca_kmeans_multichannel",
+        "pca_bayes",
+        "pca_bayes_multichannel",
+        "online_gmm",
+        "online_gmm_multichannel",
+        "online_kmeans",
+        "online_kmeans_multichannel",
+        "online_bayes",
+        "online_bayes_multichannel",
+    } == registered
 
     rng = np.random.default_rng(2025)
     t1, t2 = _build_synthetic_templates(rng)
@@ -424,6 +439,13 @@ def test_all_registered_sorters_hotswap_and_32_64ch_latency_under_5ms() -> None:
                 thresholds_uv=-50.0,
                 probe_geometry=geom,
             )
+            if name.startswith("online_"):
+                # 在线增量算法没有校准阶段，直接消费在线块
+                for blk in online_blocks:
+                    sorter.process_block(blk)
+                # 等后台重拟合线程收尾，避免影响后续模板算法的延迟断言
+                time.sleep(0.5)
+                continue
             templates = sorter.calibrate(calib_blocks)
             assert sorter.is_calibrated is True
 
@@ -443,13 +465,12 @@ def test_all_registered_sorters_hotswap_and_32_64ch_latency_under_5ms() -> None:
                 f"均值={mean_ms:.3f}, P95={p95_ms:.3f}, 最大={max_ms:.3f} ms"
             )
 
-            if name != "threshold_only":
-                assert len(templates) > 0
-                assert all(
-                    tpl.feature_center is not None and "isi_violation_rate" in tpl.extra
-                    for tpl in templates
-                )
-                assert any(s.unit_id > 0 and s.feature_coords is not None for s in emitted)
+            assert len(templates) > 0
+            assert all(
+                tpl.feature_center is not None and "isi_violation_rate" in tpl.extra
+                for tpl in templates
+            )
+            assert any(s.unit_id > 0 and s.feature_coords is not None for s in emitted)
 
 
 def test_chunked_streaming_matches_whole_signal_detection_128_positions() -> None:

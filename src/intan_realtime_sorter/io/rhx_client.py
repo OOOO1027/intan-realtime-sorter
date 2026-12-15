@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import re
 import socket
 import threading
@@ -90,9 +91,10 @@ _COMMAND_BATCH_SIZE = 256
 _COMMAND_READ_TIMEOUT_MIN_S = 3.0
 _COMMAND_READ_TIMEOUT_PER_PARAM_S = 0.01
 
-_RECV_CHUNK_BYTES = 1 << 18
+_RECV_CHUNK_BYTES = 1 << 19
 _RECV_TIMEOUT_S = 0.02
-_RECV_BUFFER_BYTES = 1 << 20
+_RAW_QUEUE_CHUNKS = 64
+_RECV_BUFFER_BYTES = 1 << 22
 _RESYNC_WARNING_INTERVAL_S = 2.0
 #: RHX 在客户端断开后要过一小会儿才会重新监听；连接失败时按这个节奏重试。
 _CONNECT_RETRIES = 6
@@ -239,6 +241,7 @@ class RHXConnectionConfig:
     adc_to_uv_scale: float = 0.195
     adc_zero_offset: int = 32768
     socket_timeout_s: float = 2.0
+    recv_buffer_bytes: int = 4 * 1024 * 1024
     waveform_buffer_capacity: int = 512
     spike_buffer_capacity: int = 16384
 
@@ -279,6 +282,7 @@ class RHXClient(BaseDataSource):
 
     def __init__(self, config: RHXConnectionConfig | None = None) -> None:
         self.config = config or RHXConnectionConfig()
+        self._recv_buffer_bytes = int(self.config.recv_buffer_bytes)
         if self.config.block_size != RHX_FRAMES_PER_BLOCK:
             raise ValueError(
                 f"Intan RHX 每个数据块固定为 {RHX_FRAMES_PER_BLOCK} 帧，"
@@ -331,6 +335,18 @@ class RHXClient(BaseDataSource):
         self._stop_event = threading.Event()
         self._waveform_thread: threading.Thread | None = None
         self._spike_thread: threading.Thread | None = None
+        self._waveform_decoder_thread: threading.Thread | None = None
+        self._spike_decoder_thread: threading.Thread | None = None
+        self._waveform_raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=_RAW_QUEUE_CHUNKS)
+        self._spike_raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=_RAW_QUEUE_CHUNKS)
+        self._waveform_bytes_received = 0
+        self._spike_bytes_received = 0
+        self._waveform_chunks_received = 0
+        self._spike_chunks_received = 0
+        self._last_waveform_rx = 0.0
+        self._last_spike_rx = 0.0
+        self._last_waveform_loop = 0.0
+        self._last_spike_loop = 0.0
 
     # ------------------------------------------------------------------
     # BaseDataSource 契约
@@ -407,13 +423,6 @@ class RHXClient(BaseDataSource):
         if self._running:
             return
 
-        run_mode = (self._query_one("runmode") or "").strip()
-        if "stop" in run_mode.lower():
-            raise RHXProtocolError(
-                "Intan RHX 当前处于 Stop 状态：请先在 RHX 中点击 Run 开始采集，"
-                "再启动本程序的实时接收。"
-            )
-
         # 整个“探测 → 下发 → 落库”过程持锁，避免与并发的切通道/改阈值请求交错。
         with self._command_lock, self._state_lock:
             # 1) 探测 RHX 当前实际的频段开关，得到 5001 流的真实字序。
@@ -458,13 +467,26 @@ class RHXClient(BaseDataSource):
             raise
 
         self._stop_event.clear()
+        self._drain_raw_queues()
+        self._last_waveform_rx = 0.0
+        self._last_spike_rx = 0.0
+        self._last_waveform_loop = 0.0
+        self._last_spike_loop = 0.0
         self._waveform_thread = threading.Thread(
             target=self._waveform_loop, name="RHXWaveformReader", daemon=True
         )
         self._spike_thread = threading.Thread(
             target=self._spike_loop, name="RHXSpikeReader", daemon=True
         )
+        self._waveform_decoder_thread = threading.Thread(
+            target=self._waveform_decode_loop, name="RHXWaveformDecoder", daemon=True
+        )
+        self._spike_decoder_thread = threading.Thread(
+            target=self._spike_decode_loop, name="RHXSpikeDecoder", daemon=True
+        )
         self._running = True
+        self._waveform_decoder_thread.start()
+        self._spike_decoder_thread.start()
         self._waveform_thread.start()
         self._spike_thread.start()
         logger.info(
@@ -474,15 +496,24 @@ class RHXClient(BaseDataSource):
         )
 
     def stop_acquisition(self) -> None:
-        """停止两个接收线程并关闭 5001/5002 连接（保留连接与元数据状态）。"""
+        """停止接收/解码线程并关闭 5001/5002 连接（保留连接与元数据状态）。"""
         self._stop_event.set()
         self._running = False
         current = threading.current_thread()
-        for thread in (self._waveform_thread, self._spike_thread):
+        threads = (
+            self._waveform_thread,
+            self._spike_thread,
+            self._waveform_decoder_thread,
+            self._spike_decoder_thread,
+        )
+        for thread in threads:
             if thread is not None and thread is not current and thread.is_alive():
                 thread.join(timeout=2.0)
         self._waveform_thread = None
         self._spike_thread = None
+        self._waveform_decoder_thread = None
+        self._spike_decoder_thread = None
+        self._drain_raw_queues()
         self._close_data_sockets()
 
     def set_active_waveform_channels(self, channel_indices: Sequence[int]) -> None:
@@ -820,14 +851,18 @@ class RHXClient(BaseDataSource):
         才会重新 ``listen()``。若立即重连会撞上这个空窗，因此按固定节奏重试几次。
         """
         last_error: OSError | None = None
+        timeout = min(self.config.socket_timeout_s, _CONNECT_ATTEMPT_TIMEOUT_S)
         for attempt in range(_CONNECT_RETRIES):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                return socket.create_connection(
-                    (self.config.host, port),
-                    timeout=min(self.config.socket_timeout_s, _CONNECT_ATTEMPT_TIMEOUT_S),
-                )
+                # Windows 在 connect 时协商 TCP 窗口缩放，SO_RCVBUF 必须在 connect 前设置。
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self._recv_buffer_bytes)
+                sock.settimeout(timeout)
+                sock.connect((self.config.host, port))
+                return sock
             except OSError as exc:
                 last_error = exc
+                sock.close()
                 if attempt + 1 < _CONNECT_RETRIES:
                     time.sleep(_CONNECT_RETRY_DELAY_S)
         raise RHXConnectionError(
@@ -879,12 +914,80 @@ class RHXClient(BaseDataSource):
             (self.config.spike_port, "Spike"),
         ):
             sock = self._connect_socket(port, label)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _RECV_BUFFER_BYTES)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self._recv_buffer_bytes)
             sock.settimeout(_RECV_TIMEOUT_S)
             if label == "波形":
                 self._waveform_sock = sock
             else:
                 self._spike_sock = sock
+
+    def set_recv_buffer_bytes(self, value: int) -> bool:
+        """设置 TCP 接收缓冲区（字节）；已打开的数据 socket 会尝试立即调整。"""
+        value = max(64 * 1024, min(int(value), 16 * 1024 * 1024))
+        self._recv_buffer_bytes = value
+        success = True
+        for sock in (self._waveform_sock, self._spike_sock):
+            if sock is None:
+                continue
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, value)
+            except OSError:
+                success = False
+        return success
+
+    def playback_seconds(self) -> float:
+        """查询 RHX 当前回放时间，用于判断实际回放速度是否接近 1x。"""
+        try:
+            raw = self._query_one("currenttimeseconds")
+            return float(str(raw).split()[-1])
+        except (TypeError, ValueError, OSError, RuntimeError):
+            return -1.0
+
+    def rx_stats(self) -> dict:
+        """返回接收线程/队列诊断快照，供 RX watchdog 判断哪一路停止排空。"""
+        now = time.monotonic()
+
+        def age(last: float) -> float:
+            return (now - last) if last > 0.0 else -1.0
+
+        return {
+            "waveform_bytes": int(self._waveform_bytes_received),
+            "spike_bytes": int(self._spike_bytes_received),
+            "waveform_chunks": int(self._waveform_chunks_received),
+            "spike_chunks": int(self._spike_chunks_received),
+            "waveform_age_s": age(self._last_waveform_rx),
+            "spike_age_s": age(self._last_spike_rx),
+            "waveform_loop_age_s": age(self._last_waveform_loop),
+            "spike_loop_age_s": age(self._last_spike_loop),
+            "waveform_reader_alive": bool(
+                self._waveform_thread is not None and self._waveform_thread.is_alive()
+            ),
+            "spike_reader_alive": bool(
+                self._spike_thread is not None and self._spike_thread.is_alive()
+            ),
+            "waveform_decoder_alive": bool(
+                self._waveform_decoder_thread is not None
+                and self._waveform_decoder_thread.is_alive()
+            ),
+            "spike_decoder_alive": bool(
+                self._spike_decoder_thread is not None
+                and self._spike_decoder_thread.is_alive()
+            ),
+            "waveform_raw_queue": self._waveform_raw_queue.qsize(),
+            "spike_raw_queue": self._spike_raw_queue.qsize(),
+            "waveform_ring": self._waveform_buffer.size,
+            "spike_ring": self._spike_buffer.size,
+        }
+
+    def get_recv_buffer_bytes(self) -> int:
+        """读取当前 socket 实际生效的接收缓冲区大小（字节）。"""
+        for sock in (self._waveform_sock, self._spike_sock):
+            if sock is not None:
+                try:
+                    return int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+                except OSError:
+                    continue
+        return int(self._recv_buffer_bytes)
 
     def _close_data_sockets(self) -> None:
         for attr in ("_waveform_sock", "_spike_sock"):
@@ -914,44 +1017,106 @@ class RHXClient(BaseDataSource):
             logger.warning("Intan RHX：%s", message)
 
     def _waveform_loop(self) -> None:
-        """5001 接收线程：只做 recv、frombuffer 批量解包、推入环形缓冲。"""
+        """5001 专用接收线程：只做 recv + 入队，避免解码阻塞 socket 读取。"""
         sock = self._waveform_sock
         assert sock is not None
-        buffer = bytearray()
         try:
             while not self._stop_event.is_set():
+                self._last_waveform_loop = time.monotonic()
                 try:
                     data = sock.recv(_RECV_CHUNK_BYTES)
                 except socket.timeout:
                     continue
+                except OSError:
+                    if not self._stop_event.is_set():
+                        self._record_error("RHX 波形端口读取异常。")
+                    return
                 if not data:
                     if not self._stop_event.is_set():
                         self._record_error("RHX 波形端口连接被对端关闭。")
                     return
-                buffer += data
-                self._consume_waveform(buffer)
-        except Exception as exc:  # 线程内任何异常都要留痕，否则界面会静默无数据
+                self._waveform_bytes_received += len(data)
+                self._waveform_chunks_received += 1
+                self._last_waveform_rx = time.monotonic()
+                self._enqueue_raw(self._waveform_raw_queue, data, "波形")
+        except Exception as exc:
             self._record_error(f"波形接收线程异常退出：{exc}")
 
-    def _spike_loop(self) -> None:
-        """5002 接收线程：逐 14 字节事件块解包并推入 Spike 环形缓冲。"""
-        sock = self._spike_sock
-        assert sock is not None
+    def _waveform_decode_loop(self) -> None:
+        """5001 解码线程：消费原始字节块，切帧并推入环形缓冲。"""
         buffer = bytearray()
         try:
             while not self._stop_event.is_set():
                 try:
+                    data = self._waveform_raw_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                buffer.extend(data)
+                self._consume_waveform(buffer)
+        except Exception as exc:
+            self._record_error(f"波形解码线程异常退出：{exc}")
+
+    def _spike_loop(self) -> None:
+        """5002 专用接收线程：只做 recv + 入队。"""
+        sock = self._spike_sock
+        assert sock is not None
+        try:
+            while not self._stop_event.is_set():
+                self._last_spike_loop = time.monotonic()
+                try:
                     data = sock.recv(_RECV_CHUNK_BYTES)
                 except socket.timeout:
                     continue
+                except OSError:
+                    if not self._stop_event.is_set():
+                        self._record_error("RHX Spike 端口读取异常。")
+                    return
                 if not data:
                     if not self._stop_event.is_set():
                         self._record_error("RHX Spike 端口连接被对端关闭。")
                     return
-                buffer += data
-                self._consume_spikes(buffer)
+                self._spike_bytes_received += len(data)
+                self._spike_chunks_received += 1
+                self._last_spike_rx = time.monotonic()
+                self._enqueue_raw(self._spike_raw_queue, data, "Spike")
         except Exception as exc:
             self._record_error(f"Spike 接收线程异常退出：{exc}")
+
+    def _spike_decode_loop(self) -> None:
+        """5002 解码线程：消费原始字节块并推入 Spike 环形缓冲。"""
+        buffer = bytearray()
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    data = self._spike_raw_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                buffer.extend(data)
+                self._consume_spikes(buffer)
+        except Exception as exc:
+            self._record_error(f"Spike 解码线程异常退出：{exc}")
+
+    @staticmethod
+    def _enqueue_raw(q: queue.Queue[bytes], data: bytes, label: str) -> None:
+        try:
+            q.put_nowait(data)
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(data)
+            except queue.Full:
+                pass
+
+    def _drain_raw_queues(self) -> None:
+        for q in (self._waveform_raw_queue, self._spike_raw_queue):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
 
     def _consume_waveform(self, buffer: bytearray) -> None:
         """从字节缓冲中切出完整数据块：魔数对齐 + 128 个逐帧时间戳连续性校验。"""

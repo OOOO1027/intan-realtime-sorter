@@ -7,10 +7,10 @@ import time
 import numpy as np
 import pytest
 
+from devtools.mock_source import MockDataSource
 from intan_realtime_sorter.core.ring_buffer import BoundedRingBuffer
 from intan_realtime_sorter.core.types import ProbeGeometry, SpikeSnippet, WaveformBlock
 from intan_realtime_sorter.io.base import BaseDataSource
-from intan_realtime_sorter.io.mock_source import MockDataSource
 from intan_realtime_sorter.io.rhx_client import (
     RHXClient,
     adc_counts_to_uv,
