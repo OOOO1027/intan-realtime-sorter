@@ -7,18 +7,20 @@ Spike 一到就用当前模型分类，模型未就绪时输出 unit 0，不存�
 from __future__ import annotations
 
 import threading
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.special import digamma
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.mixture import BayesianGaussianMixture, GaussianMixture
 
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
-from .online_sorter import _StreamingBlockDetector
+from .online_sorter import _StreamingBlockDetector, _Thresholds, merge_similar_clusters
 from .registry import register_sorter
 from .spatial_sorter import SpatialMultiChannelSorter
 
@@ -28,7 +30,7 @@ _REFIT_EVERY = 96
 _PCA_DIM = 3
 _CONFIDENCE = 0.55
 
-_FIT_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="online-fit")
+_FIT_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="online-fit")
 
 
 class _RollingModel:
@@ -42,6 +44,7 @@ class _RollingModel:
         min_samples: int = _MIN_SAMPLES,
         refit_every: int = _REFIT_EVERY,
         confidence: float = _CONFIDENCE,
+        waveform_len: int | None = None,
     ) -> None:
         self.method = method
         self.max_units = max(1, int(max_units))
@@ -50,7 +53,8 @@ class _RollingModel:
         self.refit_every = int(refit_every)
         self.confidence = float(confidence)
 
-        self._lock = threading.Lock()
+        self.waveform_len = waveform_len
+        self._lock = threading.RLock()
         self._buffer: deque[np.ndarray] = deque(maxlen=self.window)
         self._since_fit = 0
         self._pending = False
@@ -62,10 +66,12 @@ class _RollingModel:
         self._centers: np.ndarray | None = None
         self._means: np.ndarray | None = None
         self._variances: np.ndarray | None = None
-        self._weights: np.ndarray | None = None
+        self._log_bias: np.ndarray | None = None
         self._comp_uid: dict[int, int] = {}
         self._unit_centers: dict[int, np.ndarray] = {}
-        self._next_uid = 1
+        self._history: dict[int, np.ndarray] = {}
+        self._summary: dict[int, tuple[int, float]] = {}
+        self._max_norm = 0.0
         self._reject_radius = 1.0
 
     @property
@@ -83,7 +89,9 @@ class _RollingModel:
             self._buffer.append(np.asarray(feature, dtype=np.float32).ravel())
             self._since_fit += 1
             if len(self._buffer) >= self.min_samples and (
-                self._model is None or self._since_fit >= self.refit_every
+                self._model is None
+                or self._since_fit >= self.refit_every
+                or len(self._buffer) == 48
             ):
                 self._pending = True
 
@@ -99,7 +107,7 @@ class _RollingModel:
 
         if self.method == "bayes":
             model = BayesianGaussianMixture(
-                n_components=self.max_units,
+                n_components=min(self.max_units, max(1, n // 8)),
                 covariance_type="diag",
                 weight_concentration_prior_type="dirichlet_process",
                 weight_concentration_prior=1e-2,
@@ -140,58 +148,66 @@ class _RollingModel:
         self,
         features: np.ndarray,
         prev_centers: dict[int, np.ndarray],
-        next_uid: int,
+        previous_axes: np.ndarray | None,
     ) -> dict | None:
         n_comp = min(_PCA_DIM, features.shape[1], features.shape[0])
         try:
             pca = PCA(n_components=n_comp, random_state=0).fit(features)
+            if (
+                isinstance(previous_axes, np.ndarray)
+                and previous_axes.shape == pca.components_.shape
+            ):
+                flipped = (previous_axes * pca.components_).sum(axis=1) < 0
+                pca.components_[flipped] *= -1
             projected = pca.transform(features).astype(np.float32)
             model, labels, centers = self._cluster(projected)
         except ValueError:
             return None
 
-        n = projected.shape[0]
-        min_count = max(6, int(0.08 * n))
-        unique, counts = np.unique(labels, return_counts=True)
-        valid = {int(lbl) for lbl, cnt in zip(unique, counts) if int(cnt) >= min_count}
-        if not valid:
-            return None
-
-        amps: dict[int, float] = {}
-        for lbl in valid:
-            comp_wave = features[labels == lbl, : min(60, features.shape[1])]
-            amps[lbl] = abs(float(np.min(comp_wave))) if comp_wave.size else 0.0
-        order = sorted(valid, key=lambda lbl: amps[lbl], reverse=True)
-
-        # PCA 与聚类参数在同一次拟合中原子更新；把新簇均值反投影回原始波形空间，
-        # 与上一轮单元中心匹配，避免基旋转后 unit_id 跳变。
-        raw_centers = pca.inverse_transform(centers)
-        comp_uid: dict[int, int] = {}
-        used_uids: set[int] = set()
-        for lbl in order:
-            new_center = np.asarray(raw_centers[lbl], dtype=np.float32)
-            best_uid: int | None = None
-            best_cos = -1.0
-            for uid, old_center in prev_centers.items():
-                if uid in used_uids:
-                    continue
-                denom = float(np.linalg.norm(new_center) * np.linalg.norm(old_center))
-                if denom <= 1e-9:
-                    continue
-                cos = float(np.dot(new_center, old_center) / denom)
-                if cos > best_cos:
-                    best_cos = cos
-                    best_uid = uid
-            if best_uid is not None and best_cos >= 0.90:
-                comp_uid[lbl] = best_uid
-                used_uids.add(best_uid)
-            else:
-                while next_uid in used_uids:
-                    next_uid += 1
-                comp_uid[lbl] = next_uid
-                used_uids.add(next_uid)
-                next_uid += 1
-
+        # 限制形状差异，避免同一谷深但峰形不同的分量在后验相加前被合并。
+        merged = merge_similar_clusters(
+            labels, features[:, : self.waveform_len], max_lag=1,
+            cosine_threshold=0.97, min_amp_ratio=0.78,
+        )
+        prototypes = {}
+        stats = {}
+        for label in np.unique(merged):
+            group = features[merged == label]
+            if len(group) < max(6, 0.08 * len(features)):
+                continue
+            mean = group.mean(axis=0)
+            waves = group[:, : self.waveform_len]
+            wave = mean[: self.waveform_len]
+            noise = float(np.median(np.abs(waves - wave)) / 0.6745)
+            snr = float(np.ptp(wave)) / (2 * max(noise, 1.0e-6))
+            # 过阈噪声也有对齐的谷，但谷以外缺少可重复形态。
+            coherence = np.linalg.norm(wave) / max(
+                float(np.median(np.linalg.norm(waves, axis=1))), 1e-6
+            )
+            if snr < 3.0 or (coherence < 0.85 and snr < 3.5):
+                continue
+            prototypes[label] = mean
+            stats[label] = (len(group), snr)
+        order = sorted(prototypes, key=lambda k: float(prototypes[k][: self.waveform_len].min()))
+        assignment = {}
+        if prev_centers and order:
+            old = list(prev_centers)
+            a = np.stack([prototypes[k] for k in order])
+            b = np.stack(list(prev_centers.values()))
+            na = np.maximum(np.linalg.norm(a, axis=1)[:, None], 1e-6)
+            nb = np.maximum(np.linalg.norm(b, axis=1), 1e-6)
+            score = (a @ b.T) / (na * nb) * np.minimum(na / nb, nb / na)
+            rows, cols = linear_sum_assignment(score, maximize=True)
+            assignment = {order[i]: old[j] for i, j in zip(rows, cols) if score[i, j] >= 0.65}
+        free = sorted(
+            set(range(1, self.max_units + 1)) - set(assignment.values()),
+            key=lambda uid: (uid in prev_centers, uid),
+        )
+        for k in order:
+            if k not in assignment:
+                assignment[k] = free.pop(0)
+        comp_uid = {int(c): assignment[k] for c, k in zip(labels, merged) if k in assignment}
+        active = {uid: prototypes[k] for k, uid in assignment.items()}
         reject = 1.0
         if self.method == "kmeans":
             d = np.linalg.norm(projected - centers[labels], axis=1)
@@ -201,9 +217,19 @@ class _RollingModel:
             reject = self.confidence
             means = np.asarray(model.means_, dtype=np.float32)
             variances = np.asarray(model.covariances_, dtype=np.float32)
-            weights = np.asarray(model.weights_, dtype=np.float32)
+            weights = np.log(np.maximum(model.weights_, 1e-30))
+            if self.method == "bayes":
+                # 预计算变分后验与输入无关的项，包含棒折断先验和精度期望。
+                a, b = model.weight_concentration_
+                total = digamma(a + b)
+                df = model.degrees_of_freedom_
+                weights = digamma(a) - total + np.r_[0, np.cumsum(digamma(b) - total)[:-1]]
+                log_det = np.sum(digamma((df - np.arange(n_comp)[:, None]) / 2), axis=0)
+                weights += 0.5 * (log_det - n_comp * (np.log(df) + 1 / model.mean_precision_))
+            weights = weights - 0.5 * np.log(variances).sum(axis=1)
 
         return {
+            "n": len(features),
             "pca": pca,
             "pca_mean": pca.mean_.astype(np.float32),
             "pca_components": pca.components_.astype(np.float32),
@@ -213,11 +239,9 @@ class _RollingModel:
             "variances": variances,
             "weights": weights,
             "comp_uid": comp_uid,
-            "unit_centers": {
-                uid: np.asarray(raw_centers[lbl], dtype=np.float32)
-                for lbl, uid in comp_uid.items()
-            },
-            "next_uid": next_uid,
+            "unit_centers": active,
+            "summary": {uid: stats[k] for k, uid in assignment.items()},
+            "max_norm": float(np.percentile(np.linalg.norm(features, axis=1), 99)) * 2.0,
             "reject": reject,
         }
 
@@ -232,41 +256,74 @@ class _RollingModel:
             self._centers = fit["centers"]
             self._means = fit["means"]
             self._variances = fit["variances"]
-            self._weights = fit["weights"]
+            self._log_bias = fit["weights"]
             self._comp_uid = fit["comp_uid"]
             self._unit_centers = fit["unit_centers"]
-            self._next_uid = fit["next_uid"]
+            self._history.update(self._unit_centers)
+            self._summary = fit["summary"]
+            self._max_norm = fit["max_norm"]
+            self._pending = self._since_fit >= self.refit_every or (
+                len(self._buffer) >= 48 and fit["n"] < 48
+            )
             self._reject_radius = fit["reject"]
         return True
 
     def fit(self) -> bool:
         with self._lock:
-            snapshot = np.asarray(list(self._buffer), dtype=np.float32)
+            if self._inflight or len(self._buffer) < self.min_samples:
+                return False
+            self._inflight = True
+            snapshot = np.stack(self._buffer)
             self._pending = False
             self._since_fit = 0
-            prev = dict(self._unit_centers)
-            next_uid = self._next_uid
-        if snapshot.shape[0] < self.min_samples:
-            return False
-        return self._apply_fit(self._fit_snapshot(snapshot, prev, next_uid))
+            prev = dict(self._history)
+            axes = self._pca_components
+        try:
+            return self._apply_fit(self._fit_snapshot(snapshot, prev, axes))
+        finally:
+            with self._lock:
+                self._inflight = False
 
-    def request_fit(self, executor) -> None:
+    def templates(self, channel: int, width: int) -> list[UnitTemplate]:
+        """Copy the active rolling means and their residual SNR."""
+        with self._lock:
+            return [
+                UnitTemplate(
+                    channel,
+                    uid,
+                    w[:width].copy(),
+                    extra={
+                        "is_online_mean": True,
+                        "n_spikes": self._summary[uid][0],
+                        "snr": self._summary[uid][1],
+                    },
+                )
+                for uid, w in self._unit_centers.items()
+            ]
+
+    def request_fit(
+        self, executor: ThreadPoolExecutor, slots: threading.BoundedSemaphore | None = None
+    ) -> None:
         with self._lock:
             if not self._pending or self._inflight:
+                if slots is not None:
+                    slots.release()
                 return
             self._pending = False
             self._inflight = True
             snapshot = np.asarray(list(self._buffer), dtype=np.float32)
             self._since_fit = 0
-            prev = dict(self._unit_centers)
-            next_uid = self._next_uid
+            prev = dict(self._history)
+            axes = self._pca_components
 
         def job() -> None:
             try:
-                self._apply_fit(self._fit_snapshot(snapshot, prev, next_uid))
+                self._apply_fit(self._fit_snapshot(snapshot, prev, axes))
             finally:
                 with self._lock:
                     self._inflight = False
+                if slots is not None:
+                    slots.release()
 
         executor.submit(job)
 
@@ -277,17 +334,21 @@ class _RollingModel:
             centers = self._centers
             means = self._means
             variances = self._variances
-            weights = self._weights
+            weights = self._log_bias
             comp_uid = self._comp_uid
+            prototypes = self._unit_centers
             reject = self._reject_radius
-            ready = self._model is not None
-        if not ready or pca_mean is None or pca_components is None:
+            model = self._model
+            max_norm = self._max_norm
+        if model is None or pca_mean is None or pca_components is None:
             return 0, None
         vec = np.asarray(feature, dtype=np.float32).ravel()
         if vec.shape[0] != pca_mean.shape[0]:
             return 0, None
         projected = ((vec - pca_mean) @ pca_components.T).astype(np.float32)
 
+        if np.linalg.norm(vec) > max_norm:
+            return 0, projected
         if self.method == "kmeans":
             if centers is None:
                 return 0, projected
@@ -299,20 +360,75 @@ class _RollingModel:
 
         if means is None or variances is None or weights is None:
             return 0, projected
-        var = np.maximum(variances, np.float32(1e-6))
-        logp = -0.5 * np.sum(
-            (projected[None, :] - means) ** 2 / var + np.log(2.0 * np.pi * var), axis=1
-        ) + np.log(np.maximum(weights, np.float32(1e-12)))
-        logp = logp - np.max(logp)
-        proba = np.exp(logp)
-        proba /= np.sum(proba)
-        idx = int(np.argmax(proba))
-        if float(proba[idx]) < self.confidence:
+        distance2 = np.sum((projected - means) ** 2 / variances, axis=1)
+        logp = weights - 0.5 * distance2
+        proba = np.exp(logp - logp.max())
+        proba /= proba.sum()
+        # 后验只表示相对可能性，另限均方标准化距离，防止远离所有峰时仍高置信。
+        scores = {}
+        for idx, uid in comp_uid.items():
+            if distance2[idx] <= 9 * projected.size:
+                scores[uid] = scores.get(uid, 0.0) + float(proba[idx])
+        best = max(scores, key=scores.get, default=0)
+        if not best or scores[best] < self.confidence:
             return 0, projected
-        return int(comp_uid.get(idx, 0)), projected
+        # 固定的主峰可能不在前三个变化方向里，直接核对原始波形的极性。
+        wave = vec[: self.waveform_len]
+        if wave @ prototypes[best][: self.waveform_len] < 0:
+            return 0, projected
+        return best, projected
+
+    def predict_spatial(
+        self, feature: np.ndarray, channels: list[int], winner: int
+    ) -> tuple[int, np.ndarray | None, int]:
+        """Read the assignment and its primary electrode from the same fitted model."""
+        with self._lock:
+            uid, coords = self.predict(feature)
+            if uid:
+                amps = self._unit_centers[uid][self.waveform_len :]
+                winner = channels[int(np.argmin(amps))]
+            return uid, coords, winner
 
 
-class _OnlineSorterBase(BaseSpikeSorter):
+class _FitQueue:
+    """Prioritize initial fits and rotate across four channel banks."""
+
+    def __init__(self) -> None:
+        self.queues = [[deque() for _ in range(4)] for _ in range(2)]
+        self.queued = set()
+        self.cursor = 0
+        self._slots = threading.BoundedSemaphore(4)
+        self._small = threading.BoundedSemaphore(1)
+
+    def offer(self, key: int, model: _RollingModel, *, group: bool = False) -> None:
+        """Distribute single channels and four-electrode groups across four banks."""
+        if key not in self.queued and model.pending:
+            index = -key - 1 if key < 0 else key
+            bank = (index // (64 if group or key < 0 else 256)) % 4
+            self.queues[int(model.ready)][bank].append((key, model))
+            self.queued.add(key)
+
+    def schedule(self) -> None:
+        # 小队列单路提交，让采集循环少受两个拟合线程抢占；积压时启用第二路。
+        slots = self._small if len(self.queued) < 64 else self._slots
+        for _ in range(2):
+            if not self.queued or not slots.acquire(blocking=False):
+                return
+            for banks in self.queues:
+                for offset in range(4):
+                    index = (self.cursor + offset) % 4
+                    if banks[index]:
+                        key, model = banks[index].popleft()
+                        self.queued.remove(key)
+                        model.request_fit(_FIT_EXECUTOR, slots)
+                        self.cursor = (index + 1) % 4
+                        break
+                else:
+                    continue
+                break
+
+
+class _OnlineSorterBase(_Thresholds, BaseSpikeSorter):
     """在线增量分选器的公共检波/参数处理。"""
 
     supports_multichannel = False
@@ -330,6 +446,8 @@ class _OnlineSorterBase(BaseSpikeSorter):
         threshold_multiplier: float = 3.5,
         min_abs_threshold_uv: float = 18.0,
     ) -> None:
+        self._reject_coincident_artifacts = False
+        self._fits = _FitQueue()
         self._max_units = int(max_units if max_units_per_channel is None else max_units_per_channel)
         self._pre_samples = int(pre_samples)
         self._post_samples = int(post_samples)
@@ -339,7 +457,7 @@ class _OnlineSorterBase(BaseSpikeSorter):
         self._threshold_multiplier = float(threshold_multiplier)
         self._min_abs_threshold_uv = float(min_abs_threshold_uv)
         self._sample_rate_hz = 30000.0
-        self._thresholds_uv: dict[int, float] | float = -50.0
+        self._configure_thresholds(-50.0)
         self._detector = self._make_detector()
 
     def _refractory_samples(self) -> int:
@@ -351,6 +469,7 @@ class _OnlineSorterBase(BaseSpikeSorter):
             post_samples=self._post_samples,
             refractory_samples=self._refractory_samples(),
             peak_search_window=self._peak_search_window,
+            reject_coincident_artifacts=self._reject_coincident_artifacts,
         )
 
     def configure(
@@ -360,18 +479,30 @@ class _OnlineSorterBase(BaseSpikeSorter):
         probe_geometry: ProbeGeometry | None = None,
     ) -> None:
         self._sample_rate_hz = float(sample_rate_hz)
-        self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
-        )
+        self._configure_thresholds(thresholds_uv)
         if probe_geometry is not None:
             probe_geometry.validate()
         self._detector = self._make_detector()
+        self.reset()
 
-    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
-        if isinstance(self._thresholds_uv, float):
-            default = self._thresholds_uv
-            self._thresholds_uv = defaultdict(lambda: default)
-        self._thresholds_uv[channel_index] = float(threshold_uv)
+    def set_coincident_artifact_rejection(self, enabled: bool) -> None:
+        """Toggle the detector's synchronous pulse veto."""
+        self._reject_coincident_artifacts = bool(enabled)
+        self._detector.reject_coincident_artifacts = bool(enabled)
+
+    @property
+    def suppressed_artifact_count(self) -> int:
+        """Return the number of rejected candidate peaks."""
+        return self._detector.suppressed_artifact_count
+
+    def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
+        """Return copies of current fitted means."""
+        return [
+            t
+            for ch, m in self._models.items()
+            if channel_index in (None, ch)
+            for t in m.templates(ch, self._pre_samples + self._post_samples)
+        ]
 
     def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
         """在线算法没有校准阶段；保留空实现以兼容 BaseSpikeSorter 契约。"""
@@ -393,7 +524,9 @@ class OnlineGMMSorter(_OnlineSorterBase):
         return any(m.ready for m in self._models.values())
 
     def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
-        raw, _, _ = self._detector.process_block(block, thresholds_uv=self._thresholds_uv)
+        raw, _, _ = self._detector.process_block(
+            block, thresholds_uv=self._effective(block.channel_indices)
+        )
         out: list[SpikeSnippet] = []
         for snip in raw:
             ch = int(snip.channel_index)
@@ -412,19 +545,15 @@ class OnlineGMMSorter(_OnlineSorterBase):
                 )
             )
             model.add(snip.waveform_uv)
-        for ch in sorted(self._models):
-            if self._models[ch].pending:
-                self._models[ch].request_fit(_FIT_EXECUTOR)
-                break
+            self._fits.offer(ch, model)
+        self._fits.schedule()
         out.sort(key=lambda s: (s.timestamp, s.channel_index))
         return out
-
-    def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
-        return []
 
     def reset(self) -> None:
         self._models.clear()
         self._detector.reset()
+        self._fits = _FitQueue()
 
 
 @register_sorter
@@ -448,7 +577,18 @@ class _OnlineSpatialBase(SpatialMultiChannelSorter):
     def __init__(self, max_units: int = 4, **kwargs) -> None:
         kwargs.setdefault("max_units", max_units)
         super().__init__(**kwargs)
+        self._fits = _FitQueue()
         self._group_models: dict[int, _RollingModel] = {}
+
+    def configure(
+        self,
+        sample_rate_hz: float,
+        thresholds_uv: dict[int, float] | float = -50.0,
+        probe_geometry: ProbeGeometry | None = None,
+    ) -> None:
+        """Reset rolling group identities when replacing the geometry."""
+        super().configure(sample_rate_hz, thresholds_uv, probe_geometry)
+        self.reset()
 
     @property
     def is_calibrated(self) -> bool:
@@ -463,33 +603,48 @@ class _OnlineSpatialBase(SpatialMultiChannelSorter):
         for gid, (winners, feats) in extracted.items():
             model = self._group_models.get(gid)
             if model is None:
-                model = _RollingModel(self.cluster_method, self._max_units_per_group)
+                model = _RollingModel(
+                    self.cluster_method, self._max_units_per_group,
+                    waveform_len=self._pre_samples + self._post_samples,
+                )
                 self._group_models[gid] = model
             for snip, feat in zip(winners, feats):
-                uid, coords = model.predict(feat)
+                uid, coords, channel = model.predict_spatial(
+                    feat, self._group_channels[gid], snip.channel_index
+                )
                 out.append(
                     SpikeSnippet(
                         timestamp=snip.timestamp,
-                        channel_index=snip.channel_index,
+                        channel_index=channel,
                         waveform_uv=snip.waveform_uv,
                         unit_id=uid,
                         feature_coords=coords,
                     )
                 )
                 model.add(feat)
-        for gid in sorted(self._group_models):
-            if self._group_models[gid].pending:
-                self._group_models[gid].request_fit(_FIT_EXECUTOR)
-                break
+            self._fits.offer(gid, model, group=True)
+        self._fits.schedule()
         out.sort(key=lambda s: (s.timestamp, s.channel_index))
         return out
 
     def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
-        return []
+        """Use the largest spatial component as the template channel."""
+        result = []
+        width = self._pre_samples + self._post_samples
+        for gid, m in self._group_models.items():
+            channels = self._group_channels[gid]
+            for t in m.templates(0, width + len(channels)):
+                t.channel_index = channels[int(np.argmin(t.mean_waveform_uv[width:]))]
+                t.mean_waveform_uv = t.mean_waveform_uv[:width].copy()
+                t.extra["group_channels"] = list(channels)
+                if channel_index in (None, t.channel_index):
+                    result.append(t)
+        return result
 
     def reset(self) -> None:
         self._group_models.clear()
         self._detector.reset()
+        self._fits = _FitQueue()
 
 
 @register_sorter

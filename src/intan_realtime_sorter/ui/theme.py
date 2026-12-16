@@ -1,267 +1,148 @@
-"""深色高对比度电生理界面配色方案、颜色表与 Qt 样式表。"""
+"""Shared colors, redundant unit encodings and Qt style."""
 
 from __future__ import annotations
 
 import numpy as np
+from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication
 
-BG_DARK = "#0D1117"
-BG_PANEL = "#151B23"
-BG_CARD = "#1B232E"
-BG_INPUT = "#0F141C"
-BG_PLOT = "#000000"
-BORDER_COLOR = "#2A3444"
-TEXT_PRIMARY = "#E6EDF3"
-TEXT_MUTED = "#8B949E"
-ACCENT_PRIMARY = "#00E5FF"
-ACCENT_SUCCESS = "#22C55E"
-ACCENT_WARNING = "#F59E0B"
-ACCENT_DANGER = "#EF4444"
-
-RAW_SPIKE_RGBA: tuple[int, int, int, int] = (226, 232, 240, 120)
-UNSORTED_NOISE_RGBA: tuple[int, int, int, int] = (148, 163, 184, 95)
-
-# TDT Synapse 风格高饱和霓虹配色：黄 / 红 / 青 / 绿 / 粉 / 橙 / 紫 / 青绿
-UNIT_COLORS: tuple[str, ...] = (
-    "#FACC15",
-    "#FF3B30",
-    "#00E5FF",
-    "#4ADE80",
-    "#F472B6",
-    "#FB923C",
-    "#C084FC",
-    "#2DD4BF",
+BG_DARK = "#0E141C"
+BG_PANEL = "#151E2A"
+BG_CARD = "#192431"
+BG_INPUT = BG_PLOT = "#101821"
+BORDER_COLOR = "#2B3B4E"
+EDGE = "#60758A"
+TEXT_PRIMARY = "#E8EEF5"
+TEXT_MUTED = "#ACBDCF"
+ACCENT_PRIMARY = "#189CF0"
+ACCENT_WARNING = "#FFCE67"
+ACCENT_DANGER = "#FC91D0"
+REFERENCE = "#94A3B8"
+UNIT_PALETTE = UNIT_COLORS = tuple(
+    "#189CF0 #A86018 #A830CC #0C846C #FC1884 #0060FC #A878B4 #18B400".split()
+)
+STATUS_PALETTE = dict(
+    zip(("normal", "warning", "bad", "error", "unknown"), (*UNIT_PALETTE[:4], REFERENCE))
+)
+UNIT_SYMBOLS = ("x", "o", "s", "t", "d", "t1", "+", "star", "h")
+UNIT_GLYPHS = tuple("×○□△◇▽＋☆⬡")
+DASHES = (
+    [1, 3],
+    None,
+    [8, 3],
+    [5, 2, 1, 2],
+    [3, 2],
+    [6, 2, 1, 2, 1, 2],
+    [8, 2, 3, 2],
+    [1, 2],
+    [3, 2, 3, 5],
+)
+CIVIDIS_LUT_32 = np.array(
+    [
+        tuple(bytes.fromhex(c))
+        for c in (
+            "00224E 00285B 002E6A 083370 1C396F 293F6E 33446D 3D4A6C "
+            "45506C 4D556C 555B6D 5C616E 646770 6B6D72 727274 787877 "
+            "807F78 888578 908B78 979177 A09875 A89E73 B0A571 B9AB6D "
+            "C1B26A CBB965 D3C05F DCC859 E5CF52 EFD748 F8DF3C FEE838"
+        ).split()
+    ],
+    np.uint8,
 )
 
 
-def get_unit_color_hex(unit_id: int) -> str:
-    """根据神经元编号返回高对比度十六进制颜色字符串。"""
-    if unit_id <= 0:
-        return "#94A3B8"
-    return UNIT_COLORS[(unit_id - 1) % len(UNIT_COLORS)]
+def slot(uid: int) -> int:
+    """Map an identifier to a display slot only."""
+    return 1 + (uid - 1) % 8 if uid > 0 else 0
+
+
+def unit_color(uid: int) -> str:
+    """Return the opaque mark color."""
+    return UNIT_PALETTE[slot(uid) - 1] if uid > 0 else REFERENCE
+
+
+get_unit_color_hex = unit_color
+
+
+def unit_qcolor(uid: int) -> QColor:
+    """Return a fresh Qt color."""
+    return QColor(unit_color(uid))
+
+
+def unit_symbol(uid: int) -> str:
+    """Return the scatter marker."""
+    return UNIT_SYMBOLS[slot(uid)]
+
+
+def unit_glyph(uid: int) -> str:
+    """Return the corresponding text marker."""
+    return UNIT_GLYPHS[slot(uid)]
+
+
+def status_color(key: str) -> str:
+    """Return a health marker color."""
+    return STATUS_PALETTE.get(key, REFERENCE)
 
 
 def get_unit_color_rgba(unit_id: int, alpha: int = 255) -> tuple[int, int, int, int]:
-    """根据神经元编号返回 RGBA 元组（0-255）。"""
-    if unit_id <= 0:
-        return (148, 163, 184, alpha)
-    hex_str = get_unit_color_hex(unit_id).lstrip("#")
-    r = int(hex_str[0:2], 16)
-    g = int(hex_str[2:4], 16)
-    b = int(hex_str[4:6], 16)
-    return (r, g, b, alpha)
+    """Return a unit color with explicit opacity."""
+    return (*unit_qcolor(unit_id).getRgb()[:3], alpha)
 
 
 def build_heatmap_lut() -> np.ndarray:
-    """构建 256×4 uint8 电生理热图色带：深蓝黑 -> 青 -> 翠绿 -> 琥珀 -> 珊瑚 -> 暖白。"""
-    stops = np.array(
-        [
-            [0.00, 11, 15, 23, 255],
-            [0.20, 16, 62, 92, 255],
-            [0.45, 20, 148, 136, 255],
-            [0.70, 245, 158, 11, 255],
-            [0.88, 244, 63, 94, 255],
-            [1.00, 255, 247, 237, 255],
-        ],
-        dtype=np.float32,
-    )
-    positions = stops[:, 0]
-    grid = np.linspace(0.0, 1.0, 256, dtype=np.float32)
-    lut = np.empty((256, 4), dtype=np.uint8)
-    for ch in range(4):
-        lut[:, ch] = np.clip(np.interp(grid, positions, stops[:, ch + 1]), 0, 255).astype(np.uint8)
-    return lut
+    """Return a copy of the discrete cividis ramp."""
+    return CIVIDIS_LUT_32.copy()
+
+
+def rate_to_qcolor(rate: float, max_rate: float = 50) -> QColor:
+    """Clamp a metric to the displayed range."""
+    i = round(31 * min(1, max(0, rate / max(max_rate, 1e-9))))
+    return QColor(*map(int, CIVIDIS_LUT_32[i]))
 
 
 def build_dark_stylesheet() -> str:
-    """生成全局深色 Qt 样式表。"""
-    return f"""
-    QMainWindow, QDialog, QWidget {{
-        background-color: {BG_DARK};
-        color: {TEXT_PRIMARY};
-        font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-        font-size: 12px;
-    }}
-    QFrame#ControlBar, QFrame#PanelCard, QFrame#ChannelTile {{
-        background-color: {BG_PANEL};
-        border: 1px solid {BORDER_COLOR};
-        border-radius: 6px;
-    }}
-    QFrame#ChannelTile {{
-        background-color: {BG_CARD};
-    }}
-    QFrame#ChannelTile:hover {{
-        border: 1px solid {ACCENT_PRIMARY};
-    }}
-    QFrame#ChannelTile[selected="true"] {{
-        border: 2px solid {ACCENT_PRIMARY};
-        background-color: #162B38;
-    }}
-    QTabWidget::pane {{
-        border: 1px solid {BORDER_COLOR};
-        border-radius: 6px;
-        background-color: {BG_PANEL};
-    }}
-    QTabBar::tab {{
-        background-color: {BG_INPUT};
-        color: {TEXT_MUTED};
-        border: 1px solid {BORDER_COLOR};
-        border-bottom: none;
-        border-top-left-radius: 5px;
-        border-top-right-radius: 5px;
-        padding: 5px 14px;
-        margin-right: 2px;
-    }}
-    QTabBar::tab:selected {{
-        background-color: {BG_PANEL};
-        color: {TEXT_PRIMARY};
-        border-color: {ACCENT_PRIMARY};
-        font-weight: 600;
-    }}
-    QLabel {{
-        background: transparent;
-        color: {TEXT_PRIMARY};
-    }}
-    QLabel#MutedLabel {{
-        color: {TEXT_MUTED};
-    }}
-    QPushButton {{
-        background-color: {BG_CARD};
-        color: {TEXT_PRIMARY};
-        border: 1px solid {BORDER_COLOR};
-        border-radius: 4px;
-        padding: 4px 10px;
-        min-height: 22px;
-    }}
-    QPushButton:hover {{
-        border-color: {ACCENT_PRIMARY};
-        background-color: #222C3A;
-    }}
-    QPushButton:pressed {{
-        background-color: #16202C;
-    }}
-    QPushButton:disabled {{
-        color: {TEXT_MUTED};
-        background-color: #11161E;
-        border-color: #1F2733;
-    }}
-    QPushButton#PrimaryButton {{
-        background-color: #134E6F;
-        border-color: {ACCENT_PRIMARY};
-        font-weight: 600;
-    }}
-    QPushButton#PrimaryButton:hover {{
-        background-color: #19648F;
-    }}
-    QPushButton#CalibrateButton {{
-        background-color: #6B440C;
-        border-color: {ACCENT_WARNING};
-        font-weight: 600;
-    }}
-    QPushButton#CalibrateButton:hover {{
-        background-color: #875610;
-    }}
-    QComboBox, QLineEdit, QDoubleSpinBox, QSpinBox {{
-        background-color: {BG_INPUT};
-        color: {TEXT_PRIMARY};
-        border: 1px solid {BORDER_COLOR};
-        border-radius: 4px;
-        padding: 3px 8px;
-        min-height: 22px;
-    }}
-    QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus {{
-        border-color: {ACCENT_PRIMARY};
-    }}
-    QComboBox QAbstractItemView {{
-        background-color: {BG_PANEL};
-        color: {TEXT_PRIMARY};
-        selection-background-color: #1D4E73;
-        border: 1px solid {BORDER_COLOR};
-    }}
-    QProgressBar {{
-        background-color: {BG_INPUT};
-        border: 1px solid {BORDER_COLOR};
-        border-radius: 4px;
-        text-align: center;
-        color: {TEXT_PRIMARY};
-        min-height: 18px;
-    }}
-    QProgressBar::chunk {{
-        background-color: {ACCENT_PRIMARY};
-        border-radius: 3px;
-    }}
-    QScrollArea {{
-        border: none;
-        background-color: {BG_DARK};
-    }}
-    QScrollBar:vertical {{
-        background: {BG_DARK};
-        width: 11px;
-        margin: 2px 1px 2px 1px;
-        border: none;
-    }}
-    QScrollBar::handle:vertical {{
-        background: #334155;
-        min-height: 32px;
-        border-radius: 5px;
-        margin: 2px 2px;
-    }}
-    QScrollBar::handle:vertical:hover {{
-        background: {ACCENT_PRIMARY};
-    }}
-    QScrollBar::handle:vertical:pressed {{
-        background: #7DD3FC;
-    }}
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-        height: 0px;
-        background: transparent;
-        border: none;
-    }}
-    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-        background: transparent;
-    }}
-    QScrollBar:horizontal {{
-        background: {BG_DARK};
-        height: 11px;
-        margin: 1px 2px 1px 2px;
-        border: none;
-    }}
-    QScrollBar::handle:horizontal {{
-        background: #334155;
-        min-width: 32px;
-        border-radius: 5px;
-        margin: 2px 2px;
-    }}
-    QScrollBar::handle:horizontal:hover {{
-        background: {ACCENT_PRIMARY};
-    }}
-    QScrollBar::handle:horizontal:pressed {{
-        background: #7DD3FC;
-    }}
-    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
-        width: 0px;
-        background: transparent;
-        border: none;
-    }}
-    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
-        background: transparent;
-    }}
-    QAbstractScrollArea::corner {{
-        background: {BG_DARK};
-        border: none;
-    }}
-    QStatusBar {{
-        background-color: {BG_PANEL};
-        color: {TEXT_PRIMARY};
-        border-top: 1px solid {BORDER_COLOR};
-    }}
-    QStatusBar QLabel {{
-        padding: 0 8px;
-    }}
-    QSplitter::handle {{
-        background-color: {BORDER_COLOR};
-    }}
-    """
-
-
-# 兼容旧调用名
-build_light_stylesheet = build_dark_stylesheet
+    """Use logical pixels across platforms."""
+    mono = ("Menlo", "Consolas", "SF Mono", "monospace")
+    fonts = set(QFontDatabase.families()) if QGuiApplication.instance() else set()
+    cjk = ("PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "sans-serif")
+    primary = next((f for f in cjk if f in fonts), "sans-serif")
+    family = next((f for f in mono if f in fonts), "monospace")
+    return """
+    QWidget { color:#E8EEF5;
+         font:13px "@cjk"; }
+    QMainWindow,QDialog,QTabWidget::pane,QScrollArea,QStatusBar {background:#0E141C;border:0;}
+    QFrame#PanelCard,QGroupBox {background:#151E2A; border:1px solid #2B3B4E;border-radius:6px;}
+    QWidget#RowSurface {background:#151E2A;}
+    QLabel#KPI {font-family:"@mono";}
+    QGroupBox {margin-top:14px;padding:9px;}
+    QGroupBox::title {subcontrol-origin:margin;left:10px;}
+    QLabel#MutedLabel {color:#ACBDCF;font-size:12px;}
+    QLabel#KPI {background:#192431;border:1px solid #2B3B4E;border-radius:6px;padding:0 6px;}
+    QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox,QPushButton,QTabBar::tab {
+        background:#192431;
+        border:1px solid #60758A;border-radius:4px;padding:4px 6px;min-height:18px;}
+    QComboBox,QSpinBox,QDoubleSpinBox,QLineEdit,QAbstractItemView,QToolTip {
+        background:#101821;color:#E8EEF5;selection-background-color:#275075;}
+    QPushButton:hover,QComboBox:hover,QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus {
+        border:1px solid #189CF0;background:#223950;}
+    QPushButton#PrimaryButton,QPushButton:checked {background:#189CF0;
+        color:#101821;font-weight:bold;}
+    QPushButton#DangerButton {color:#FFCE67;border-color:#A86018;}
+    QWidget:disabled {color:#8295A9;}
+    QCheckBox {spacing:4px;}
+    QCheckBox::indicator {width:16px;height:16px;border:1px solid #60758A;
+        border-radius:4px;background:#101821;}
+    QCheckBox::indicator:hover {border-color:#189CF0;}
+    QCheckBox::indicator:checked {background:#189CF0;
+        border:2px solid #E8EEF5;width:14px;height:14px;}
+    QTabBar::tab {padding:6px 16px;
+        margin-right:4px;border-color:#2B3B4E;color:#ACBDCF;font-size:14px;}
+    QTabBar::tab:selected {color:#E8EEF5;border-bottom:2px solid #189CF0;background:#20374A;}
+    QTableWidget {gridline-color:#2B3B4E;alternate-background-color:#151E2A;border:0;}
+    QHeaderView::section {background:#192431;color:#ACBDCF;border:0;padding:4px;font-size:12px;}
+    QScrollBar {background:#101821;}
+    QScrollBar:vertical {width:12px;}
+    QScrollBar:horizontal {height:12px;}
+    QScrollBar::handle {background:#60758A;border-radius:5px;min-height:24px;min-width:24px;}
+    QScrollBar::add-line,QScrollBar::sub-line {height:0;width:0;}
+    QStatusBar::item {border:0;}
+    """.replace("@mono", family).replace("@cjk", primary)

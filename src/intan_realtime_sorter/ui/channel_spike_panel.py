@@ -1,4 +1,4 @@
-"""右侧“每通道一行”的 Spike 视图：叠加波形 | PCA 3D特征空间(2维展示) | 各分类可滑动小窗。"""
+"""右侧“每通道一行”的 Spike 视图：叠加波形 | PC1 × PC2 | 各分类可滑动小窗。"""
 
 from __future__ import annotations
 
@@ -8,11 +8,12 @@ from collections.abc import Sequence
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -20,10 +21,19 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.types import ChannelConfig, UnitTemplate
+from .plots import number, plot
 from .state import UIStateStore, build_nan_joined_curves
-from .theme import BG_INPUT, TEXT_MUTED, TEXT_PRIMARY, get_unit_color_rgba
+from .theme import (
+    ACCENT_WARNING,
+    BG_INPUT,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    get_unit_color_rgba,
+    unit_glyph,
+    unit_symbol,
+)
 
-ROW_HEIGHT = 136
+ROW_HEIGHT = 164
 UNIT_PANE_WIDTH = 148
 MAX_WAVEFORMS = 30
 MAX_SCATTER_POINTS = 400
@@ -45,13 +55,13 @@ class _UnitPane(QFrame):
         super().__init__(parent)
         self.unit_id = unit_id
         self.setObjectName("PanelCard")
-        self.setFixedSize(UNIT_PANE_WIDTH, ROW_HEIGHT - 34)
+        self.setFixedSize(UNIT_PANE_WIDTH, ROW_HEIGHT - 55)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(0)
 
         self.title = QLabel(f"U{unit_id}")
-        self.title.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 600;")
+        self.title.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; font-weight: 600;")
         layout.addWidget(self.title)
 
         self.plot = pg.PlotWidget()
@@ -65,18 +75,19 @@ class _UnitPane(QFrame):
             [], [], pen=pg.mkPen(_unit_color(unit_id), width=1.0), connect="finite"
         )
         self._template_curve = self.plot.plot(
-            [], [], pen=pg.mkPen((255, 255, 255, 160), width=1.4), connect="finite"
+            [], [], pen=pg.mkPen(TEXT_PRIMARY, width=2), connect="finite"
         )
         self._threshold_line = pg.InfiniteLine(
             pos=-50.0,
             angle=0,
-            pen=pg.mkPen("#475569", width=0.9, style=Qt.PenStyle.DashLine),
+            pen=pg.mkPen(ACCENT_WARNING, width=0.9, style=Qt.PenStyle.DashLine),
         )
         self.plot.addItem(self._threshold_line)
         self.plot.setYRange(-260.0, 140.0, padding=0.0)
         layout.addWidget(self.plot, stretch=1)
 
     def set_threshold(self, threshold_uv: float) -> None:
+        """Move the effective detection threshold marker."""
         self._threshold_line.setValue(float(threshold_uv))
 
     def set_data(
@@ -85,24 +96,23 @@ class _UnitPane(QFrame):
         waveforms: Sequence[np.ndarray],
         template: UnitTemplate | None,
     ) -> None:
-        wfs = list(waveforms)[:MAX_WAVEFORMS]
+        """Refresh the latest waveforms and their mean template."""
+        wfs = list(waveforms)[-MAX_WAVEFORMS:]
         xs, ys = build_nan_joined_curves(wfs, x_axis)
         self._curve.setData(xs, ys)
         if template is not None and template.mean_waveform_uv.size == x_axis.size:
             self._template_curve.setData(x_axis, template.mean_waveform_uv)
+        elif wfs:
+            self._template_curve.setData(x_axis, np.mean(wfs, axis=0))
         else:
             self._template_curve.setData([], [])
 
-        n = len(wfs)
-        rate = float(template.firing_rate_hz) if template is not None else 0.0
-        suffix = f" {rate:.1f} Hz" if rate > 0 else ""
-        self.title.setText(f"U{self.unit_id} · {n} 条{suffix}")
-
 
 class ChannelSpikeRow(QWidget):
-    """一行展示一个通道：左叠加 spike、中 PCA 3D特征空间(2维展示)、右各单元小窗。"""
+    """一行展示一个通道：左叠加 spike、中 PC1 × PC2、右各单元小窗。"""
 
     channelDoubleClicked = Signal(int)
+    focusRequested = Signal(int)
 
     def __init__(self, channel_index: int, channels: Sequence[ChannelConfig]) -> None:
         super().__init__()
@@ -123,35 +133,30 @@ class ChannelSpikeRow(QWidget):
         root.setSpacing(2)
 
         self.header = QLabel(self._header_text(0.0, 0))
-        self.header.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 11px; font-weight: 600;")
-        root.addWidget(self.header)
+        self.header.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600;")
+        bar = QHBoxLayout()
+        self.focus_btn = QPushButton("单道")
+        self.focus_btn.clicked.connect(lambda: self.focusRequested.emit(self.channel_index))
+        bar.addWidget(self.focus_btn)
+        bar.addWidget(self.header, 1)
+        root.addLayout(bar)
+        self.y_mode = 0
+        self.limit = 4
+        self.quality = {}
+        self._epoch = -1
 
         body = QHBoxLayout()
         body.setSpacing(6)
         root.addLayout(body, stretch=1)
 
-        self.overlay_plot = pg.PlotWidget()
-        self.overlay_plot.setBackground(BG_INPUT)
-        self.overlay_plot.setMenuEnabled(False)
-        self.overlay_plot.hideButtons()
-        self.overlay_plot.setMouseEnabled(x=False, y=False)
-        self.overlay_plot.showAxis("left", True)
-        self.overlay_plot.showAxis("bottom", True)
-        self.overlay_plot.showGrid(x=True, y=True, alpha=0.16)
-        tick_font = QFont("Microsoft YaHei", 7)
-        for axis_name in ("left", "bottom"):
-            axis = self.overlay_plot.getAxis(axis_name)
-            axis.setStyle(tickFont=tick_font)
-            axis.setTextPen(TEXT_MUTED)
-        self.overlay_plot.getAxis("left").setLabel("µV", color=TEXT_MUTED, size="7pt")
-        self.overlay_plot.getAxis("bottom").setLabel("ms", color=TEXT_MUTED, size="7pt")
+        self.overlay_plot = plot("", "ms", "µV")
         self.overlay_plot.setMinimumWidth(200)
         self.overlay_plot.setMaximumWidth(320)
         self.overlay_plot.scene().sigMouseClicked.connect(self._on_overlay_clicked)
         self._threshold_line = pg.InfiniteLine(
             pos=-50.0,
             angle=0,
-            pen=pg.mkPen("#475569", width=0.9, style=Qt.PenStyle.DashLine),
+            pen=pg.mkPen(ACCENT_WARNING, width=0.9, style=Qt.PenStyle.DashLine),
         )
         self.overlay_plot.addItem(self._threshold_line)
         self._raw_curve = self.overlay_plot.plot(
@@ -159,13 +164,7 @@ class ChannelSpikeRow(QWidget):
         )
         body.addWidget(self.overlay_plot, stretch=3)
 
-        self.feature_plot = pg.PlotWidget()
-        self.feature_plot.setBackground(BG_INPUT)
-        self.feature_plot.setMenuEnabled(False)
-        self.feature_plot.hideButtons()
-        self.feature_plot.setMouseEnabled(x=False, y=False)
-        self.feature_plot.showAxis("left", False)
-        self.feature_plot.showAxis("bottom", False)
+        self.feature_plot = plot("PC1 × PC2", features=True)
         self.feature_plot.setMinimumWidth(140)
         self.feature_plot.setMaximumWidth(230)
         self._feature_hint = pg.TextItem(
@@ -184,21 +183,23 @@ class ChannelSpikeRow(QWidget):
         self.unit_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.unit_scroll.setMinimumWidth(180)
         self._unit_container = QWidget()
-        self._unit_layout = QHBoxLayout(self._unit_container)
-        self._unit_layout.setContentsMargins(0, 0, 0, 0)
-        self._unit_layout.setSpacing(4)
-        self._unit_layout.addStretch(1)
+        self._unit_container.setObjectName("RowSurface")
+        self.units_layout = QHBoxLayout(self._unit_container)
+        self.units_layout.setContentsMargins(0, 0, 0, 0)
+        self.units_layout.setSpacing(4)
+        self.units_layout.addStretch(1)
         self.unit_scroll.setWidget(self._unit_container)
         body.addWidget(self.unit_scroll, stretch=5)
 
     def set_channel(self, channel_index: int, channels: Sequence[ChannelConfig]) -> None:
+        """Retarget a recycled row and clear previous channel data."""
         ch = int(channel_index)
         if ch == self.channel_index and list(channels) == self._channels:
             return
         self.channel_index = ch
         self._channels = list(channels)
         self._version = -1
-        self._last_refresh = 0.0
+        self._last_feature_t = 0.0
         # 先按“当前 unit 集合”把窗格删干净，再置空 unit 记录；顺序反过来会让
         # _ensure_units 丢掉 previous 集合，旧单元窗（U1/U2…）就再也删不掉。
         self._ensure_units(())
@@ -220,11 +221,13 @@ class ChannelSpikeRow(QWidget):
 
     def _ensure_units(self, unit_ids: Sequence[int]) -> None:
         wanted = tuple(sorted(set(int(u) for u in unit_ids if int(u) >= 0)))
-        if wanted == self._unit_ids:
+        previews = sorted(wanted, key=lambda u: (u == 0, u))[: self.limit]
+        if wanted == self._unit_ids and previews == list(self._panes):
             return
         wanted_set = set(wanted)
         previous = set(self._unit_ids)
         self._unit_ids = wanted
+        self._last_feature_t = 0.0
 
         for uid in previous - wanted_set:
             curve = self._unit_curves.pop(uid, None)
@@ -233,9 +236,10 @@ class ChannelSpikeRow(QWidget):
             scatter = self._scatters.pop(uid, None)
             if scatter is not None:
                 self.feature_plot.removeItem(scatter)
+        for uid in set(self._panes) - set(previews):
             pane = self._panes.pop(uid, None)
             if pane is not None:
-                self._unit_layout.removeWidget(pane)
+                self.units_layout.removeWidget(pane)
                 pane.setParent(None)
                 pane.deleteLater()
 
@@ -249,37 +253,63 @@ class ChannelSpikeRow(QWidget):
                 )
             self._unit_curves[uid] = curve
             scatter = pg.ScatterPlotItem(
-                size=3.5,
+                size=7,
+                symbol=unit_symbol(uid),
                 pen=None,
-                brush=pg.mkBrush(_unit_color(uid, 200)),
+                brush=pg.mkBrush(_unit_color(uid, 255)),
             )
             scatter.setVisible(False)
             self.feature_plot.addItem(scatter)
             self._scatters[uid] = scatter
-            pane = _UnitPane(uid)
-            self._panes[uid] = pane
-            self._unit_layout.insertWidget(self._unit_layout.count() - 1, pane)
+        for uid in previews:
+            if uid not in self._panes:
+                self._panes[uid] = _UnitPane(uid)
+        self._panes = {u: self._panes[u] for u in previews}
+        while self.units_layout.count():
+            self.units_layout.takeAt(0)
+        for pane in self._panes.values():
+            self.units_layout.addWidget(pane)
+            pane.show()
+        self.units_layout.addStretch()
+        self._version = -1
 
         self._features_ready = False
         self.overlay_plot.setYRange(-260.0, 140.0, padding=0.0)
 
     def update_from_state(self, state: UIStateStore, rate_hz: float) -> None:
+        """Refresh measurements independently of waveform revisions."""
         snapshot = state.get_channel_snapshot(self.channel_index)
         units = sorted(set(snapshot.unit_waveforms) | {t.unit_id for t in snapshot.templates})
         if not units:
             units = [0]
         self._ensure_units(units)
-        threshold_uv = state.get_channel_threshold(
-            self.channel_index, self._threshold_line.value()
-        )
+        extra = len(units) - len(self._panes)
+        threshold_uv = state.get_channel_threshold(self.channel_index, self._threshold_line.value())
         self._threshold_line.setValue(threshold_uv)
         for pane in self._panes.values():
             pane.set_threshold(threshold_uv)
+        h = state.get_channel_health().get(self.channel_index)
+        sigma = number(h.sigma_uv if h else None)
+        grades = []
+        for u, pane in self._panes.items():
+            grade = self.quality.get((self.channel_index, u), "待评" if u else "未分类")
+            grades.append(grade)
+            pane.title.setText(f"U{u} {unit_glyph(u)} · {grade}")
+        self.header.setText(
+            self._header_text(rate_hz, snapshot.unit_count)
+            + f"　阈值 {threshold_uv:.1f} µV　σ {sigma} µV　"
+            + " / ".join(dict.fromkeys(grades))
+            + (f"　另 {extra} 组" if extra else "")
+        )
         if snapshot.version == self._version:
             return
         self._version = snapshot.version
 
-        self.header.setText(self._header_text(rate_hz, snapshot.unit_count))
+        for p in [self.overlay_plot, *[w.plot for w in self._panes.values()]]:
+            if self.y_mode == 2:
+                p.enableAutoRange(axis="y")
+            else:
+                p.setYRange(*((-500, 500) if self.y_mode else (-260, 140)), padding=0)
         n_samples = (
             int(snapshot.raw_waveforms[0].size)
             if snapshot.raw_waveforms
@@ -287,13 +317,12 @@ class ChannelSpikeRow(QWidget):
             if snapshot.templates
             else 60
         )
-        x_axis = (
-            np.arange(n_samples, dtype=np.float32)
-            * (1000.0 / max(1.0, float(snapshot.sample_rate_hz)))
+        x_axis = np.arange(n_samples, dtype=np.float32) * (
+            1000.0 / max(1.0, float(snapshot.sample_rate_hz))
         )
         self.overlay_plot.setXRange(0.0, max(0.1, float(x_axis[-1])), padding=0.02)
 
-        xs, ys = build_nan_joined_curves(snapshot.raw_waveforms[:MAX_WAVEFORMS], x_axis)
+        xs, ys = build_nan_joined_curves(snapshot.raw_waveforms[-MAX_WAVEFORMS:], x_axis)
         self._raw_curve.setData(xs, ys)
 
         tpl_by_unit = {int(t.unit_id): t for t in snapshot.templates}
@@ -301,7 +330,7 @@ class ChannelSpikeRow(QWidget):
             if uid <= 0 or curve is None:
                 continue
             xs, ys = build_nan_joined_curves(
-                snapshot.unit_waveforms.get(uid, [])[:MAX_WAVEFORMS], x_axis
+                snapshot.unit_waveforms.get(uid, [])[-MAX_WAVEFORMS:], x_axis
             )
             curve.setData(xs, ys)
 
@@ -309,7 +338,8 @@ class ChannelSpikeRow(QWidget):
             pane.set_data(x_axis, snapshot.unit_waveforms.get(uid, []), tpl_by_unit.get(uid))
 
         now = time.monotonic()
-        if now - self._last_feature_t >= 0.5:
+        if self._epoch != state.epoch_id or now - self._last_feature_t >= 0.5:
+            self._epoch = state.epoch_id
             self._last_feature_t = now
             self._refresh_features(state)
 
@@ -345,6 +375,7 @@ class ChannelSpikePanel(QFrame):
     """可纵向滚动的 32 通道列表，每行对应一个通道的 Spike 视图。"""
 
     channelDoubleClicked = Signal(int)
+    focusRequested = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -352,22 +383,36 @@ class ChannelSpikePanel(QFrame):
         self._channels: list[ChannelConfig] = []
         self._rows: dict[int, ChannelSpikeRow] = {}
         self._row_pool: list[ChannelSpikeRow] = []
-        self._last_refresh = 0.0
+        self._last_refresh = -1.0
         self._metadata_dirty = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(2)
 
-        header = QLabel("逐通道 Spike 视图：叠加波形 | PCA 3D特征空间(2维展示) | 各分类波形")
-        header.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
-        layout.addWidget(header)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("Y 轴范围"))
+        self.y_combo = QComboBox()
+        self.y_combo.addItems(["标准 −260~140", "宽幅 ±500", "逐道自动"])
+        bar.addWidget(self.y_combo)
+        bar.addWidget(QLabel("每行预览组数"))
+        self.preview_combo = QComboBox()
+        self.preview_combo.addItems(["最多4组", "全部展开"])
+        self._state: UIStateStore | None = None
+        self.preview_combo.currentIndexChanged.connect(self._redraw)
+        self.y_combo.currentIndexChanged.connect(self._redraw)
+        bar.addWidget(self.preview_combo)
+        bar.addStretch()
+        bar.addWidget(QLabel("双击叠加波形查看详情"))
+        layout.addLayout(bar)
+        self.quality = {}
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._container = QWidget()
+        self._container.setObjectName("RowSurface")
         self._container_layout = QVBoxLayout(self._container)
         self._container_layout.setContentsMargins(0, 0, 0, 0)
         self._container_layout.setSpacing(2)
@@ -376,18 +421,21 @@ class ChannelSpikePanel(QFrame):
         layout.addWidget(self._scroll, stretch=1)
 
     def set_channels_metadata(self, channels: Sequence[ChannelConfig]) -> None:
+        """Bind the current acquisition channel names and ports."""
         self._channels = list(channels)
         self._metadata_dirty = True
 
     def _new_row(self, channel_index: int) -> ChannelSpikeRow:
         row = ChannelSpikeRow(channel_index, self._channels)
         row.channelDoubleClicked.connect(self.channelDoubleClicked.emit)
+        row.focusRequested.connect(self.focusRequested)
         row.hide()
         self._container_layout.insertWidget(self._container_layout.count() - 1, row)
         self._row_pool.append(row)
         return row
 
     def set_channels(self, channels: Sequence[int]) -> None:
+        """Recycle and order rows by channel number."""
         desired = sorted(dict.fromkeys(int(ch) for ch in channels))
         self._desired_channels = list(desired)
         if not self._metadata_dirty and desired == [
@@ -428,10 +476,11 @@ class ChannelSpikePanel(QFrame):
             self._container_layout.addWidget(row)
         self._container_layout.addStretch(1)
         self._rows = dict(sorted(self._rows.items()))
-        self._last_refresh = 0.0
+        self._last_refresh = -1.0
 
     @property
     def active_channels(self) -> list[int]:
+        """Return the ordered channel selection."""
         return list(self._rows.keys())
 
     def reset_data(self) -> None:
@@ -442,16 +491,36 @@ class ChannelSpikePanel(QFrame):
         self._metadata_dirty = True
         self.set_channels(list(getattr(self, "_desired_channels", [])))
 
-    def refresh_from_state(self, state: UIStateStore, rates: np.ndarray) -> None:
+    def _redraw(self) -> None:
+        if self._state is not None:
+            self.refresh_from_state(self._state, self._state.get_firing_rates(), force=True)
+
+    def refresh_from_state(
+        self, state: UIStateStore, rates: np.ndarray, *, force: bool = False
+    ) -> None:
+        """Stagger visible rows over five frame intervals."""
         now = time.monotonic()
-        if now - self._last_refresh < REFRESH_INTERVAL_S:
+        # 可见行分批更新，避免一帧内集中重画几十个图。
+        self._state = state
+        stagger = not force and self.isVisible() and state.get_status_snapshot().running
+        if not force and not stagger and now - self._last_refresh < REFRESH_INTERVAL_S:
             return
         self._last_refresh = now
         if not self._rows:
             return
 
-        for ch_idx, row in self._visible_rows():
+        rows = self._visible_rows()
+        if stagger and rows:
+            phase = getattr(self, "_phase", 0)
+            rows = rows[phase::5]
+            self._phase = (phase + 1) % 5
+        for ch_idx, row in rows:
             rate = float(rates[ch_idx]) if 0 <= ch_idx < rates.size else 0.0
+            row.quality = self.quality
+            row.limit = None if self.preview_combo.currentIndex() else 4
+            if row.y_mode != self.y_combo.currentIndex():
+                row.y_mode = self.y_combo.currentIndex()
+                row._version = -1
             row.update_from_state(state, rate)
 
     def _visible_rows(self) -> list[tuple[int, ChannelSpikeRow]]:
@@ -459,6 +528,6 @@ class ChannelSpikePanel(QFrame):
             return []
         scroll_y = self._scroll.verticalScrollBar().value()
         viewport_h = max(ROW_HEIGHT, self._scroll.viewport().height())
-        first = max(0, scroll_y // ROW_HEIGHT)
-        last = min(len(self._rows), first + viewport_h // ROW_HEIGHT + 2)
+        first = max(0, scroll_y // (ROW_HEIGHT + 2))
+        last = min(len(self._rows), (scroll_y + viewport_h - 1) // (ROW_HEIGHT + 2) + 1)
         return list(self._rows.items())[first:last]

@@ -730,3 +730,220 @@ def test_guard_paths_raise_clear_errors() -> None:
             client.set_active_waveform_channels([16])
         with pytest.raises(ValueError):
             client.set_channel_threshold(16, -50.0)
+
+
+def test_read_only_never_sets_and_switch_preserves_stream() -> None:
+    from dataclasses import replace
+
+    with _running_client(channels_per_port=(16,), pre_enable=((0, "high"), (1, "high"))) as (
+        server,
+        c,
+    ):
+        c.config = replace(c.config, read_only=True)
+        writes = []
+        server._apply_set = lambda *args: writes.append(args)
+        c.connect()
+        c.set_active_waveform_channels([0])
+        c.set_channel_threshold(0, -70)
+        c.start_acquisition()
+        _assert_block_mapping(_wait_block_for(c, [0]), [0])
+        c.set_active_waveform_channels([1])
+        _assert_block_mapping(_wait_block_for(c, [1]), [1])
+        c.disconnect()
+        assert not writes
+
+
+def test_control_restores_and_switch_drops_queued_layout() -> None:
+    with _running_client(channels_per_port=(16,), pre_enable=((5, "high"),)) as (server, c):
+        original = server.flags.copy()
+        c.connect()
+        c.set_channel_threshold(0, -72)
+        c.set_active_waveform_channels([0])
+        c.start_acquisition()
+        assert _wait_until(lambda: c.rx_stats()["waveform_ring"] >= 3)
+        epoch = c.rx_stats()["layout_epoch"]
+        c.set_active_waveform_channels([1])
+        assert c.rx_stats()["layout_epoch"] > epoch
+        for b in _collect_blocks(c, 3):
+            _assert_block_mapping(b, [1])
+        c.disconnect()
+        assert _wait_until(lambda: server.flags == original and server.thresholds[0] == -50)
+        assert set(server.status_on_disconnect.values()) == {"Disconnected"}
+
+
+def test_raw_overwrite_and_internal_gap_are_visible() -> None:
+    c = RHXClient()
+    q = c._waveform_raw_queue
+    for _ in range(q.maxsize + 1):
+        c._enqueue_raw(q, b"abc", "波形")
+    assert c.get_dropped_count() >= 1 and c.rx_stats()["raw_queue_drops"] == 1
+    c._num_channels = 1
+    c._active_channels = [0]
+    c._band_flags = {0: {"high": True}}
+    c._rebuild_layout()
+    arr = np.zeros(2, dtype=waveform_block_dtype(1))
+    arr["magic"] = _WAVE_MAGIC
+    arr["frames"]["timestamp"] = np.arange(128)
+    arr["frames"]["timestamp"][1] += 256
+    arr["frames"]["timestamp"][1, 64:] += 10
+    c._consume_waveform(bytearray(arr.tobytes()))
+    stats = c.rx_stats()
+    assert stats["gap_intervals"] == [(128, 256), (320, 330)]
+    assert stats["timestamp_jump_count"] == stats["gap_count"] == 2
+    assert stats["gap_samples"] == 138 and stats["max_gap_samples"] == 128
+    assert [b.timestamp_start for b in c.poll_waveform_blocks()] == [0, 256, 330]
+
+
+def test_equal_width_switch_while_decoder_holds_old_bytes() -> None:
+    with _running_client(channels_per_port=(16,)) as (_, c):
+        c.connect()
+        c.set_active_waveform_channels([0])
+        ready = threading.Event()
+        release = threading.Event()
+        consume = c._consume_waveform
+
+        def pause(buf: bytearray) -> None:
+            ready.set()
+            release.wait(2)
+            consume(buf)
+
+        c._consume_waveform = pause
+        c.start_acquisition()
+        assert ready.wait(1)
+        c.set_active_waveform_channels([1])
+        release.set()
+        blocks = _collect_blocks(c, 3)
+        assert blocks
+        for b in blocks:
+            _assert_block_mapping(b, [1])
+
+
+def test_read_only_discovers_existing_high_outside_default_page() -> None:
+    from dataclasses import replace
+
+    with _running_client(channels_per_port=(32,), pre_enable=((27, "high"),)) as (_, c):
+        c.config = replace(c.config, read_only=True)
+        c.connect()
+        c.start_acquisition()
+        assert c.active_waveform_channels == (27,)
+        _assert_block_mapping(_wait_block_for(c, [27]), [27])
+
+
+def test_overwrite_uses_single_layout_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate a layout disappearing immediately after a read."""
+    from types import SimpleNamespace
+    from unittest.mock import PropertyMock
+
+    c = RHXClient()
+    q = c._waveform_raw_queue
+    for i in range(q.maxsize):
+        q.put_nowait((i, bytes(2048)))
+    layout = PropertyMock(side_effect=[SimpleNamespace(words_per_frame=1), None])
+    monkeypatch.setattr(RHXClient, "_layout", layout, raising=False)
+    c._enqueue_raw(q, (1, b"x"), "波形")
+    assert c.get_dropped_count() == 3 and q.full()
+
+
+@pytest.mark.parametrize("step", [0, -1, 65537, 2])
+def test_corrupt_frames_resync_to_next_magic(step: int) -> None:
+    """Reject a corrupt clock without publishing fragments."""
+    c = RHXClient()
+    c._num_channels = 1
+    c._active_channels = [0]
+    c._band_flags = {0: {"high": True}}
+    c._rebuild_layout()
+    arr = np.zeros(2, dtype=waveform_block_dtype(1))
+    arr["magic"] = _WAVE_MAGIC
+    ticks = arr["frames"]["timestamp"]
+    ticks[:] = np.arange(128)
+    if step == 2:
+        ticks[0] *= 2
+    else:
+        ticks[0, 64:] = np.arange(63 + step, 127 + step)
+    ticks[1] += 512
+    c._consume_waveform(bytearray(arr.tobytes()))
+    assert [b.timestamp_start for b in c.poll_waveform_blocks(256)] == [512]
+
+
+@pytest.mark.parametrize("reply", [None, "-51"])
+def test_threshold_retry_and_repeated_writes(reply: str | None) -> None:
+    """Only a known pre-session threshold may be restored."""
+    from unittest.mock import Mock
+
+    from intan_realtime_sorter.io.rhx_client import RHXProtocolError
+
+    c = RHXClient()
+    c._connected = True
+    c._num_channels = 1
+    c._native_names = ["A-000"]
+    c._query_one = Mock(return_value=reply, side_effect=None if reply else RHXProtocolError())
+    c._send_commands = Mock()
+    c.set_channel_threshold(0, -63)
+    c.set_channel_threshold(0, -64)
+    assert c._query_one.call_count == 1 and c._send_commands.call_count == 2
+    assert list(c._restore.values()) == ([reply] if reply else [])
+
+
+def test_restore_in_chunks_and_wait_for_runmode() -> None:
+    """Drain even a long list through a final ordered marker."""
+    from unittest.mock import Mock
+
+    c = RHXClient()
+    sock = c._command_sock = Mock()
+    sock.recv.return_value = b"Return: RunMode Run"
+    c._restore = {str(i): "-50" for i in range(1024)}
+    c._restore_settings()
+    writes = [call.args[0] for call in sock.sendall.call_args_list]
+    assert max(b.count(b"set ") for b in writes) <= 16
+    assert b"".join(writes).count(b"set ") == 1024
+    assert writes[-1].endswith(b"get runmode;") and sock.recv.called
+
+
+@pytest.mark.parametrize("readonly", [True, False])
+def test_switch_failure_keeps_layout_or_stops(readonly: bool) -> None:
+    """A failed switch cannot advertise a working empty or partial stream."""
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from intan_realtime_sorter.io.rhx_client import RHXProtocolError
+
+    c = RHXClient()
+    c.config = replace(c.config, read_only=readonly)
+    c._connected = c._running = True
+    c._active_channels = [0]
+    c._num_channels = 2
+    c._native_names = ["A-000", "A-001"]
+    c._band_flags = {0: {"high": True}, 1: {"high": False}}
+    c._send_commands = Mock()
+    c._query_batch = Mock(return_value=["false", "false"])
+    with pytest.raises(RHXProtocolError, match="HIGH"):
+        c.set_active_waveform_channels([1])
+    assert c.active_waveform_channels == (0,) and c._band_flags[0]["high"]
+    if readonly:
+        assert c._running and not c._send_commands.called
+    else:
+        assert not c._running and c.last_error
+
+
+def test_worker_connects_when_all_threshold_reads_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing threshold reply cannot abort the control-mode worker handshake."""
+    from intan_realtime_sorter.io.rhx_client import RHXProtocolError
+    from intan_realtime_sorter.ui.state import UIStateStore
+    from intan_realtime_sorter.ui.worker import AcquisitionWorker
+
+    with _running_client(channels_per_port=(16,)) as (server, client):
+        query = client._query_batch
+
+        def without_thresholds(params: list[str]) -> list[str | None]:
+            if any("spikethresholdmicrovolts" in name.lower() for name in params):
+                raise RHXProtocolError("no threshold reply")
+            return query(params)
+
+        monkeypatch.setattr(client, "_query_batch", without_thresholds)
+        worker = AcquisitionWorker(UIStateStore(1), global_threshold_uv=-72)
+        try:
+            worker.connect(client)
+            assert worker.is_connected and _wait_until(lambda: server.thresholds[0] == -72)
+            assert not any("threshold" in k.lower() for k in client._restore)
+        finally:
+            worker.disconnect()

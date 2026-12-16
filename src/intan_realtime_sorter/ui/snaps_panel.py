@@ -1,4 +1,4 @@
-"""TDT Synapse 风格单通道 Snaps：连续波形 + 叠加波形 + 3D 特征簇（2 维展示）+ 单元小窗。"""
+"""Independent single-channel workspace."""
 
 from __future__ import annotations
 
@@ -6,663 +6,418 @@ import time
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QScrollArea,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+from .plots import IntervalPlot, Spectrum, number, plot, scatter_points, unit_pen
 from .state import UIStateStore, build_nan_joined_curves
 from .theme import (
     ACCENT_PRIMARY,
-    BG_PLOT,
-    BORDER_COLOR,
-    TEXT_MUTED,
-    get_unit_color_hex,
+    ACCENT_WARNING,
+    REFERENCE,
+    TEXT_PRIMARY,
     get_unit_color_rgba,
+    unit_color,
+    unit_glyph,
 )
 
-MAX_SNAP_WAVEFORMS = 80
+
+class _Slot(QFrame):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("PanelCard")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(3, 1, 3, 3)
+        layout.setSpacing(0)
+        self.header = QPushButton()
+        self.chart = plot()
+        self.curve = self.chart.plot(connect="finite")
+        self.mean = self.chart.plot(pen=pg.mkPen(TEXT_PRIMARY, width=2))
+        layout.addWidget(self.header)
+        layout.addWidget(self.chart, 1)
+        self.empty()
+
+    def empty(self) -> None:
+        """Keep the grid geometry even when no unit occupies this slot."""
+        self.uid = None
+        self.header.setText("空槽 · 待检出")
+        self.header.setEnabled(False)
+        self.header.setStyleSheet("")
+        self.curve.clear()
+        self.mean.clear()
 
 
 class TDTSnapsWorkbench(QFrame):
-    """仿 TDT Synapse 的单通道四联动查看器：只读展示，不参与通道选择与采集联动。"""
+    """Inspect a channel independently of the acquisition subscription."""
+
+    thresholdChanged = Signal(int, float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("PanelCard")
-
         self._channel_index = 0
+        self._session = -1
         self._threshold_uv = -50.0
-        self._y_scale: str | float = "auto"
-        self._auto_y_bounds: tuple[float, float] | None = None
-        self._show_unsorted = False
-        self._combo_count: int = 0
-        self._empty_hint: str = ""
-
+        self._reference = {}
+        self.statistics = {}
+        self._state = None
+        self._page = 0
+        self._selected = None
+        self._means = {}
+        self._layers = {}
+        self.snap_plots = {}
+        self.snap_headers = {}
         self._last_trace_version = -1
-        self._last_channel_version = -1
-        self._last_rate_text = ""
-        self._auto_y_updates = 0
-        self._last_auto_y_t = 0.0
-        self._x_cache_len = 0
-        self._x_cache_sr = 0.0
-        self._x_axis = np.empty(0, dtype=np.float32)
-        self._curve_nonempty: dict[str, bool] = {}
-
-        self._setup_ui()
+        self._key = None
+        self._last = 0.0
+        self._epoch = -1
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        bar = QHBoxLayout()
+        self.channel_combo = QComboBox()
+        self.channel_combo.activated.connect(self._on_channel_combo_activated)
+        self.pin_check = QCheckBox("固定本道")
+        self.pin_check.toggled.connect(self.channel_combo.setDisabled)
+        self.snapshot_btn = QPushButton("快照对比")
+        self.snapshot_btn.setToolTip("Take Snapshot · 保存本道均值为浅灰虚线")
+        self.snapshot_btn.clicked.connect(self._capture)
+        clear = QPushButton("清除快照")
+        clear.clicked.connect(self._forget)
+        self.thr_label = QLabel()
+        for w in (self.channel_combo, self.pin_check, self.snapshot_btn, clear, self.thr_label):
+            bar.addWidget(w)
+        for delta in (-5, -1, 1, 5):
+            b = QPushButton(f"{delta:+}")
+            b.clicked.connect(lambda _, d=delta: self._apply(self._threshold_uv + d))
+            bar.addWidget(b)
+        self._info_label = QLabel()
+        bar.addWidget(self._info_label, 1)
+        root.addLayout(bar)
+        self.trace_plot = plot("", "时间 (s)", "µV")
+        self.trace_plot.setFixedHeight(128)
+        self.trace_curve = self.trace_plot.plot(pen=REFERENCE)
+        self.peaks = self.trace_plot.plot(
+            pen=None, symbol="t", symbolBrush=ACCENT_PRIMARY, symbolSize=6
+        )
+        self.trace_thr_line = pg.InfiniteLine(
+            angle=0,
+            pos=-50,
+            movable=True,
+            bounds=(-5000, -1),
+            pen=pg.mkPen(ACCENT_WARNING, style=Qt.DashLine, width=1.5),
+        )
+        self.trace_plot.addItem(self.trace_thr_line)
+        self.trace_thr_line.sigPositionChanged.connect(self._preview)
+        self.trace_thr_line.sigPositionChangeFinished.connect(
+            lambda: self._apply(self.trace_thr_line.value())
+        )
+        self._preview()
+        root.addWidget(self.trace_plot)
+        mid = QHBoxLayout()
+        root.addLayout(mid, 1)
+        left = QVBoxLayout()
+        controls = QHBoxLayout()
+        self.count = QLabel("叠加波形")
+        self.y_combo = QComboBox()
+        self.y_combo.addItems(["标准 −260~140", "宽幅 ±500", "自动"])
+        self.y_combo.currentIndexChanged.connect(self._redraw)
+        controls.addWidget(self.count, 1)
+        controls.addWidget(self.y_combo)
+        left.addLayout(controls)
+        self.zoom = plot("", "ms", "µV")
+        left.addWidget(self.zoom, 1)
+        mid.addLayout(left, 1)
+        center = QVBoxLayout()
+        self.legend = QLabel()
+        self.legend.setWordWrap(True)
+        center.addWidget(self.legend)
+        self.feature_plot = plot("PC1 × PC2", features=True)
+        self.scatter = pg.ScatterPlotItem()
+        self.feature_plot.addItem(self.scatter)
+        center.addWidget(self.feature_plot, 1)
+        mid.addLayout(center, 1)
+        right = QVBoxLayout()
+        pager = QHBoxLayout()
+        self.prev_btn = QPushButton("上一页")
+        self.next_btn = QPushButton("下一页")
+        self.pages = QLabel("1/1")
+        self._snap_empty_label = QLabel("等待 Spike")
+        self.prev_btn.clicked.connect(lambda: self._turn(-1))
+        self.next_btn.clicked.connect(lambda: self._turn(1))
+        for w in (self._snap_empty_label, self.prev_btn, self.pages, self.next_btn):
+            pager.addWidget(w)
+        right.addLayout(pager)
+        grid = QGridLayout()
+        self.slots = [_Slot() for _ in range(4)]
+        for i, s in enumerate(self.slots):
+            grid.addWidget(s, i // 2, i % 2)
+            s.header.clicked.connect(lambda _, w=s: self._select(w.uid))
+            s.chart.scene().sigMouseClicked.connect(lambda _, w=s: self._select(w.uid))
+        right.addLayout(grid, 1)
+        mid.addLayout(right, 1)
+        bottom = QWidget()
+        bottom.setFixedHeight(189)
+        row = QHBoxLayout(bottom)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.voltage = Spectrum("电压 PSD")
+        self.rhythm = Spectrum("事件节律 · 1 ms", rhythm=True)
+        row.addWidget(self.voltage, 1)
+        row.addWidget(self.rhythm, 1)
+        quality = QVBoxLayout()
+        first = QHBoxLayout()
+        self.interval_combo = QComboBox()
+        self.interval_combo.addItems(["ISI 0–50 ms", "ACG ±50 ms"])
+        self.interval_combo.currentIndexChanged.connect(self._redraw)
+        self.grade = QLabel()
+        first.addWidget(self.interval_combo)
+        first.addWidget(self.grade, 1)
+        self.metrics = QLabel()
+        self.metrics.setObjectName("MutedLabel")
+        self.intervals = IntervalPlot()
+        quality.addLayout(first)
+        quality.addWidget(self.metrics)
+        quality.addWidget(self.intervals, 1)
+        row.addLayout(quality, 1)
+        root.addWidget(bottom)
 
     @property
     def focused_channel(self) -> int:
+        """Return the pinned or manually chosen channel."""
         return self._channel_index
 
-    def _setup_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 6)
-        root.setSpacing(6)
+    def _preview(self) -> None:
+        self.thr_label.setText(f"阈值 {self.trace_thr_line.value():.1f} µV")
 
-        # 标题栏：下拉框只决定“本面板显示哪一路”，不改变左侧通道选择
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        title = QLabel("TDT 单通道分选工作台 (Snaps)")
-        title.setStyleSheet("font-size: 13px; font-weight: 600;")
-        header.addWidget(title)
-
-        self.channel_combo = QComboBox()
-        self.channel_combo.setEditable(False)
-        self.channel_combo.setMaxVisibleItems(18)
-        self.channel_combo.setMinimumWidth(200)
-        self.channel_combo.setMaximumWidth(280)
-        self.channel_combo.setToolTip(
-            "选择本面板要看的通道（仅影响这个面板，不改变左侧激活通道、也不影响采集）"
-        )
-        self.channel_combo.activated.connect(self._on_channel_combo_activated)
-        header.addWidget(self.channel_combo)
-
-        self._info_label = QLabel("当前通道：Ch 0 | 发放率 0.0 Hz | 已分选 0 单元")
-        self._info_label.setStyleSheet(f"color: {ACCENT_PRIMARY}; font-size: 12px;")
-        header.addWidget(self._info_label)
-        header.addStretch(1)
-        root.addLayout(header)
-
-        self._body = QWidget()
-        body_layout = QVBoxLayout(self._body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.setSpacing(5)
-
-        axis_font = QFont()
-        axis_font.setPointSize(8)
-
-        # 1. 上方：聚焦通道实时连续高通波形条
-        self.trace_plot = pg.PlotWidget()
-        self.trace_plot.setBackground(BG_PLOT)
-        self.trace_plot.setFixedHeight(78)
-        self.trace_plot.setMouseEnabled(x=False, y=False)
-        self.trace_plot.hideButtons()
-        self.trace_plot.setMenuEnabled(False)
-        self.trace_plot.hideAxis("bottom")
-        t_left = self.trace_plot.getAxis("left")
-        t_left.setWidth(46)
-        t_left.setTickFont(axis_font)
-        t_left.setPen(pg.mkPen(BORDER_COLOR))
-        self.trace_plot.setYRange(-120.0, 120.0, padding=0.05)
-
-        self.trace_curve = self.trace_plot.plot(pen=pg.mkPen("#F8FAFC", width=1.0))
-        self.trace_thr_line = pg.InfiniteLine(
-            pos=self._threshold_uv,
-            angle=0,
-            pen=pg.mkPen("#F59E0B", width=1.0, style=Qt.PenStyle.DashLine),
-        )
-        self.trace_plot.addItem(self.trace_thr_line)
-        body_layout.addWidget(self.trace_plot)
-
-        # 2. 下方三栏：左侧放大叠加 | 中左 3D 特征簇（2 维展示） | 右侧 U0 + Unit 1..4 独立 Snaps
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(6)
-
-        # 2A. 放大叠加图
-        self.zoom_plot = pg.PlotWidget()
-        self.zoom_plot.setBackground(BG_PLOT)
-        self.zoom_plot.setMinimumHeight(175)
-        self.zoom_plot.setTitle("叠加波形", color=TEXT_MUTED, size="9pt")
-        self.zoom_plot.setMouseEnabled(x=False, y=False)
-        self.zoom_plot.hideButtons()
-        self.zoom_plot.setMenuEnabled(False)
-        z_left = self.zoom_plot.getAxis("left")
-        z_bot = self.zoom_plot.getAxis("bottom")
-        z_left.setWidth(46)
-        z_left.setTickFont(axis_font)
-        z_bot.setTickFont(axis_font)
-        z_left.setPen(pg.mkPen(BORDER_COLOR))
-        z_bot.setPen(pg.mkPen(BORDER_COLOR))
-
-        self.zoom_unsorted_curve = self.zoom_plot.plot(
-            pen=pg.mkPen(get_unit_color_rgba(0, 95), width=0.9),
-            connect="finite",
-        )
-        self.zoom_unit_curves: dict[int, pg.PlotDataItem] = {}
-        self.zoom_tpl_curves: dict[int, pg.PlotDataItem] = {}
-        self.zoom_thr_line = pg.InfiniteLine(
-            pos=self._threshold_uv,
-            angle=0,
-            pen=pg.mkPen("#E2E8F0", width=1.0, style=Qt.PenStyle.DashLine),
-        )
-        self.zoom_plot.addItem(self.zoom_thr_line)
-        self.zoom_empty_text = pg.TextItem(
-            text="暂无波形", color=TEXT_MUTED, anchor=(0.0, 0.5)
-        )
-        self.zoom_plot.addItem(self.zoom_empty_text)
-        self.zoom_empty_text.setPos(0.02, 0.0)
-        bottom_row.addWidget(self.zoom_plot, stretch=24)
-
-        # 2B. 3D PCA 特征空间散点图（取前两维展示）
-        self.pca_plot = pg.PlotWidget()
-        self.pca_plot.setBackground(BG_PLOT)
-        self.pca_plot.setMinimumHeight(175)
-        self.pca_plot.setTitle("3D 特征簇（2 维展示）", color=TEXT_MUTED, size="9pt")
-        self.pca_plot.setMouseEnabled(x=False, y=False)
-        self.pca_plot.hideButtons()
-        self.pca_plot.setMenuEnabled(False)
-        self.pca_plot.hideAxis("left")
-        self.pca_plot.hideAxis("bottom")
-        self.pca_plot.showGrid(x=True, y=True, alpha=0.18)
-
-        self.pca_scatters: dict[int, pg.ScatterPlotItem] = {}
-
-        self.pca_centers = pg.ScatterPlotItem(size=12, symbol="+", pxMode=True)
-        self.pca_centers.setZValue(15)
-        self.pca_plot.addItem(self.pca_centers)
-
-        self.pca_empty_text = pg.TextItem(
-            text="暂无特征点",
-            color=TEXT_MUTED,
-            anchor=(0.5, 0.5),
-        )
-        self.pca_plot.addItem(self.pca_empty_text)
-        self.pca_empty_text.setPos(0.0, 0.0)
-        bottom_row.addWidget(self.pca_plot, stretch=22)
-
-        # 2C. 右侧：U0 + 动态 Unit 分格 Snaps 视图（横向滚动）
-        self.snap_scroll = QScrollArea()
-        self.snap_scroll.setWidgetResizable(True)
-        self.snap_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.snap_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.snap_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.snap_scroll.setStyleSheet(
-            f"QScrollArea {{ background-color: {BG_PLOT}; border: 1px solid {BORDER_COLOR};"
-            " border-radius: 4px; }"
-        )
-        self.snap_container = QWidget()
-        self.snap_container.setObjectName("SnapContainer")
-        self.snap_container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.snap_container.setStyleSheet(f"#SnapContainer {{ background-color: {BG_PLOT}; }}")
-        self._snap_layout = QGridLayout(self.snap_container)
-        self._snap_layout.setContentsMargins(4, 4, 4, 4)
-        self._snap_layout.setSpacing(4)
-        self.snap_scroll.setWidget(self.snap_container)
-
-        self.snap_plots: dict[int, pg.PlotWidget] = {}
-        self.snap_wave_curves: dict[int, pg.PlotDataItem] = {}
-        self.snap_tpl_curves: dict[int, pg.PlotDataItem] = {}
-        self.snap_headers: dict[int, QLabel] = {}
-        self.snap_boxes: dict[int, QFrame] = {}
-        self.snap_thr_lines: dict[int, pg.InfiniteLine] = {}
-
-        # 没有任何单元/波形时的占位提示（U0 不再常驻）
-        self._snap_empty_label = QLabel("暂无数据")
-        self._snap_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._snap_empty_label.setWordWrap(True)
-        self._snap_empty_label.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 11px; border: none; background: transparent;"
-        )
-        self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
-
-        bottom_row.addWidget(self.snap_scroll, stretch=54)
-        body_layout.addLayout(bottom_row, stretch=1)
-        root.addWidget(self._body, stretch=1)
-
-        self._apply_y_range(-100.0, 80.0)
-
-    def _ensure_zoom_unit(self, uid: int) -> None:
-        if uid <= 0 or uid in self.zoom_unit_curves:
-            return
-        wc = self.zoom_plot.plot(
-            pen=pg.mkPen(get_unit_color_rgba(uid, 150), width=1.0),
-            connect="finite",
-        )
-        wc.setZValue(2 + uid)
-        self.zoom_unit_curves[uid] = wc
-        tc = self.zoom_plot.plot(pen=pg.mkPen("#FFFFFF", width=2.0))
-        tc.setZValue(10 + uid)
-        self.zoom_tpl_curves[uid] = tc
-
-    def _ensure_scatter(self, uid: int) -> None:
-        if uid in self.pca_scatters:
-            return
-        alpha = 110 if uid == 0 else 220
-        sc = pg.ScatterPlotItem(
-            size=5 if uid == 0 else 6,
-            pxMode=True,
-            brush=pg.mkBrush(*get_unit_color_rgba(uid, alpha)),
-            pen=pg.mkPen(None),
-        )
-        sc.setZValue(1 if uid == 0 else (2 + uid))
-        self.pca_plot.addItem(sc)
-        self.pca_scatters[uid] = sc
-
-    def _ensure_snap_unit(self, uid: int) -> None:
-        if uid in self.snap_plots:
-            return
-        box = QFrame()
-        box.setStyleSheet(f"border: 1px solid #1F2937; background-color: {BG_PLOT};")
-        box_layout = QVBoxLayout(box)
-        box_layout.setContentsMargins(2, 2, 2, 2)
-        box_layout.setSpacing(1)
-
-        hdr_color = TEXT_MUTED if uid == 0 else get_unit_color_hex(uid)
-        hdr_title = "U0 离群" if uid == 0 else f"Unit {uid}"
-        hdr = QLabel(f"{hdr_title} (0)")
-        hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hdr.setStyleSheet(
-            f"color: {hdr_color}; font-size: 10px; font-weight: 600; border: none;"
-        )
-        box_layout.addWidget(hdr)
-        self.snap_headers[uid] = hdr
-
-        p = pg.PlotWidget()
-        p.setBackground(BG_PLOT)
-        p.hideAxis("left")
-        p.hideAxis("bottom")
-        p.setMouseEnabled(x=False, y=False)
-        p.hideButtons()
-        p.setMenuEnabled(False)
-        p.setXRange(0.0, 2.0, padding=0.02)
-        w_alpha = 115 if uid == 0 else 185
-        w_curve = p.plot(
-            pen=pg.mkPen(get_unit_color_rgba(uid, w_alpha), width=1.0),
-            connect="finite",
-        )
-        w_curve.setZValue(2)
-        t_curve = p.plot(pen=pg.mkPen("#FFFFFF", width=1.8))
-        t_curve.setZValue(10)
-        thr_line = pg.InfiniteLine(
-            pos=self._threshold_uv,
-            angle=0,
-            pen=pg.mkPen("#475569", width=0.9, style=Qt.PenStyle.DashLine),
-        )
-        p.addItem(thr_line)
-        box_layout.addWidget(p, stretch=1)
-
-        self.snap_plots[uid] = p
-        self.snap_wave_curves[uid] = w_curve
-        self.snap_tpl_curves[uid] = t_curve
-        self.snap_thr_lines[uid] = thr_line
-        self.snap_boxes[uid] = box
-
-    def _reflow_snap_units(self) -> None:
-        ordered = sorted(self.snap_plots)
-        for index, uid in enumerate(ordered):
-            self._snap_layout.addWidget(self.snap_boxes[uid], index % 2, index // 2)
-        if not ordered:
-            self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
-        columns = max(1, (len(ordered) + 1) // 2)
-        self.snap_container.setMinimumWidth(columns * 160)
-        self._snap_layout.setRowStretch(0, 1)
-        self._snap_layout.setRowStretch(1, 1)
-
-    def _remove_unit(self, uid: int) -> None:
-        if uid < 0:
-            return
-        curve = self.zoom_unit_curves.pop(uid, None)
-        if curve is not None:
-            self.zoom_plot.removeItem(curve)
-        tpl = self.zoom_tpl_curves.pop(uid, None)
-        if tpl is not None:
-            self.zoom_plot.removeItem(tpl)
-        scatter = self.pca_scatters.pop(uid, None)
-        if scatter is not None:
-            self.pca_plot.removeItem(scatter)
-        box = self.snap_boxes.pop(uid, None)
-        if box is not None:
-            self._snap_layout.removeWidget(box)
-            box.setParent(None)
-            box.deleteLater()
-        self.snap_plots.pop(uid, None)
-        self.snap_wave_curves.pop(uid, None)
-        self.snap_tpl_curves.pop(uid, None)
-        self.snap_headers.pop(uid, None)
-        self.snap_thr_lines.pop(uid, None)
-
-    def _ensure_units(self, wanted: set[int]) -> None:
-        """只保留真实存在的单元窗（U0 也只在有未分选片段时才出现）。"""
-        wanted_set = {int(uid) for uid in wanted if int(uid) >= 0}
-        for uid in [uid for uid in self.snap_plots if uid not in wanted_set]:
-            self._remove_unit(uid)
-        for uid in sorted(wanted_set):
-            self._ensure_zoom_unit(uid)
-            self._ensure_snap_unit(uid)
-            self._ensure_scatter(uid)
-        self._snap_empty_label.setVisible(not wanted_set)
-        self._reflow_snap_units()
-
-    def _clear_dynamic_units(self) -> None:
-        for uid in list(self.snap_plots):
-            self._remove_unit(uid)
-        self._snap_empty_label.setVisible(True)
-        self._reflow_snap_units()
-        self._last_channel_version = -1
-        self.snap_scroll.horizontalScrollBar().setValue(0)
-
-    def reset_data(self) -> None:
-        """清空 TDT 的 trace/特征/单元小窗，回到空状态提示。"""
-        self._last_trace_version = -1
-        self._last_channel_version = -1
-        self._last_rate_text = ""
-        self.trace_curve.setData([], [])
-        self._clear_dynamic_units()
-        self.zoom_empty_text.setVisible(True)
-        self.pca_empty_text.setVisible(True)
-
-    # ------------------------------------------------------------------
-    # 聚焦通道下拉框
-    # ------------------------------------------------------------------
-    def _sync_channel_items(self, state: UIStateStore) -> None:
-        """下拉项 = 全部采集通道，由本面板独立管理，与左侧激活通道无关。"""
-        total = int(state.get_status_snapshot().total_channels)
-        if total == self._combo_count:
-            return
-        self._combo_count = total
-        channels = state.channels
-        self.channel_combo.blockSignals(True)
-        try:
-            self.channel_combo.clear()
-            for config in channels:
-                self.channel_combo.addItem(
-                    f"Ch {config.channel_index:03d} · {config.native_name}",
-                    config.channel_index,
-                )
-        finally:
-            self.channel_combo.blockSignals(False)
-        self._sync_combo_to(self._channel_index)
-
-    def _sync_combo_to(self, channel_index: int) -> None:
-        """把下拉框显示对齐到本面板当前通道（不触发选中回调）。"""
-        index = self.channel_combo.findData(int(channel_index))
-        self.channel_combo.blockSignals(True)
-        try:
-            self.channel_combo.setCurrentIndex(index)
-        finally:
-            self.channel_combo.blockSignals(False)
-
-    def _on_channel_combo_activated(self, index: int) -> None:
-        data = self.channel_combo.itemData(index)
-        if data is not None:
-            self.set_channel(int(data))
-
-    def set_channel(self, channel_index: int) -> None:
-        ch = int(channel_index)
-        if ch != self._channel_index:
-            self._channel_index = ch
-            self._auto_y_bounds = None
-            self._auto_y_updates = 0
-            self._last_auto_y_t = 0.0
-            self._last_trace_version = -1
-            self._last_channel_version = -1
-        self._sync_combo_to(ch)
+    def _apply(self, value: float) -> None:
+        self.set_threshold_uv(min(-1.0, max(-5000.0, value)))
+        self.thresholdChanged.emit(self.focused_channel, self._threshold_uv)
 
     def set_threshold_uv(self, threshold_uv: float) -> None:
-        self._threshold_uv = float(threshold_uv)
-        self.trace_thr_line.setValue(self._threshold_uv)
-        self.zoom_thr_line.setValue(self._threshold_uv)
-        for line in self.snap_thr_lines.values():
-            line.setValue(self._threshold_uv)
+        """Show the actual local threshold without sending a change."""
+        self._threshold_uv = threshold_uv
+        self.trace_thr_line.setValue(threshold_uv)
 
-    def set_y_scale(self, y_scale: str | float) -> None:
-        self._y_scale = y_scale
-        self._auto_y_bounds = None
-        self._auto_y_updates = 0
-        self._last_auto_y_t = 0.0
-        if y_scale == "classic":
-            self._apply_y_range(-260.0, 140.0)
-        elif isinstance(y_scale, (int, float)):
-            bound = max(20.0, abs(float(y_scale)))
-            self._apply_y_range(-bound, bound)
+    def _on_channel_combo_activated(self, index: int) -> None:
+        self.set_channel(self.channel_combo.itemData(index))
+
+    def set_channel(self, channel_index: int) -> None:
+        """Change focus without modifying subscriptions."""
+        if not self.pin_check.isChecked() and channel_index != self.focused_channel:
+            self._channel_index = channel_index
+            self._reference.clear()
+            self.reset_data()
+        self.channel_combo.setCurrentIndex(self.channel_combo.findData(self.focused_channel))
+
+    def _capture(self) -> None:
+        self._reference = {u: w.copy() for u, w in self._means.items()}
+        self._redraw()
+
+    def _forget(self) -> None:
+        self._reference.clear()
+        self._redraw()
+
+    def select_unit(self, uid: int) -> None:
+        """Reveal a requested unit on its actual page."""
+        self._redraw()
+        if uid in self._means:
+            self._page = sorted(self._means).index(uid) // 4
+            self._select(uid)
         else:
-            neg_b = max(80.0, abs(self._threshold_uv) * 1.4)
-            self._apply_y_range(-neg_b, 65.0)
-        self._last_channel_version = -1
+            self._info_label.setText(f"U{uid} · 当前无片段")
 
-    def set_show_unsorted(self, show: bool) -> None:
-        self._show_unsorted = bool(show)
-        self._last_channel_version = -1
+    def _select(self, uid: int | None) -> None:
+        if uid is not None:
+            self._selected = uid
+            self._redraw()
 
-    def _apply_y_range(self, y_min: float, y_max: float) -> None:
-        self.zoom_plot.setYRange(y_min, y_max, padding=0.05)
-        for p in self.snap_plots.values():
-            p.setYRange(y_min, y_max, padding=0.05)
-        trace_bound = max(abs(y_min), abs(y_max), 80.0)
-        self.trace_plot.setYRange(-trace_bound, trace_bound, padding=0.05)
+    def _turn(self, step: int) -> None:
+        self._page += step
+        self._redraw()
 
-    def _set_curve_data(
-        self,
-        key: str,
-        curve: pg.PlotDataItem,
-        x: np.ndarray | list,
-        y: np.ndarray | list,
-        **kw,
-    ) -> None:
-        is_empty = len(x) == 0
-        if is_empty:
-            if self._curve_nonempty.get(key, False):
-                curve.setData([], [])
-                self._curve_nonempty[key] = False
-            return
-        curve.setData(x, y, **kw)
-        self._curve_nonempty[key] = True
+    def _redraw(self) -> None:
+        self._key = None
+        if self._state:
+            self.refresh_from_state(self._state, self._state.get_firing_rates())
 
-    def _update_auto_y_range(self, waveforms: list[np.ndarray]) -> None:
-        if self._y_scale != "auto" or not waveforms:
-            return
-        now = time.monotonic()
-        if self._auto_y_updates >= 3 and (now - self._last_auto_y_t) < 0.5:
-            return
-        self._auto_y_updates += 1
-        self._last_auto_y_t = now
-        mat = np.vstack(waveforms)
-        neg_p = max(60.0, float(-np.percentile(mat, 2)) * 1.25, abs(self._threshold_uv) * 1.35)
-        pos_p = max(45.0, float(np.percentile(mat, 98)) * 1.35)
-        if self._auto_y_bounds is None:
-            self._auto_y_bounds = (neg_p, pos_p)
-            self._apply_y_range(-neg_p, pos_p)
-            return
-        cur_neg, cur_pos = self._auto_y_bounds
-        if (
-            abs(neg_p - cur_neg) / max(cur_neg, 1.0) > 0.15
-            or abs(pos_p - cur_pos) / max(cur_pos, 1.0) > 0.15
-        ):
-            self._auto_y_bounds = (neg_p, pos_p)
-            self._apply_y_range(-neg_p, pos_p)
-
-    def _get_x_axis(self, n_samples: int, sample_rate_hz: float) -> np.ndarray:
-        if (
-            n_samples != self._x_cache_len
-            or sample_rate_hz != self._x_cache_sr
-            or self._x_axis.size != n_samples
-        ):
-            self._x_cache_len = n_samples
-            self._x_cache_sr = sample_rate_hz
-            self._x_axis = np.arange(n_samples, dtype=np.float32) * (1000.0 / sample_rate_hz)
-            x_max = max(1.0, float(self._x_axis[-1]))
-            self.zoom_plot.setXRange(0.0, x_max, padding=0.02)
-            for p in self.snap_plots.values():
-                p.setXRange(0.0, x_max, padding=0.02)
-        return self._x_axis
-
-    def _set_empty_hint(self, is_active: bool) -> None:
-        """右侧无单元窗时的占位说明：区分“未激活”和“已激活但暂无 Spike”。"""
-        text = (
-            "已激活，等待 Spike 数据…"
-            if is_active
-            else "该通道未激活：在左侧总览里选中它，才有波形与 Spike 数据"
-        )
-        if text != self._empty_hint:
-            self._empty_hint = text
-            self._snap_empty_label.setText(text)
+    def reset_data(self) -> None:
+        """Clear transient layers while retaining same-channel references."""
+        self._key = None
+        self._page = 0
+        self._selected = None
+        self._last_trace_version = -1
+        self._means.clear()
+        self.trace_curve.clear()
+        self.peaks.clear()
+        self.zoom.clear()
+        self._layers.clear()
+        self.scatter.clear()
+        self.snap_plots.clear()
+        self.snap_headers.clear()
+        for s in self.slots:
+            s.empty()
+        self._snap_empty_label.show()
+        self._snap_empty_label.setText("等待 Spike")
+        self.legend.clear()
+        self.count.setText("显示 0/0")
+        self.grade.clear()
+        self.metrics.clear()
+        self.intervals.display({}, 1, False)
+        self.voltage.display({})
+        self.rhythm.display({})
 
     def refresh_from_state(self, state: UIStateStore, rates_hz: np.ndarray) -> None:
-        self._sync_channel_items(state)
-
-        # 本面板的通道只由自己的下拉框决定，不跟随左侧选择/热图点击。
-        ch = self._channel_index
-
+        """Refresh the trace every tick and throttle heavier layers on live data."""
+        self._state = state
+        if self._session != state.session_id:
+            self._session = state.session_id
+            self._epoch = -1
+            self._reference.clear()
+            self.channel_combo.clear()
+            for c in state.channels:
+                self.channel_combo.addItem(
+                    f"Ch {c.channel_index:03d} · {c.native_name}", c.channel_index
+                )
+            self.pin_check.setChecked(False)
+            self.set_channel(min(self.focused_channel, self.channel_combo.count() - 1))
+        ch = self.focused_channel
+        active = ch in state.get_active_channels()
+        if self._epoch != state.epoch_id:
+            self._epoch = state.epoch_id
+            self.reset_data()
+        if not self.trace_thr_line.moving:
+            self.set_threshold_uv(state.get_channel_threshold(ch, self._threshold_uv))
+        rev, _, end = state.display_clock()
+        if rev != self._last_trace_version:
+            self._last_trace_version = rev
+            trace = state.get_channel_trace_snapshot(ch)
+            stop = end / trace.sample_rate_hz
+            t = np.linspace(stop - trace.duration_s, stop, len(trace.samples_uv), endpoint=False)
+            self.trace_curve.setData(t, trace.samples_uv)
+            if len(t):
+                self.trace_plot.setXRange(t[0], stop, padding=0)
+        self._info_label.setText(f"{rates_hz[ch]:.1f} Hz" if active else "未激活 · 请加入观察组")
+        key = (state.get_channel_version_and_unit_count(ch), active, id(self.statistics))
+        now = time.monotonic()
+        if self._key == key or (
+            self._key and now - self._last < 0.18 and state.get_status_snapshot().running
+        ):
+            return
+        self._last = now
+        self._key = key
         snap = state.get_channel_snapshot(ch)
-        self.zoom_empty_text.setVisible(not snap.raw_waveforms and not snap.templates)
-        trace_snap = state.get_channel_trace_snapshot(ch, max_points=2000)
-        if trace_snap.version != self._last_trace_version:
-            self._last_trace_version = trace_snap.version
-            if trace_snap.samples_uv.size > 0:
-                tx = np.linspace(
-                    0.0,
-                    max(1e-3, trace_snap.duration_s),
-                    trace_snap.samples_uv.size,
-                    dtype=np.float32,
-                )
-                self.trace_curve.setData(tx, trace_snap.samples_uv)
-                self.trace_plot.setXRange(0.0, float(tx[-1]), padding=0.01)
-            else:
-                self.trace_curve.setData([], [])
-
-        rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
-        version, unit_count = state.get_channel_version_and_unit_count(ch)
-        ch_name = state.get_channel_name(ch)
-        is_active = ch in set(state.get_active_channels())
-
-        info_text = (
-            f"当前通道：{ch_name} (Ch {ch}) | "
-            f"发放率 {rate:.1f} Hz | 已分选 {unit_count} 单元"
-        )
-        if not is_active:
-            info_text += " | 未激活"
-        if info_text != self._last_rate_text:
-            self._last_rate_text = info_text
-            self._info_label.setText(info_text)
-
-        self._set_empty_hint(is_active)
-
-        # 只显示真实存在的单元：U0 也只有当该通道存在未分选片段时才出现。
-        wanted: set[int] = set()
-        wanted.update(int(uid) for uid in snap.unit_waveforms)
-        wanted.update(int(tpl.unit_id) for tpl in snap.templates)
-        self._ensure_units(wanted)
-
-        if version == self._last_channel_version:
-            return
-
         detail = state.get_channel_detail_snapshot(ch)
-        wanted.update(int(uid) for uid in detail.timestamps_by_unit)
-        wanted.update(int(uid) for uid in detail.feature_coords_by_unit)
-        self._ensure_units(wanted)
-        if snap.version == self._last_channel_version:
-            return
-        self._last_channel_version = snap.version
+        fs = snap.sample_rate_hz
+        waves = snap.unit_waveforms if active else {}
+        self._means = {uid: np.mean(w, axis=0) for uid, w in waves.items()}
+        if active:
+            self._means.update({t.unit_id: t.mean_waveform_uv for t in snap.templates})
+        ids = sorted(self._means)
+        self._snap_empty_label.setVisible(not ids)
+        self._snap_empty_label.setText("等待 Spike" if active else "未激活")
+        self.snapshot_btn.setEnabled(bool(ids))
+        self.legend.setText("   ".join(f"{unit_glyph(u)} U{u}" for u in ids))
+        self.count.setText(
+            f"显示 {sum(min(30, len(w)) for w in waves.values())}/{sum(map(len, waves.values()))}"
+        )
+        wanted = set(ids) | set(self._reference)
+        if wanted != set(self._layers):
+            self.zoom.clear()
+            self._layers = {
+                u: (
+                    self.zoom.plot(connect="finite", pen=pg.mkPen(get_unit_color_rgba(u, 100))),
+                    self.zoom.plot(pen=unit_pen(u)),
+                    self.zoom.plot(pen=pg.mkPen(REFERENCE, style=Qt.DashLine, width=2)),
+                )
+                for u in sorted(wanted)
+            }
+        for u, (cloud, mean, ref) in self._layers.items():
+            w = self._means.get(u, np.empty(0))
+            x = np.arange(len(w)) * 1000 / fs
+            cloud.setData(*build_nan_joined_curves(waves.get(u, [])[-30:], x))
+            mean.setData(x, w)
+            reference = self._reference.get(u, np.empty(0))
+            ref.setData(np.arange(len(reference)) * 1000 / fs, reference)
+        pages = max(1, (len(ids) + 3) // 4)
+        self._page = min(max(0, self._page), pages - 1)
+        self.pages.setText(f"{self._page + 1}/{pages}")
+        self.prev_btn.setEnabled(self._page > 0)
+        self.next_btn.setEnabled(self._page + 1 < pages)
+        page = ids[4 * self._page : 4 * self._page + 4]
+        if self._selected not in page:
+            self._selected = next((u for u in page if u), 0)
+        metrics = {
+            u.unit_id: u.metrics for u in self.statistics.get("units", []) if u.channel_index == ch
+        }
+        self.snap_plots.clear()
+        self.snap_headers.clear()
+        for i, s in enumerate(self.slots):
+            if i >= len(page):
+                if s.uid is not None:
+                    s.empty()
+                continue
+            uid = page[i]
+            s.uid = uid
+            self.snap_plots[uid] = s.chart
+            self.snap_headers[uid] = s.header
+            s.header.setEnabled(True)
+            grade = metrics[uid].grade if uid in metrics else ("待评" if uid else "未分类")
+            s.header.setText(f"U{uid} {unit_glyph(uid)} · {grade}")
+            s.header.setStyleSheet(
+                f"border-bottom:2px solid {unit_color(uid)};"
+                + ("background:#284867;" if uid == self._selected else "")
+            )
+            w = self._means[uid]
+            x = np.arange(len(w)) * 1000 / fs
+            s.curve.setData(
+                *build_nan_joined_curves(waves.get(uid, [])[-30:], x), pen=unit_color(uid)
+            )
+            s.mean.setData(x, w)
+        for p in [self.zoom, *self.snap_plots.values()]:
+            mode = self.y_combo.currentIndex()
+            if mode == 2:
+                p.enableAutoRange(axis="y")
+            else:
+                p.setYRange(*((-500, 500) if mode else (-260, 140)), padding=0)
+        scatter_points(
+            self.scatter,
+            {u: xy for u, xy in detail.feature_coords_by_unit.items() if u in ids},
+            self._selected,
+        )
+        groups = detail.timestamps_by_unit if active else {}
 
-        sample_len = 0
-        if snap.raw_waveforms:
-            sample_len = snap.raw_waveforms[0].shape[0]
-        elif snap.templates:
-            sample_len = snap.templates[0].mean_waveform_uv.shape[0]
-
-        if sample_len <= 0:
-            self._set_curve_data("zoom_unsorted", self.zoom_unsorted_curve, [], [])
-            for uid in list(self.zoom_unit_curves):
-                self._set_curve_data(f"zoom_u{uid}", self.zoom_unit_curves[uid], [], [])
-                self._set_curve_data(f"zoom_t{uid}", self.zoom_tpl_curves[uid], [], [])
-            for uid in list(self.snap_wave_curves):
-                self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
-                self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
-                lbl = "U0 离群" if uid == 0 else f"Unit {uid}"
-                self.snap_headers[uid].setText(f"{lbl} (0)")
+        if active:
+            tx, ty = state.recent_peaks(ch)
+            self.peaks.setData(tx, ty)
         else:
-            x_axis = self._get_x_axis(sample_len, snap.sample_rate_hz)
-            self._update_auto_y_range(snap.raw_waveforms[-MAX_SNAP_WAVEFORMS:])
-
-            u0_wfs = snap.unit_waveforms.get(0, [])[-MAX_SNAP_WAVEFORMS:]
-            if self._show_unsorted and u0_wfs:
-                ux, uy = build_nan_joined_curves(u0_wfs, x_axis)
-                self._set_curve_data(
-                    "zoom_unsorted", self.zoom_unsorted_curve, ux, uy, connect="finite"
-                )
-            else:
-                self._set_curve_data("zoom_unsorted", self.zoom_unsorted_curve, [], [])
-
-            if 0 in self.snap_wave_curves:
-                s0x, s0y = build_nan_joined_curves(u0_wfs, x_axis)
-                self._set_curve_data(
-                    "snap_u0", self.snap_wave_curves[0], s0x, s0y, connect="finite"
-                )
-                self._set_curve_data("snap_t0", self.snap_tpl_curves[0], [], [])
-                self.snap_headers[0].setText(
-                    f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})"
-                )
-
-            tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
-            for uid in sorted(u for u in self.zoom_unit_curves if u > 0):
-                wfs = snap.unit_waveforms.get(uid, [])[-MAX_SNAP_WAVEFORMS:]
-                if wfs:
-                    cx, cy = build_nan_joined_curves(wfs, x_axis)
-                    self._set_curve_data(
-                        f"zoom_u{uid}", self.zoom_unit_curves[uid], cx, cy, connect="finite"
-                    )
-                    self._set_curve_data(
-                        f"snap_u{uid}", self.snap_wave_curves[uid], cx, cy, connect="finite"
-                    )
-                else:
-                    self._set_curve_data(f"zoom_u{uid}", self.zoom_unit_curves[uid], [], [])
-                    self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
-
-                tpl = tpl_by_uid.get(uid)
-                if tpl is not None and tpl.mean_waveform_uv.shape[0] == sample_len:
-                    self._set_curve_data(
-                        f"zoom_t{uid}", self.zoom_tpl_curves[uid], x_axis, tpl.mean_waveform_uv
-                    )
-                    self._set_curve_data(
-                        f"snap_t{uid}", self.snap_tpl_curves[uid], x_axis, tpl.mean_waveform_uv
-                    )
-                else:
-                    self._set_curve_data(f"zoom_t{uid}", self.zoom_tpl_curves[uid], [], [])
-                    self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
-
-                total_u = len(detail.timestamps_by_unit.get(uid, ()))
-                self.snap_headers[uid].setText(f"Unit {uid} ({total_u})")
-
-        # 更新 3D 特征簇散点图（2 维展示）
-        has_pts = False
-        for uid in list(self.pca_scatters):
-            coords = detail.feature_coords_by_unit.get(uid)
-            if coords is not None and coords.size >= 2:
-                self.pca_scatters[uid].setData(x=coords[:, 0], y=coords[:, 1])
-                has_pts = True
-            else:
-                self.pca_scatters[uid].setData(x=[], y=[])
-
-        center_spots: list[dict] = []
-        for tpl in detail.templates:
-            if tpl.feature_center is not None and tpl.feature_center.size >= 2:
-                rgba = get_unit_color_rgba(tpl.unit_id, 255)
-                center_spots.append(
-                    {
-                        "pos": (float(tpl.feature_center[0]), float(tpl.feature_center[1])),
-                        "pen": pg.mkPen("#FFFFFF", width=1.8),
-                        "brush": pg.mkBrush(*rgba),
-                    }
-                )
-                has_pts = True
-        self.pca_centers.setData(center_spots)
-        self.pca_empty_text.setVisible(not has_pts)
+            self.peaks.clear()
+        u = self._selected
+        ratio = self.intervals.display(
+            {u: groups.get(u, [])}, fs, bool(self.interval_combo.currentIndex())
+        )
+        m = metrics.get(u) if page else None
+        if m:
+            ratio = f"{number(m.isi_violation_rate, 100, 2)}%"
+        self.grade.setText(
+            f"U{u} · {m.grade if m else '待评'} · ISI<2ms {ratio}" if page else "等待单元"
+        )
+        if m:
+            self.grade.setToolTip(m.grade_reason)
+            occ = self.statistics["unit_occupancy"].get((ch, u))
+            self.metrics.setText(
+                f"SNR {number(m.ptp_snr)} · FWHM {number(m.fwhm_us)} µs · "
+                f"谷峰 {number(m.trough_to_peak_ms, 1, 2)} ms · {m.waveform_type}\n"
+                f"泊松比 {number(m.isi_poisson_ratio, 1, 2)}"
+                f" · 正负比 {number(m.pos_neg_symmetry_ratio, 1, 2)}"
+                f" · 2ms占窗 {number(occ, 100)}%"
+            )
+        else:
+            self.metrics.clear()

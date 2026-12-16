@@ -13,6 +13,7 @@ from .base import BaseSpikeSorter
 from .clustering import select_cluster_labels
 from .online_sorter import (
     _StreamingBlockDetector,
+    _Thresholds,
     compute_isi_violation_rate,
     estimate_noise_std_uv,
     merge_similar_clusters,
@@ -143,9 +144,7 @@ class _SpatialGroupModel:
             med_d = float(np.median(dists))
             mad_d = float(1.4826 * np.median(np.abs(dists - med_d)))
             mean_wf = np.mean(cluster_wfs, axis=0).astype(np.float32)
-            scale_floor = max(
-                self.min_rejection_distance, 0.22 * float(np.linalg.norm(mean_wf))
-            )
+            scale_floor = max(self.min_rejection_distance, 0.22 * float(np.linalg.norm(mean_wf)))
             max_dist = max(med_d + self.rejection_sigma * max(mad_d, 1e-3), scale_floor)
 
             isi_viol = compute_isi_violation_rate(cluster_ts, self.sample_rate_hz)
@@ -182,7 +181,7 @@ class _SpatialGroupModel:
         self._pca_components_T = pca.components_.T.astype(np.float32)
         self._templates = templates
         self._feature_centers = np.vstack(centers).astype(np.float32)
-        self._center_sq_norms = np.sum(self._feature_centers ** 2, axis=1).astype(np.float32)
+        self._center_sq_norms = np.sum(self._feature_centers**2, axis=1).astype(np.float32)
         self._max_distances = np.asarray(max_dists, dtype=np.float32)
         self._cluster_primary_channels = np.asarray(primary_chs, dtype=np.int32)
         self._cluster_unit_ids = np.asarray(unit_ids, dtype=np.int32)
@@ -206,12 +205,10 @@ class _SpatialGroupModel:
         assert self._cluster_primary_channels is not None
         assert self._cluster_unit_ids is not None
 
-        projected = ((spatial_vectors - self._pca_mean) @ self._pca_components_T).astype(
-            np.float32
-        )
+        projected = ((spatial_vectors - self._pca_mean) @ self._pca_components_T).astype(np.float32)
         proj_sq = np.sum(projected * projected, axis=1, keepdims=True)
-        sq_dists = proj_sq + self._center_sq_norms[None, :] - 2.0 * (
-            projected @ self._feature_centers.T
+        sq_dists = (
+            proj_sq + self._center_sq_norms[None, :] - 2.0 * (projected @ self._feature_centers.T)
         )
         nearest_idx = np.argmin(sq_dists, axis=1)
         row_ids = np.arange(len(snippets))
@@ -240,7 +237,7 @@ class _SpatialGroupModel:
 
 
 @register_sorter
-class SpatialMultiChannelSorter(BaseSpikeSorter):
+class SpatialMultiChannelSorter(_Thresholds, BaseSpikeSorter):
     """基于 ProbeGeometry（无几何时按连续 4 通道）的多通道局部联合聚类分选器。"""
 
     name = "spatial_pca_gmm"
@@ -274,9 +271,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
             raise ValueError(f"不支持的 auto_threshold_mode：{auto_threshold_mode!r}")
         self._cluster_method = cluster_method
         self._n_components = int(n_components)
-        self._max_units_per_group = int(
-            max_units if max_units is not None else max_units_per_group
-        )
+        self._max_units_per_group = int(max_units if max_units is not None else max_units_per_group)
         self._min_calib_spikes = int(min_calib_spikes)
         self._spatial_radius_um = float(spatial_radius_um)
         self._max_group_size = max(1, int(max_group_size))
@@ -295,7 +290,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         self._coincidence_window_ms = float(coincidence_window_ms)
 
         self._sample_rate_hz: float = 30000.0
-        self._thresholds_uv: dict[int, float] | float = -50.0
+        self._configure_thresholds(-50.0)
         self._probe_geometry: ProbeGeometry | None = None
         self._ch_to_group: dict[int, int] = {}
         self._group_channels: dict[int, list[int]] = {}
@@ -321,7 +316,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         return max(2, int(round(2.0 * self._coincidence_window_ms * self._sample_rate_hz / 1000.0)))
 
     def _make_detector(self) -> _StreamingBlockDetector:
-        return _StreamingBlockDetector(
+        detector = _StreamingBlockDetector(
             pre_samples=self._pre_samples,
             post_samples=self._post_samples,
             refractory_samples=self._refractory_samples(),
@@ -330,6 +325,8 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
             coincidence_min_channels=self._coincidence_min_channels,
             coincidence_window_samples=self._coincidence_window_samples(),
         )
+        detector._tail_len += self._coincidence_samples
+        return detector
 
     def configure(
         self,
@@ -338,20 +335,12 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         probe_geometry: ProbeGeometry | None = None,
     ) -> None:
         self._sample_rate_hz = float(sample_rate_hz)
-        self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
-        )
+        self._configure_thresholds(thresholds_uv)
         if probe_geometry is not None:
             probe_geometry.validate()
         self._probe_geometry = probe_geometry
         self._rebuild_spatial_groups(probe_geometry)
         self._detector = self._make_detector()
-
-    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
-        if isinstance(self._thresholds_uv, float):
-            default_thr = self._thresholds_uv
-            self._thresholds_uv = defaultdict(lambda: default_thr)
-        self._thresholds_uv[channel_index] = float(threshold_uv)
 
     def _rebuild_spatial_groups(self, probe_geometry: ProbeGeometry | None) -> None:
         self._ch_to_group.clear()
@@ -423,8 +412,10 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         """检测并按空间组去重同时间戳跨通道重复触发，提取波形+空间幅值联合向量。"""
         raw_snippets, combined_samples, combined_ts_start = detector.process_block(
             block,
-            thresholds_uv=self._thresholds_uv,
+            thresholds_uv=self._effective(block.channel_indices),
         )
+        raw_snippets = detector.spatial_pending + raw_snippets
+        detector.spatial_pending = []
         if not raw_snippets:
             return {}
 
@@ -448,7 +439,12 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
                 else:
                     winners.append(min(cluster, key=lambda s: float(np.min(s.waveform_uv))))
                     cluster = [snip]
-            winners.append(min(cluster, key=lambda s: float(np.min(s.waveform_uv))))
+            if cluster[0].timestamp + self._coincidence_samples >= detector.final_before:
+                detector.spatial_pending.extend(cluster)
+            else:
+                winners.append(min(cluster, key=lambda s: float(np.min(s.waveform_uv))))
+            if not winners:
+                continue
 
             group_chs = self._group_channels[gid]
             g_len = len(group_chs)

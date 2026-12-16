@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import threading
 import time
@@ -11,6 +12,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..core.statistics import (
+    ChannelSummary,
+    SessionStatisticsEngine,
+    UnitSummary,
+    compute_event_rhythm_psd,
+    compute_voltage_psd,
+)
 from ..core.types import (
     AcquisitionMetadata,
     ChannelConfig,
@@ -133,9 +141,7 @@ def parse_channel_query_with_warnings(
         raise ValueError(f"无法识别的通道标识：{token}")
 
     if not selected:
-        raise ValueError(
-            f"所选通道全部超出当前范围 [0, {num_channels - 1}]：{', '.join(ignored)}"
-        )
+        raise ValueError(f"所选通道全部超出当前范围 [0, {num_channels - 1}]：{', '.join(ignored)}")
 
     if max_select is not None and max_select > 0:
         return selected[:max_select], ignored
@@ -440,45 +446,40 @@ class ChannelSnippetBuffer:
         default_factory=lambda: deque(maxlen=MAX_DETAIL_SNIPPETS)
     )
     observed_units: set[int] = field(default_factory=set)
+    _counts: dict[int, int] = field(default_factory=lambda: defaultdict(int))
     version: int = 0
 
     def append(self, snippet: SpikeSnippet) -> None:
+        if len(self.detail_snippets) == self.detail_snippets.maxlen:
+            old = self.detail_snippets[0].unit_id
+            if old > 0:
+                self._counts[old] -= 1
+                if not self._counts[old]:
+                    self._counts.pop(old)
+                    self.observed_units.discard(old)
         self.grid_snippets.append(snippet)
         self.detail_snippets.append(snippet)
         if snippet.unit_id > 0:
+            self._counts[snippet.unit_id] += 1
             self.observed_units.add(snippet.unit_id)
         self.version += 1
 
     def clear_sorting_labels(self) -> None:
-        """切换算法或重置分选时清空单元标注，只保留原始片段（unit_id=0）。"""
-        self.grid_snippets = deque(
-            (
-                SpikeSnippet(
-                    timestamp=s.timestamp,
-                    channel_index=s.channel_index,
-                    waveform_uv=s.waveform_uv,
-                    unit_id=0,
-                    feature_coords=None,
-                )
-                for s in self.grid_snippets
-            ),
-            maxlen=MAX_WAVEFORMS_PER_CHANNEL,
-        )
-        self.detail_snippets = deque(
-            (
-                SpikeSnippet(
-                    timestamp=s.timestamp,
-                    channel_index=s.channel_index,
-                    waveform_uv=s.waveform_uv,
-                    unit_id=0,
-                    feature_coords=None,
-                )
-                for s in self.detail_snippets
-            ),
-            maxlen=MAX_DETAIL_SNIPPETS,
-        )
+        """Discard the old segment without relabeling its events as U0."""
+        self.grid_snippets.clear()
+        self.detail_snippets.clear()
         self.observed_units.clear()
+        self._counts.clear()
         self.version += 1
+
+
+@dataclass(frozen=True)
+class PopulationDensity:
+    """Raster pixels, independent rate bins and optional local row labels."""
+
+    image: np.ndarray
+    counts: np.ndarray
+    labels: list[str] | None = None
 
 
 class UIStateStore:
@@ -516,12 +517,22 @@ class UIStateStore:
             total_channels=num_channels,
         )
 
-    def set_metadata(self, metadata: AcquisitionMetadata) -> None:
+        self._engine = SessionStatisticsEngine(sample_rate_hz, self._channels, 0)
+        self._statistics_cache = None
+        self._spectra = {}
+        self._source_events = deque(maxlen=MAX_RASTER_EVENTS)
+        self._population = {True: deque(), False: deque()}
+
+    def set_metadata(self, metadata: AcquisitionMetadata, impedances: dict | None = None) -> None:
+        """Begin an independent recording session."""
         with self._lock:
+            self.clear_data()
+            self._channel_thresholds.clear()
+            self._trace_maxlen = round(metadata.sample_rate_hz * 2)
             self._num_channels = metadata.num_channels
             self._sample_rate_hz = metadata.sample_rate_hz
             if metadata.channels:
-                self._channels = list(metadata.channels)
+                self._channels = copy.deepcopy(metadata.channels)
             else:
                 self._channels = [
                     ChannelConfig(
@@ -536,10 +547,23 @@ class UIStateStore:
             else:
                 self._rate_tracker.clear()
             self._status.total_channels = metadata.num_channels
+            self._engine = SessionStatisticsEngine(
+                self._sample_rate_hz,
+                self._channels,
+                self._engine.session_id + 1,
+                impedances=impedances,
+                algorithm=self._status.sorter_name,
+            )
+            self._status.suppressed_artifact_count = 0
 
     def clear_data(self) -> None:
         """清空已累积的 Spike/模板/发放率/连续波形，保留连接、通道和运行状态。"""
         with self._lock:
+            self._statistics_cache = None
+            self._spectra.clear()
+            self._source_events.clear()
+            for batches in self._population.values():
+                batches.clear()
             self._channel_buffers.clear()
             self._templates_by_channel.clear()
             self._template_version += 1
@@ -579,13 +603,15 @@ class UIStateStore:
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
         with self._lock:
+            self._statistics_cache = None
+            self._engine.current.thresholds[int(channel_index)] = float(threshold_uv)
             self._channel_thresholds[int(channel_index)] = float(threshold_uv)
 
     def set_channel_thresholds(self, thresholds: dict[int, float]) -> None:
         with self._lock:
-            self._channel_thresholds.update(
-                {int(ch): float(thr) for ch, thr in thresholds.items()}
-            )
+            self._statistics_cache = None
+            self._engine.current.thresholds.update(thresholds)
+            self._channel_thresholds.update({int(ch): float(thr) for ch, thr in thresholds.items()})
 
     def get_channel_threshold(self, channel_index: int, fallback: float = -50.0) -> float:
         with self._lock:
@@ -595,6 +621,8 @@ class UIStateStore:
         with self._lock:
             self._active_channels = [int(ch) for ch in channel_indices]
             self._status.active_channel_count = len(self._active_channels)
+            self._statistics_cache = None
+            self._engine.set_coverage(self._active_channels, self._active_channels)
             # 只保留仍在激活列表内的连续波形，避免已移除通道的采样长期占用内存。
             keep = set(self._active_channels)
             for ch in [c for c in self._trace_chunks if c not in keep]:
@@ -602,10 +630,18 @@ class UIStateStore:
                 self._trace_totals.pop(ch, None)
                 self._trace_version += 1
 
-    def record_spike_events(
-        self, events: Sequence[SpikeEvent], now_s: float | None = None
-    ) -> None:
+    def record_spike_events(self, events: Sequence[SpikeEvent], now_s: float | None = None) -> None:
         with self._lock:
+            if events:
+                self._raster_version += 1
+            self._engine.record_events(events)
+            if events:
+                self._append_population(
+                    False, [(e.timestamp, e.channel_index, e.spike_id) for e in events]
+                )
+            self._source_events.extend(
+                (ev.timestamp, ev.channel_index, ev.spike_id) for ev in events
+            )
             self._rate_tracker.add_events(events, now_s=now_s)
             for ev in events:
                 if ev.timestamp > self._latest_timestamp:
@@ -615,6 +651,10 @@ class UIStateStore:
         if not snippets:
             return
         with self._lock:
+            self._engine.record_snippets(snippets)
+            self._append_population(
+                True, [(s.timestamp, s.channel_index, s.unit_id) for s in snippets]
+            )
             for snip in snippets:
                 buf = self._channel_buffers.get(snip.channel_index)
                 if buf is None:
@@ -636,25 +676,36 @@ class UIStateStore:
             self._templates_by_channel = dict(grouped)
             self._template_version += 1
             self._raster_version += 1
-            for ch_idx in grouped:
+            for ch_idx in self._channel_buffers:
                 buf = self._channel_buffers.get(ch_idx)
                 if buf is not None:
+                    buf.observed_units.intersection_update(t.unit_id for t in grouped[ch_idx])
                     buf.version += 1
             self._status.is_calibrated = is_calibrated
             self._status.calibrated_channel_count = len(grouped)
             self._status.total_unit_count = sum(len(v) for v in grouped.values())
 
-    def clear_sorting_state(self) -> None:
+    def clear_sorting_state(self, algorithm: str | None = None) -> None:
+        """Increment the algorithm segment and retire its display labels."""
         with self._lock:
+            self._engine.new_epoch(algorithm or self._status.sorter_name)
+            self._rate_tracker.clear()
+            self._latest_timestamp = 0
+            self._trace_chunks.clear()
+            self._trace_totals.clear()
+            self._trace_version += 1
+            self._status.suppressed_artifact_count = 0
+            self._statistics_cache = None
+            self._spectra.clear()
+            self._source_events.clear()
+            for batches in self._population.values():
+                batches.clear()
             self._templates_by_channel.clear()
             self._template_version += 1
             self._raster_version += 1
             for buf in self._channel_buffers.values():
                 buf.clear_sorting_labels()
-            self._raster_events = deque(
-                ((ts, ch, 0) for ts, ch, _ in self._raster_events),
-                maxlen=MAX_RASTER_EVENTS,
-            )
+            self._raster_events.clear()
             self._status.is_calibrated = False
             self._status.calibrated_channel_count = 0
             self._status.total_unit_count = 0
@@ -680,13 +731,22 @@ class UIStateStore:
         with self._lock:
             return self._raster_version
 
-    def record_trace_blocks(self, blocks: Sequence[WaveformBlock]) -> None:
+    def record_trace_blocks(
+        self, blocks: Sequence[WaveformBlock], health: Sequence[dict] | None = None
+    ) -> None:
         """按通道累积连续高通波形（每通道保留最近 ``_trace_maxlen`` 个采样）。"""
         if not blocks:
             return
         with self._lock:
             appended = False
-            for block in blocks:
+            self._statistics_cache = None
+            self._spectra.clear()
+            for i, block in enumerate(blocks):
+                spans = self._engine.current.spans
+                if not spans or spans[-1][1] != block.timestamp_start:
+                    self._trace_chunks.clear()
+                    self._trace_totals.clear()
+                self._engine.record_block(block, health[i] if health else None)
                 for row_idx, ch_raw in enumerate(block.channel_indices.tolist()):
                     ch = int(ch_raw)
                     row = block.samples_uv[row_idx].astype(np.float32, copy=True)
@@ -711,9 +771,7 @@ class UIStateStore:
         with self._lock:
             ch = int(channel_index)
             ch_name = (
-                self._channels[ch].native_name
-                if 0 <= ch < len(self._channels)
-                else f"Ch-{ch:03d}"
+                self._channels[ch].native_name if 0 <= ch < len(self._channels) else f"Ch-{ch:03d}"
             )
             sr = max(1.0, self._sample_rate_hz)
             chunks = self._trace_chunks.get(ch)
@@ -787,6 +845,9 @@ class UIStateStore:
     def set_suppressed_artifact_count(self, count: int) -> None:
         with self._lock:
             self._status.suppressed_artifact_count = max(0, int(count))
+            if self._engine.current.suppressed != count:
+                self._statistics_cache = None
+            self._engine.current.suppressed = max(0, int(count))
 
     def get_channel_name(self, channel_index: int) -> str:
         with self._lock:
@@ -812,11 +873,20 @@ class UIStateStore:
 
     def get_firing_rates(self, now_s: float | None = None) -> np.ndarray:
         with self._lock:
-            return self._rate_tracker.get_rates_hz(now_s=now_s)
+            if self._source_events:
+                return self._rate_tracker.get_rates_hz(now_s=now_s)
+            # 回放倍速和停顿不影响样点时间，分母按各道本段有效采样时长计算。
+            epoch = self._engine.current
+            rates = np.zeros(self._num_channels, np.float32)
+            for ch, n in epoch.local_counts.items():
+                samples = sum(b - a for a, b in epoch.coverage.get(ch, ()))
+                if samples:
+                    rates[ch] = n * self._sample_rate_hz / samples
+            return rates
 
     def get_templates_map(self) -> dict[int, list[UnitTemplate]]:
         with self._lock:
-            return {ch: list(tpls) for ch, tpls in self._templates_by_channel.items()}
+            return copy.deepcopy(self._templates_by_channel)
 
     def get_observed_units_map(self) -> dict[int, set[int]]:
         with self._lock:
@@ -875,7 +945,7 @@ class UIStateStore:
                 if 0 <= channel_index < len(self._channels)
                 else f"Ch-{channel_index:03d}"
             )
-            rates = self._rate_tracker.get_rates_hz()
+            rates = self.get_firing_rates()
             rate_hz = float(rates[channel_index]) if 0 <= channel_index < rates.size else 0.0
             templates = list(self._templates_by_channel.get(channel_index, []))
             buf = self._channel_buffers.get(channel_index)
@@ -1012,3 +1082,235 @@ class UIStateStore:
                 suppressed_artifact_count=s.suppressed_artifact_count,
                 last_error=s.last_error,
             )
+
+    @property
+    def session_id(self) -> int:
+        """Current source generation."""
+        with self._lock:
+            return self._engine.session_id
+
+    @property
+    def epoch_id(self) -> int:
+        """Current algorithm generation."""
+        with self._lock:
+            return self._engine.current.epoch_id
+
+    def statistics_copy(self) -> SessionStatisticsEngine:
+        """Capture one coherent export version before running expensive calculations."""
+        with self._lock:
+            # 事件为不可变元组，锁内只复制列表，避免逐项深拷贝阻塞采集。
+            memo = {id(e.events): e.events.copy() for e in self._engine.epochs}
+            # 已发布的波形块不再写入，快照独立持有块引用。
+            for epoch in self._engine.epochs:
+                memo[id(epoch.traces)] = epoch.traces.copy()
+            return copy.deepcopy(self._engine, memo)
+
+    def _statistics_key(self) -> tuple:
+        return self.session_id, self.epoch_id, self._trace_version, self._raster_version
+
+    def get_statistics_snapshot(self, max_age_s: float = 0.5) -> dict:
+        """Share one read-only sample-clock snapshot between dashboard consumers."""
+        with self._lock:
+            key = self._statistics_key()
+            cached = self._statistics_cache
+            if cached and cached[0] == key and time.monotonic() - cached[1] < max_age_s:
+                return cached[2]
+            engine = self.statistics_copy()
+        data = engine.snapshot()
+        # 同一单元每个完整 2 ms 窗最多记一次，分母与通道统计共用。
+        start = data["summary"]["start_sample"]
+        fs = engine.fs
+        windows = defaultdict(set)
+        for kind, t, ch, uid in data["events"]:
+            if kind == "local" and uid > 0:
+                windows[ch, uid].add((t - start) * 500 // fs)
+        occupancy = {}
+        for unit_key, bins in windows.items():
+            ch = unit_key[0]
+            total = data["channels"][ch].valid_windows
+            if not total:
+                continue
+            indices = np.array(sorted(bins))
+            count = 0
+            for a, b in data["coverage"].get(ch, []):
+                first = ((a - start) * 500 + fs - 1) // fs
+                last = (b - start) * 500 // fs
+                if first < last:
+                    count += np.searchsorted(indices, last) - np.searchsorted(indices, first)
+            occupancy[unit_key] = count / total
+        data["unit_occupancy"] = occupancy
+        data["history"] = [
+            p for i in range(len(engine.epochs) - 1) for p in engine.rate_trend(i)
+        ] + data["trend"]
+        with self._lock:
+            if key == self._statistics_key():
+                self._statistics_cache = key, time.monotonic(), data
+        return data
+
+    def clear_display(self) -> None:
+        """Drop display buffers without touching models, thresholds or exposure."""
+        with self._lock:
+            self._trace_chunks.clear()
+            self._trace_totals.clear()
+            self._trace_version += 1
+            self._channel_buffers.clear()
+            self._template_version += 1
+            self._raster_version += 1
+
+    def recent_peaks(self, ch: int) -> tuple[np.ndarray, np.ndarray]:
+        """Locate recent troughs using full-resolution snippets."""
+        with self._lock:
+            buf = self._channel_buffers.get(ch)
+            snippets = list(buf.grid_snippets)[-50:] if buf else []
+            fs = self._sample_rate_hz
+        return (
+            np.array([s.timestamp / fs for s in snippets]),
+            np.array([s.waveform_uv.min() for s in snippets]),
+        )
+
+    def display_clock(self) -> tuple[int, int, int]:
+        """Return trace and raster revisions and exclusive end sample."""
+        with self._lock:
+            spans = self._engine.current.spans
+            return self._trace_version, self._raster_version, spans[-1][1] if spans else 0
+
+    def _append_population(self, local: bool, rows: list) -> None:
+        batches = self._population[local]
+        arr = np.asarray(rows, np.int64)
+        newest = int(arr[:, 0].max())
+        batches.append((newest, arr))
+        while batches and batches[0][0] < newest - 30 * self._sample_rate_hz:
+            batches.popleft()
+
+    def population_events(self, local: bool, seconds: int, pixels: int = 0) -> tuple:
+        """Read the full requested window, including silent samples and delayed events."""
+        with self._lock:
+            epoch = self._engine.current
+            fs = self._sample_rate_hz
+            end = self.display_clock()[2]
+            start = max(epoch.spans[0][0] if epoch.spans else 0, end - round(fs * seconds))
+            batches = [arr for last, arr in self._population[local] if last >= start]
+            active = set(self._active_channels)
+            gaps = self.get_gap_intervals()
+            count = self._num_channels
+        bounds = start / fs, end / fs, count, [(a / fs, b / fs) for a, b in gaps if b >= start]
+        if not local and pixels > 0 and end > start and sum(map(len, batches)) > 12000:
+            height = min(count, 360)
+            bins = max(1, round((end - start) / fs / 0.05))
+            image = np.zeros((height, pixels), np.int32)
+            counts = np.zeros(bins, np.int64)
+            # 限制临时数组大小，直接累计像素和发放率，避免复制整窗三列浮点数。
+            for i in range(0, len(batches), 64):
+                chunk = np.concatenate(batches[i : i + 64])
+                ticks = chunk[:, 0] - start
+                keep = (ticks >= 0) & (ticks < end - start)
+                ticks = ticks[keep]
+                rows = chunk[keep, 1] * height // count
+                cols = ticks * pixels // (end - start)
+                np.add.at(image, (rows, cols), 1)
+                counts += np.bincount(ticks * bins // (end - start), minlength=bins)
+            return PopulationDensity(image, counts), *bounds
+        rows = np.concatenate(batches, dtype=float) if batches else np.empty((0, 3))
+        keep = (rows[:, 0] >= start) & (rows[:, 0] < end)
+        if local:
+            keep &= np.isin(rows[:, 1], list(active))
+        if not keep.all():
+            rows = rows[keep]
+        rows[:, 0] /= fs
+        return rows, *bounds
+
+    def get_global_kpis(self) -> dict:
+        """Return current epoch totals and denominators."""
+        return self.get_statistics_snapshot()["summary"]
+
+    def get_channel_summaries(self) -> list[ChannelSummary]:
+        """Return per-channel exposure and quality."""
+        return self.get_statistics_snapshot()["channels"]
+
+    def get_unit_summaries(self) -> list[UnitSummary]:
+        """Return unit metrics for the current segment."""
+        return self.get_statistics_snapshot()["units"]
+
+    def get_channel_health(self) -> dict:
+        """Return impedance and signal quality measurements."""
+        with self._lock:
+            return dict(self._engine.current.health)
+
+    def get_gap_intervals(self) -> list[tuple[int, int]]:
+        """Return half-open missing sample intervals."""
+        with self._lock:
+            spans = self._engine.current.spans
+            return [(a[1], b[0]) for a, b in zip(spans, spans[1:])]
+
+    def get_epoch_history(self) -> list[dict]:
+        """Return one summary per algorithm segment."""
+        engine = self.statistics_copy()
+        return [engine.snapshot(i)["summary"] for i in range(len(engine.epochs))]
+
+    def get_rate_trend(self) -> list[dict]:
+        """Return sample-clock rates and gap flags."""
+        engine = self.statistics_copy()
+        return [point for i in range(len(engine.epochs)) for point in engine.rate_trend(i)]
+
+    def get_source_raster(self) -> list[tuple[int, int, int]]:
+        """Return recent full-array events independent of waveform subscription."""
+        with self._lock:
+            return list(self._source_events)
+
+    def get_spectra(self, channel_index: int | None = None) -> dict:
+        """Return voltage and event spectra for one channel or the observed array."""
+        with self._lock:
+            if channel_index in self._spectra:
+                return copy.deepcopy(self._spectra[channel_index])
+            version = self._trace_version, self.session_id, self.epoch_id
+            fs = self._sample_rate_hz
+            traces = self._engine.traces()
+            e = self._engine.current
+            end = e.spans[-1][1] if e.spans else 0
+            events = []
+            start = max(end - 2 * fs, e.spans[-1][0] if e.spans else 0)
+            for kind, t, ch, _ in reversed(e.events):
+                if t < start:
+                    if t < start - fs:
+                        break
+                    continue
+                if kind == "local" and channel_index in (None, ch):
+                    events.append(t)
+        x = (
+            np.stack(list(traces.values()))
+            if traces and channel_index is None
+            else traces.get(channel_index, np.empty(0))
+        )
+        result = {
+            "voltage": compute_voltage_psd(x, fs),
+            "rhythm": compute_event_rhythm_psd(events, fs),
+            "ready": len(events) >= 2 and end - start >= fs,
+            "detected": [],
+        }
+        if channel_index is None and x.size and x.shape[-1] >= fs:
+            from ..sorting.preprocessing import HarmonicNotchFilter
+
+            result["detected"] = HarmonicNotchFilter(fs).detect(x)
+        with self._lock:
+            if version == (self._trace_version, self.session_id, self.epoch_id):
+                self._spectra[channel_index] = copy.deepcopy(result)
+        return result
+
+    def get_session_kpis(self) -> dict:
+        """Return totals for every segment in the active session."""
+        return self.statistics_copy().session_summary()
+
+    def get_unit_histogram(self) -> dict[int, int]:
+        """Count observed channels by number of assigned groups."""
+        return self.get_statistics_snapshot()["histogram"]
+
+    def set_visible_channels(self, channels: Sequence[int]) -> None:
+        """Set the view independently of the input subscription."""
+        with self._lock:
+            self._statistics_cache = None
+            self._engine.current.visible = set(channels)
+
+    def get_channel_impedances(self) -> dict[int, tuple[float, float]]:
+        """Return recorded impedances, including unsubscribed channels."""
+        with self._lock:
+            return dict(self._engine.impedances)

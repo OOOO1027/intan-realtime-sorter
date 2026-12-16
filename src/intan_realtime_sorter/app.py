@@ -16,6 +16,7 @@ def _ensure_utf8_streams() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Launch the requested source and GUI configuration."""
     _ensure_utf8_streams()
     parser = argparse.ArgumentParser(
         prog="intan-realtime-sorter",
@@ -25,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
         "--channels",
         type=int,
         default=32,
-        help="界面网格通道数（16 或 32，默认 32）",
+        help="界面网格通道数（16、32 或 64，默认 32）",
     )
     parser.add_argument(
         "--sorter",
@@ -58,6 +59,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="兼容旧参数；现在默认就不自动连接",
     )
+    parser.add_argument("--mock", action="store_true")
+    parser.add_argument("--rhx-host", default="127.0.0.1")
+    parser.add_argument("--demo-channels", type=int, choices=(32, 64, 128, 1024))
+    parser.add_argument(
+        "--demo-scenario",
+        choices=("standard_2unit", "harmonic_50hz", "stim_artifact_and_bad_ch", "pure_noise"),
+    )
+    parser.add_argument("--replay", metavar="PATH")
     args = parser.parse_args(argv)
 
     if args.list_sorters:
@@ -74,19 +83,23 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from .ui.main_window import launch_gui
     except ImportError as exc:
-        print(
-            f"缺少图形界面依赖（{exc}）。请运行 `uv sync --extra ui` "
-            "安装 PySide6 与 pyqtgraph。"
-        )
+        print(f"缺少图形界面依赖（{exc}）。请运行 `uv sync --extra ui` 安装 PySide6 与 pyqtgraph。")
         return 1
 
-    grid_size = 32 if args.channels >= 32 else 16
+    demo = args.demo_channels or args.demo_scenario or args.mock
+    source = "replay" if args.replay else "demo" if demo else "rhx"
+    start = args.auto_start or (source != "rhx" and not args.no_auto_connect)
+    grid_size = 64 if args.channels >= 64 else 32 if args.channels >= 32 else 16
     return launch_gui(
-        default_source="rhx",
+        default_source=source,
+        demo_channels=args.demo_channels or 64,
+        demo_scenario=args.demo_scenario or "standard_2unit",
+        replay=args.replay or "",
+        rhx_host=args.rhx_host,
         default_sorter=args.sorter,
         default_grid_size=grid_size,
-        auto_connect=args.auto_connect or args.auto_start,
-        auto_start=args.auto_start,
+        auto_connect=args.auto_connect or start,
+        auto_start=start,
         max_clusters=args.max_clusters,
     )
 

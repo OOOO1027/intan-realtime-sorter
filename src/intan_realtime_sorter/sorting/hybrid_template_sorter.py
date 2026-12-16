@@ -13,6 +13,7 @@ from .base import BaseSpikeSorter
 from .online_sorter import (
     _select_gmm_labels,
     _StreamingBlockDetector,
+    _Thresholds,
     compute_isi_violation_rate,
     estimate_noise_std_uv,
 )
@@ -134,9 +135,7 @@ class _ChannelTemplateMatcher:
             l2_dists = np.linalg.norm(cluster_wfs - mean_wf, axis=1)
             med_d = float(np.median(l2_dists))
             mad_d = float(1.4826 * np.median(np.abs(l2_dists - med_d)))
-            scale_floor = max(
-                self.min_rejection_distance, 0.25 * float(np.linalg.norm(mean_wf))
-            )
+            scale_floor = max(self.min_rejection_distance, 0.25 * float(np.linalg.norm(mean_wf)))
             max_dist = max(med_d + self.rejection_sigma * max(mad_d, 1e-3), scale_floor)
 
             # 在主峰核心窗内计算类内余弦下限，避免低信噪比条件下全窗背景噪声导致误拒识
@@ -208,9 +207,7 @@ class _ChannelTemplateMatcher:
 
         core_start, core_end = _compute_core_window(mean_wfs, self.sample_rate_hz)
         core_wfs = mean_wfs[:, core_start:core_end]
-        core_norms = np.maximum(
-            np.linalg.norm(core_wfs, axis=1, keepdims=True), np.float32(1e-6)
-        )
+        core_norms = np.maximum(np.linalg.norm(core_wfs, axis=1, keepdims=True), np.float32(1e-6))
 
         enriched: list[UnitTemplate] = []
         max_dists: list[float] = []
@@ -279,13 +276,9 @@ class _ChannelTemplateMatcher:
 
         # 全窗 L2 平方距离（零 3D 分配 BLAS 矩阵乘法）+ 主峰核心窗余弦相似度双门限匹配
         wf_sq = np.sum(waveforms * waveforms, axis=1, keepdims=True)
-        sq_dists = wf_sq + self._mean_sq_norms[None, :] - 2.0 * (
-            waveforms @ self._mean_waveforms.T
-        )
+        sq_dists = wf_sq + self._mean_sq_norms[None, :] - 2.0 * (waveforms @ self._mean_waveforms.T)
         core_wfs = waveforms[:, self._core_start : self._core_end]
-        core_norms = np.maximum(
-            np.linalg.norm(core_wfs, axis=1, keepdims=True), np.float32(1e-6)
-        )
+        core_norms = np.maximum(np.linalg.norm(core_wfs, axis=1, keepdims=True), np.float32(1e-6))
         cos_sims = (core_wfs / core_norms) @ self._core_norm_waveforms.T
 
         nearest_idx = np.argmin(sq_dists, axis=1)
@@ -312,7 +305,7 @@ class _ChannelTemplateMatcher:
 
 
 @register_sorter
-class HybridTemplateMatchSorter(BaseSpikeSorter):
+class HybridTemplateMatchSorter(_Thresholds, BaseSpikeSorter):
     """混合模板匹配插件：支持 SpikeInterface/外部离线建模板 + 在线向量化匹配。"""
 
     name = "spikeinterface_hybrid"
@@ -364,7 +357,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         self._coincidence_window_ms = float(coincidence_window_ms)
 
         self._sample_rate_hz: float = 30000.0
-        self._thresholds_uv: dict[int, float] | float = -50.0
+        self._configure_thresholds(-50.0)
         self._probe_geometry: ProbeGeometry | None = None
         self._matchers: dict[int, _ChannelTemplateMatcher] = {}
         self._detector = self._make_detector()
@@ -405,19 +398,11 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         probe_geometry: ProbeGeometry | None = None,
     ) -> None:
         self._sample_rate_hz = float(sample_rate_hz)
-        self._thresholds_uv = (
-            dict(thresholds_uv) if isinstance(thresholds_uv, dict) else float(thresholds_uv)
-        )
+        self._configure_thresholds(thresholds_uv)
         if probe_geometry is not None:
             probe_geometry.validate()
         self._probe_geometry = probe_geometry
         self._detector = self._make_detector()
-
-    def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
-        if isinstance(self._thresholds_uv, float):
-            default_thr = self._thresholds_uv
-            self._thresholds_uv = defaultdict(lambda: default_thr)
-        self._thresholds_uv[channel_index] = float(threshold_uv)
 
     def load_templates(self, templates: Sequence[UnitTemplate]) -> list[UnitTemplate]:
         """直接载入离线阶段（如 SpikeInterface/Kilosort/MountainSort）导出的模板。"""
@@ -485,11 +470,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
                 self.set_channel_threshold(ch_idx, thr)
 
         if self._external_calibrator is not None:
-            thr_arg: dict[int, float] | float = (
-                dict(self._thresholds_uv)
-                if isinstance(self._thresholds_uv, dict)
-                else self._thresholds_uv
-            )
+            thr_arg = self._effective(per_ch_samples)
             ext_templates = self._external_calibrator(blocks, self._sample_rate_hz, thr_arg)
             return self.load_templates(ext_templates)
 
@@ -501,7 +482,9 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
         calib_detector = self._make_detector()
         per_ch_snips: dict[int, list[SpikeSnippet]] = defaultdict(list)
         for block in blocks:
-            snips, _, _ = calib_detector.process_block(block, thresholds_uv=self._thresholds_uv)
+            snips, _, _ = calib_detector.process_block(
+                block, thresholds_uv=self._effective(block.channel_indices)
+            )
             for snip in snips:
                 per_ch_snips[snip.channel_index].append(snip)
 
@@ -533,7 +516,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
 
     def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
         raw_snippets, _, _ = self._detector.process_block(
-            block, thresholds_uv=self._thresholds_uv
+            block, thresholds_uv=self._effective(block.channel_indices)
         )
         if not raw_snippets:
             return []

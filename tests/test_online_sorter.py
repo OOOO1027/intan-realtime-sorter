@@ -673,3 +673,177 @@ def test_coincident_artifact_rejection_blocks_r08_style_stim_and_preserves_neura
     baseline.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
     base_out = baseline.process_block(blocks[60])
     assert any(s.channel_index >= 15 for s in base_out)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["online_gmm", "threshold_only", "spatial_pca_gmm", "pca_gmm_online", "spikeinterface_hybrid"],
+)
+def test_partial_threshold_preserves_default(name: str) -> None:
+    sorter = create_sorter(name)
+    sorter.configure(30000, -80.0)
+    sorter.set_channel_threshold(0, -40)
+    x = np.zeros((2, 256), np.float32)
+    x[:, 40] = -60
+    assert [
+        s.channel_index
+        for s in sorter.process_block(WaveformBlock(0, 30000, np.arange(2, dtype=np.int32), x))
+    ] == [0]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["online_gmm", "online_kmeans", "online_bayes", "spatial_pca_gmm", "online_gmm_multichannel"],
+)
+def test_split_artifact_rejection(name: str) -> None:
+    sorter = create_sorter(name)
+    sorter.configure(30000)
+    sorter.set_coincident_artifact_rejection(True)
+    x = np.zeros((16, 256), np.float32)
+    x[:8, 75] = -100
+    x[8:, 76] = -100
+    for t in (0, 128):
+        assert not sorter.process_block(
+            WaveformBlock(t, 30000, np.arange(16, dtype=np.int32), x[:, t : t + 128])
+        )
+    assert sorter.suppressed_artifact_count == 16
+
+
+@pytest.mark.parametrize("name", ["spatial_pca_gmm", "online_gmm_multichannel"])
+def test_spatial_split_keeps_deepest(name: str) -> None:
+    for pos in range(65, 90):
+        sorter = create_sorter(name)
+        sorter.configure(30000)
+        x = np.zeros((2, 256), np.float32)
+        x[0, pos] = -80
+        x[1, pos + 1] = -110
+        hits = []
+        for t in (0, 128):
+            hits.extend(
+                sorter.process_block(
+                    WaveformBlock(t, 30000, np.arange(2, dtype=np.int32), x[:, t : t + 128])
+                )
+            )
+        assert [(s.channel_index, s.timestamp) for s in hits] == [(1, pos + 1)]
+
+
+def test_rolling_two_templates_and_bayes_rejection() -> None:
+    from intan_realtime_sorter.sorting.online_models import _RollingModel
+
+    for method in ("bayes", "gmm"):
+        model = _RollingModel(method, 8)
+        for seed in range(4):
+            snips, _ = _make_labeled_snippets(96, seed)
+            for i, s in enumerate(snips):
+                model.add(np.roll(s.waveform_uv, (i // 2) % 2))
+            assert model.fit()
+            assert set(model._comp_uid.values()) == {1, 2}
+            assert model.predict(snips[0].waveform_uv * 20)[0] == 0
+            for s in snips[:20]:
+                uid, p = model.predict(s.waveform_uv)
+                proba = model._model.predict_proba(p[None])[0]
+                assert uid == (
+                    model._comp_uid.get(int(proba.argmax()), 0) if proba.max() >= 0.55 else 0
+                )
+
+
+def test_online_mean_and_fair_first_fits() -> None:
+    sorter = create_sorter("online_gmm")
+    sorter.configure(30000)
+    x = np.zeros((1024, 128), np.float32)
+    rng = np.random.default_rng(2)
+    tpl, _ = _build_synthetic_templates(rng)
+    x[:, 20:80] = tpl
+    for i in range(25):
+        sorter.process_block(
+            WaveformBlock(
+                i * 128,
+                30000,
+                np.arange(1024, dtype=np.int32),
+                x + rng.normal(size=x.shape).astype(np.float32),
+            )
+        )
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        templates = sorter.get_templates()
+        if len({t.channel_index // 256 for t in templates}) == 4:
+            break
+        time.sleep(0.01)
+    assert {t.channel_index // 256 for t in templates} == set(range(4))
+    assert all(
+        t.extra["is_online_mean"] and t.extra["n_spikes"] >= 16 and t.extra["snr"] > 3
+        for t in templates
+    )
+
+
+def test_online_gmm_stable_during_five_second_stream() -> None:
+    sorter = create_sorter("online_gmm", max_units=8)
+    sorter.configure(30000)
+    blocks = _make_synthetic_blocks(1172)
+    for i, block in enumerate(blocks):
+        sorter.process_block(block)
+        if i % 50 == 0:
+            time.sleep(0.015)
+        if i in (470, 700, 950, 1171):
+            assert {t.unit_id for t in sorter.get_templates(0)} == {1, 2}
+
+
+def test_band_limited_noise_no_false_sua() -> None:
+    from intan_realtime_sorter.io import SyntheticDemoSource
+    from intan_realtime_sorter.sorting.online_models import _RollingModel
+    from intan_realtime_sorter.sorting.quality import compute_unit_quality_metrics
+
+    src = SyntheticDemoSource(32, "pure_noise", speed=0)
+    src.connect()
+    src.start_acquisition()
+    sorter = create_sorter("online_gmm")
+    blocks = src.poll_waveform_blocks(1200)
+    x = np.hstack([b.samples_uv for b in blocks])
+    sigma = np.std(x, axis=1)
+    sorter.configure(30000, {i: -3.5 * s for i, s in enumerate(sigma)})
+    events = []
+    for block in blocks:
+        events.extend(sorter.process_block(block))
+    assert len(events) > 100
+    assert not any(s.unit_id for s in events)
+    tested = 0
+    for ch in range(16):
+        hits = [s for s in events if s.channel_index == ch]
+        if len(hits) < 20:
+            continue
+        model = _RollingModel("gmm")
+        for hit in hits:
+            model.add(hit.waveform_uv)
+        assert model.fit()
+        assert not model.templates(ch, 60)
+        m = compute_unit_quality_metrics(
+            [s.timestamp for s in hits],
+            np.stack([s.waveform_uv for s in hits]),
+            30000,
+            sigma[ch],
+            5.12,
+            trace_uv=x[ch],
+        )
+        assert m.grade_code == "NOISE"
+        tested += 1
+    assert tested >= 4
+    src.disconnect()
+
+
+def test_bayes_ambiguous_features_match_sklearn() -> None:
+    from intan_realtime_sorter.sorting.online_models import _RollingModel
+
+    rng = np.random.default_rng(9)
+    x = rng.normal(0, 5, (64, 60)).astype("f")
+    x[:, 20] -= 100
+    x[:32, 30] += 25
+    m = _RollingModel("bayes", 4)
+    for row in x:
+        m.add(row)
+    assert m.fit()
+    y = rng.normal(0, 5, (3000, 60)).astype("f")
+    y[:, 20] -= 100
+    y[:, 30] += rng.uniform(0, 25, len(y))
+    p = m._model.predict_proba((y - m._pca_mean) @ m._pca_components.T)
+    expected = [m._comp_uid.get(i, 0) if v >= 0.55 else 0 for i, v in zip(p.argmax(1), p.max(1))]
+    assert expected == [m.predict(row)[0] for row in y]
