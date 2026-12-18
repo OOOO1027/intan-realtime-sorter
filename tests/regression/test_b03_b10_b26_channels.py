@@ -113,9 +113,18 @@ def test_bad_channels_cannot_win_filters(qapp: object, choice: str) -> None:
     win = MainWindow(source_factory=lambda _: src)
     try:
         assert win.connect_source()
-        win.state.record_snippets(
-            [SpikeSnippet(20, i, np.zeros(60, np.float32), 1) for i in range(40)]
+        win.worker.set_active_channels(list(range(40)))
+        block = WaveformBlock(
+            0, 30000, np.arange(40, dtype=np.int32), np.zeros((40, 30000), np.float32)
         )
+        snippets = [
+            SpikeSnippet(20 + 300 * j, ch, np.zeros(60, np.float32), 1)
+            for ch in range(40)
+            for j in range(100 if ch < 2 else 1)
+        ]
+        win.state.commit_batch([block], snippets, [], None, {})
+        rates = win.state.get_firing_rates()
+        assert np.all(rates[:2] == 100) and np.all(rates[2:] == 1)
         if choice == "sorted":
             win._on_sorted_only_requested()
         else:
