@@ -205,6 +205,9 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
         assert "单元" in row0.header.text()
         assert len(row0._panes) >= 1
 
+        # 校准后模拟源逐块发出稀疏事件，等本段榜单有足够的覆盖道再检查 Top32。
+        assert _pump_events_until(qapp, lambda: len(win._ranking) >= 32)
+
         # 16 <-> 32 通道切换
         win.grid_size_combo.setCurrentIndex(win.grid_size_combo.findData(32))
         assert len(win.spike_panel.active_channels) == 32
