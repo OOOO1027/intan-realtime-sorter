@@ -364,6 +364,7 @@ class RHXClient(BaseDataSource):
         self._stream_errors: dict[int, str] = {}
         self._last_waveform_release = 0.0
         self._threshold_readbacks: dict[int, tuple[float, int, float | None]] = {}
+        self._threshold_unconfirmed: set[int] = set()
         self._restore_failures: list[str] = []
         self._restore_skipped: list[str] = []
         self._raw_sequence = {"波形": 0, "Spike": 0}
@@ -656,13 +657,22 @@ class RHXClient(BaseDataSource):
                 observed = self._write_verified({key: str(rounded)}, strict=False)[key]
             except (RHXProtocolError, RHXConnectionError) as exc:
                 self._threshold_readbacks[channel_index] = (float(threshold_uv), rounded, None)
+                self._threshold_unconfirmed.add(channel_index)
                 self._record_error(f"{key} 无法核对阈值：{exc}")
                 return
             actual = float(observed)
             self._threshold_readbacks[channel_index] = (float(threshold_uv), rounded, actual)
-            self._thresholds_uv[channel_index] = actual
-            if self._metadata is not None:
-                self._metadata.channels[channel_index].threshold_uv = actual
+            self._remember_threshold(channel_index, actual)
+
+    def _remember_threshold(self, channel: int, actual: float) -> None:
+        self._thresholds_uv[channel] = actual
+        if self._metadata is not None:
+            self._metadata.channels[channel].threshold_uv = actual
+        self._threshold_unconfirmed.discard(channel)
+
+    def last_threshold(self, channel: int) -> float | None:
+        """Return the latest verified value, never the metadata placeholder or a request."""
+        return self._thresholds_uv.get(channel)
 
     def poll_waveform_blocks(self, max_blocks: int = 32) -> list[WaveformBlock]:
         return [block for _, block in self.poll_clocked_waveforms(max_blocks)]
@@ -964,6 +974,22 @@ class RHXClient(BaseDataSource):
             if value is not None:
                 self._thresholds_uv[index] = value
 
+    def _read_added_thresholds(self, channels: list[int]) -> None:
+        # 在布局线程发布新 HIGH 之前核对。失败时保留旧读数，并明确标为未确认。
+        if not channels:
+            return
+        keys = [f"{self._native_names[ch]}.{_THRESHOLD_ITEM_NAME}" for ch in channels]
+        try:
+            replies = self._query_batch(keys)
+        except (RHXProtocolError, RHXConnectionError):
+            replies = [None] * len(keys)
+        for ch, raw in zip(channels, replies, strict=True):
+            self._threshold_readbacks.pop(ch, None)
+            if raw is None or not _NUMBER_RE.fullmatch(raw.strip()):
+                self._threshold_unconfirmed.add(ch)
+            else:
+                self._remember_threshold(ch, float(raw))
+
     def _discover_band_flags(self) -> dict[int, dict[str, bool]]:
         """Read the complete word layout without mutating the active one mid-query."""
         flags = {i: {} for i in range(self._num_channels)}
@@ -1048,6 +1074,11 @@ class RHXClient(BaseDataSource):
                             # 整表可能跨越一次换道，不能采用混合回复。
                             flags = self._discover_band_flags()
                             nonamp = self._read_nonamp_outputs()
+                            if not self.config.read_only:
+                                active = set(self._active_channels)
+                                self._read_added_thresholds(
+                                    [ch for ch in self._available_high(flags) if ch not in active]
+                                )
                         elif self._waveform_resync_streak >= _MAX_WAVEFORM_RESYNC_STREAK:
                             remove = "、".join(nonamp) or "除所需 HIGH 和 SPK 外的所有输出"
                             self._stream_failed(
@@ -1377,10 +1408,13 @@ class RHXClient(BaseDataSource):
                 if pending_dropped else "超过 2 秒没有新确认的波形"
             )
             error = f"{self.config.waveform_port} {reason}"
-        mismatches = [
+        unconfirmed = tuple(sorted(self._threshold_unconfirmed.copy()))
+        mismatches = [f"{self._native_names[ch]} 阈值未确认" for ch in unconfirmed]
+        mismatches.extend(
             f"{self._native_names[ch]} 阈值请求 {target}，读回 {actual}"
-            for ch, (_, target, actual) in thresholds.items() if actual != target
-        ]
+            for ch, (_, target, actual) in thresholds.items()
+            if actual is not None and actual != target
+        )
         return {
             "connection_state": connection,
             "received_clock_id": received_clock_id,
@@ -1391,6 +1425,7 @@ class RHXClient(BaseDataSource):
             "spike_channels": spike_channels,
             "spike_stream_failed": self.config.spike_port in self._stream_errors,
             "threshold_readbacks": thresholds,
+            "threshold_unconfirmed": unconfirmed,
             "restore_failures": list(self._restore_failures),
             "restore_skipped": list(self._restore_skipped),
             "waveform_raw_dropped_bytes": self._raw_dropped_bytes["波形"],
