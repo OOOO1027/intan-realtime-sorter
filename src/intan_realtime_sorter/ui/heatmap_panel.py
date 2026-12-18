@@ -119,7 +119,7 @@ class _ChannelBlockCanvas(QWidget):
         status = self.statuses.get(channel)
         mark = {"已屏蔽": "×", "未观察": "·", "无事件": "○", "已停止计算": "Ⅱ"}.get(status)
         units = self._unit_counts.get(channel, 0)
-        return mark or (f"{units} 组" if units else "")
+        return f"{mark or ''}{units} 组" if units else mark or ""
 
     def paintEvent(self, event) -> None:  # noqa: N802
         """Draw labels only when they fit, with a separate bad-channel hatch."""
@@ -452,7 +452,7 @@ class HeatmapOverviewPanel(QFrame):
 
     def _count_text(self, channel: int) -> str:
         status = self._canvas.statuses.get(channel)
-        if status in ("已屏蔽", "未观察", "已停止计算"):
+        if not self._last_unit_counts.get(channel) and status in ("已屏蔽", "未观察", "已停止计算"):
             return {"已屏蔽": "屏蔽", "未观察": "未算", "已停止计算": "停算"}[status]
         return f"{self._last_unit_counts.get(channel, 0)} 组"
 

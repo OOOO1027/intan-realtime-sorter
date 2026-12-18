@@ -34,7 +34,13 @@ class ControlQueue:
                     self._pending.pop("rolling", None)
                 self._results.pop(action, None)
                 self._pending[action] = (time.monotonic() + 0.075, command)
-                self._condition.notify()
+                self._condition.notify_all()
+
+    def wait_idle(self) -> dict[Action, str]:
+        """Wait before starting a stream, leaving the UI's receipts intact."""
+        with self._condition:
+            self._condition.wait_for(lambda: not self._pending and self._running is None)
+            return self._results.copy()
 
     def is_busy(self, action: Action) -> bool:
         """Include both coalescing and the interval spent waiting for RHX."""
@@ -52,7 +58,7 @@ class ControlQueue:
         with self._condition:
             self._stopping = True
             self._pending.clear()
-            self._condition.notify()
+            self._condition.notify_all()
         self._thread.join()
 
     def _run(self) -> None:
@@ -78,3 +84,4 @@ class ControlQueue:
                 self._running = None
                 if action not in self._pending:
                     self._results[action] = error
+                self._condition.notify_all()

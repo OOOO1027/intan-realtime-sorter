@@ -88,7 +88,7 @@ def _default_source_factory(source_key: str) -> BaseDataSource:
 def _summarize(epoch: EpochSnapshot) -> tuple[dict, dict[int, int]]:
     # 分级第一次读明细时才量噪声。只在后台算一遍，不在每帧每行扫描所有组。
     summary = epoch.summary()
-    # 行标题和 Snaps 共享联合组，选道只算主道，不能把同组仅有事件的道算进去。
+    # 同时建好联合组索引。只看已分选只数主道，不选仅有事件的邻道。
     counts = {}
     for ch, units in epoch.units_by_channel.items():
         count = sum(u.channel_index == ch for u in units)
@@ -155,11 +155,13 @@ class MainWindow(QMainWindow):
         self._rates = np.full(1024, np.nan)
         self._ranking: list[int] = []
         self._group_counts: dict[int, int] = {}
+        self._primary_counts: dict[int, int] = {}
         self._source_name = ""
         self._receipt = ""
         self._stopped_at = ""
         self.export_path: Path | None = None
         self._manual_threshold_uv = -50.0
+        self._showing_preset = False
         self._listen_mode = False
         self._op_inflight = False
         self._op_generation = 0
@@ -1040,16 +1042,19 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(text if success else f"提示 · {text}", int(duration_ms))
 
     def _sync_threshold_controls(self) -> None:
-        enabled, multiplier = self._worker.auto_threshold_settings
+        settings = self._worker.threshold_settings
+        enabled, multiplier = settings.automatic, settings.multiplier
+        self._showing_preset = self._worker.thresholds_deferred
         with QSignalBlocker(self.auto_threshold_check), QSignalBlocker(self.multiplier_combo):
             self.auto_threshold_check.setChecked(enabled)
             self.multiplier_combo.setCurrentIndex(self.multiplier_combo.findData(multiplier))
         editable = self._can_edit_thresholds()
         self.multiplier_combo.setEnabled(editable and enabled)
         self.threshold_spin.setEnabled(editable and not enabled)
-        self._manual_threshold_uv = self._worker.global_threshold_uv
+        self._manual_threshold_uv = settings.manual_uv
         self._refresh_auto_threshold_label()
-        self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
+        if not self._showing_preset:
+            self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
 
     def _receive_controls(self) -> None:
         controls = self._worker.controls
@@ -1085,6 +1090,10 @@ class MainWindow(QMainWindow):
         if not self._can_edit_thresholds():
             self._sync_threshold_controls()
             return
+        if self._worker.thresholds_deferred:
+            self._worker.set_global_threshold(value)
+            self._sync_threshold_controls()
+            return
         if controls := self._worker.controls:
             controls.submit("threshold", partial(self._worker.set_global_threshold, value))
             self._show_threshold_status("阈值等待读回")
@@ -1111,6 +1120,10 @@ class MainWindow(QMainWindow):
         self.multiplier_combo.setEnabled(checked)
         self.threshold_spin.setEnabled(not checked)
         multiplier = self.multiplier_combo.currentData()
+        if self._worker.thresholds_deferred:
+            self._worker.set_auto_threshold(checked, multiplier)
+            self._sync_threshold_controls()
+            return
         if controls := self._worker.controls:
             controls.submit(
                 "threshold", partial(self._worker.set_auto_threshold, checked, multiplier)
@@ -1127,6 +1140,11 @@ class MainWindow(QMainWindow):
         self.auto_threshold_check.setToolTip(tip)
 
     def _refresh_auto_threshold_label(self) -> None:
+        if self._worker.thresholds_deferred:
+            if not self.auto_threshold_check.isChecked():
+                self._set_threshold_display(self._manual_threshold_uv)
+            self._show_threshold_status("下次开始时生效")
+            return
         controls = self._worker.controls
         if controls and (controls.is_busy("threshold") or controls.is_busy("clear")):
             return
@@ -1196,7 +1214,7 @@ class MainWindow(QMainWindow):
         self._set_override(ch, min(-5, max(-500, value)))
 
     def _set_override(self, channel: int | None, value: float | None = None) -> None:
-        if not self._can_edit_thresholds():
+        if not self._can_override():
             return
         if controls := self._worker.controls:
             controls.submit("override", partial(self._worker.override_threshold, channel, value))
@@ -1214,13 +1232,16 @@ class MainWindow(QMainWindow):
     def _can_edit_thresholds(self) -> bool:
         controls = self._worker.controls
         return (
-            not self._op_inflight and self._worker.can_edit_thresholds
+            not self._op_inflight
             and not (controls and (controls.is_busy("override") or controls.is_busy("clear")))
         )
 
+    def _can_override(self) -> bool:
+        return self._can_edit_thresholds() and self._worker.can_override
+
     def _refresh_overrides(self) -> None:
         overrides = self._worker.threshold_overrides
-        self.overrides_btn.setEnabled(bool(overrides) and self._can_edit_thresholds())
+        self.overrides_btn.setEnabled(bool(overrides) and self._can_override())
         short = [self._state.get_channel_name(ch) for ch in sorted(overrides)]
         name = short[0] if len(short) == 1 else f"{len(short)} 道"
         self.overrides_btn.setText(f"独立 {name}" + (" · 全部跟随" if overrides else ""))
@@ -1253,7 +1274,7 @@ class MainWindow(QMainWindow):
         old = self._state.get_channel_name(active[0]) if len(active) >= self._grid_size else ""
         panel.join_btn.setToolTip(f"已满，加入后移出 {old}" if old else "加入当前观察组")
         panel.independent = ch in self._worker.threshold_overrides
-        panel.can_edit = self._can_edit_thresholds()
+        panel.can_edit = self._can_override()
         panel.refresh_from_state(
             self._state, self._rates, self._epoch, self.spike_panel.rate_source,
             self._worker.global_threshold_uv,
@@ -1356,7 +1377,7 @@ class MainWindow(QMainWindow):
     def _on_sorted_only_requested(self) -> None:
         excluded = self._state.excluded_channels()
         if self._epoch is not None:
-            sorted_channels = sorted(self._group_counts.keys() - excluded)
+            sorted_channels = sorted(self._primary_counts.keys() - excluded)
         else:
             sorted_channels = select_sorted_channels(
                 {k: v for k, v in self._state.get_templates_map().items() if k not in excluded},
@@ -1472,12 +1493,15 @@ class MainWindow(QMainWindow):
         self.max_clusters_spin.setEnabled(not status.calibrating)
         controls = self._worker.controls
         clearing = controls is not None and controls.is_busy("clear")
+        if self._showing_preset != self._worker.thresholds_deferred:
+            self._sync_threshold_controls()
+            self._refresh_overrides()
         editable = self._can_edit_thresholds()
         self.auto_threshold_check.setEnabled(editable and not status.calibrating)
         self.clear_btn.setEnabled(not clearing)
         self.multiplier_combo.setEnabled(editable and self.auto_threshold_check.isChecked())
         self.threshold_spin.setEnabled(editable and not self.auto_threshold_check.isChecked())
-        if self.overrides_btn.isEnabled() and not editable:
+        if self.overrides_btn.isEnabled() and not self._can_override():
             self.overrides_btn.setEnabled(False)
         self._show_reception(state)
 
@@ -1515,7 +1539,7 @@ class MainWindow(QMainWindow):
 
     def _show_summary(
         self, revision: int, channels: list[ChannelConfig], e: EpochSnapshot | None,
-        s: dict, counts: dict[int, int],
+        s: dict, primary_counts: dict[int, int],
     ) -> None:
         if revision != self._state.display_revision:
             return
@@ -1578,7 +1602,10 @@ class MainWindow(QMainWindow):
             for r in rows
             if r.impedance_class in ("open", "short") or r.persistent_waveform_fault
         }
-        self._group_counts = counts
+        self._primary_counts = primary_counts
+        self._group_counts = (
+            {ch: len(units) for ch, units in e.units_by_channel.items()} if e else {}
+        )
         # 有独立事件覆盖时全榜按事件口，无覆盖则整榜按本地。不给缺测填零。
         by_source = any(r.rhx_rate_hz is not None for r in rows)
         rates = np.full(len(channels), np.nan)
@@ -1599,7 +1626,7 @@ class MainWindow(QMainWindow):
         panel.update_heatmap(
             rates,
             self._state.get_active_channels(),
-            counts,
+            self._group_counts,
             excluded,
             statuses,
             bad,

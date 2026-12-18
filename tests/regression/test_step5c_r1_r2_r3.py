@@ -68,9 +68,9 @@ def test_r2_global_controls_keep_last_cut(tmp_path: Path, disconnect: bool, entr
         assert w._epoch is last
         assert w.state.get_channel_snapshot(0).raw_waveforms
         np.testing.assert_array_equal(w.state.get_channel_trace_snapshot(0).samples_uv, trace)
-        assert not any(widget.isEnabled() for widget in (
-            w.threshold_spin, w.auto_threshold_check, w.multiplier_combo, w.snaps_panel.plus_btn
-        ))
+        assert w.auto_threshold_check.isEnabled() and not w.snaps_panel.plus_btn.isEnabled()
+        assert w.threshold_spin.isEnabled() == (not w.auto_threshold_check.isChecked())
+        assert w.multiplier_combo.isEnabled() == w.auto_threshold_check.isChecked()
         assert w.worker.auto_threshold_settings == (False, 4.5)
         assert w.worker.global_threshold_uv == -50
     finally:
@@ -85,7 +85,7 @@ def _receipt(w: MainWindow, action: str) -> None:
 
 @pytest.mark.parametrize("follow_all", [False, True])
 def test_r3_restore_last_confirmed_auto(follow_all: bool) -> None:
-    """Neither the override readback nor a new noise level replaces the automatic receipt."""
+    """Use the last receipt unless the operator explicitly requests a fresh estimate."""
     with _window() as (w, server, client):
         _noise_second(w.worker, client, 0, 4)
         _receipt(w, "rolling")
@@ -104,9 +104,10 @@ def test_r3_restore_last_confirmed_auto(follow_all: bool) -> None:
             w.snaps_panel.follow_btn.click()
         _receipt(w, "override")
         assert not w.worker.threshold_overrides
-        assert server.thresholds == {0: -27, 1: -42 if follow_all else -27}
-        assert w.state.get_channel_threshold(0) == w.snaps_panel.trace_thr_line.value() == -27
-        assert all(model._thresholds_uv[0] == -27 for model in w.worker._models())
+        expected = -42 if follow_all else -27
+        assert server.thresholds == {0: expected, 1: expected}
+        assert w.state.get_channel_threshold(0) == w.snaps_panel.trace_thr_line.value() == expected
+        assert all(model._thresholds_uv[0] == expected for model in w.worker._models())
 
 
 def test_r3_restore_before_auto_receipt_is_unconfirmed() -> None:
