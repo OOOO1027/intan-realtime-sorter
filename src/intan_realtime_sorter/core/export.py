@@ -97,7 +97,7 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
                         *prefix,
                         report.channel_names[ch],
                         *row[:-1],
-                        json.dumps(row.threshold_history),
+                        json.dumps(tuple(row.threshold_history)),
                         json.dumps(coverage.get(ch, ())),
                     )
                 )

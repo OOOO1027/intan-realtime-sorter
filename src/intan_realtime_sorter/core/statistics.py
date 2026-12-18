@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import chain, combinations
 from math import ceil
@@ -58,6 +58,32 @@ class UnitSummary(NamedTuple):
     waveform_count: int
 
 
+@dataclass(frozen=True, eq=False)
+class _ThresholdCut(Sequence[tuple[int, float]]):
+    """Read only the prefix that existed when this append-only log was captured."""
+
+    _history: list[tuple[int, float]]
+    _length: int
+
+    def __len__(self) -> int:
+        return self._length
+
+    @overload
+    def __getitem__(self, index: int) -> tuple[int, float]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[tuple[int, float], ...]: ...
+
+    def __getitem__(self, index: int | slice) -> tuple[int, float] | tuple[tuple[int, float], ...]:
+        prefix = range(self._length)
+        if isinstance(index, slice):
+            return tuple(self._history[i] for i in prefix[index])
+        return self._history[prefix[index]]
+
+    def __eq__(self, other: object) -> bool:
+        return tuple(self) == other
+
+
 class ChannelSummary(NamedTuple):
     """Historical channel measurements, with explicit coverage and recency."""
 
@@ -84,7 +110,7 @@ class ChannelSummary(NamedTuple):
     rhx_rate_hz: float | None
     rhx_status: str
     good: bool
-    threshold_history: tuple[tuple[int, float], ...]
+    threshold_history: Sequence[tuple[int, float]]
 
 
 @dataclass(frozen=True)
@@ -263,6 +289,15 @@ class _Trace:
         while self.chunks[0][0] <= discard_before:
             self.chunks.popleft()
 
+    def capture(self) -> _Trace:
+        """Freeze the bounded measurement window and its applicable thresholds."""
+        # 入队时已复制电压，之后只增删整块。旧切片保留引用即可，不再拷贝样点。
+        end, row = self.chunks[0]
+        first = len(self.history) - 1
+        while first > 0 and self.history[first][0] > end - len(row):
+            first -= 1
+        return replace(self, chunks=self.chunks.copy(), history=self.history[first:])
+
     def measure(self, fs: float) -> tuple[float, float | None, float | None]:
         """Return recent noise, recent polarity and full-epoch polarity."""
         x = np.concatenate([row for _, row in self.chunks])[-round(2 * fs) :]
@@ -296,13 +331,26 @@ class _Evidence(NamedTuple):
     tally: PeakTally
 
 
+@dataclass(frozen=True)
+class _Measurements:
+    """Share one quality calculation across both groupings at the same sample cut."""
+
+    traces: dict[int, _Trace]
+    fs: float
+
+    @cached_property
+    def values(self) -> dict[int, tuple[float, float | None, float | None]]:
+        """Compute waveform quality only when a reader requests individual unit rows."""
+        return {ch: trace.measure(self.fs) for ch, trace in self.traces.items()}
+
+
 @dataclass(frozen=True, eq=False)
 class _UnitRows(Sequence[UnitSummary]):
     """Detached group evidence. Only a reader of individual rows needs all grades."""
 
     facts: dict[tuple[int, int], _Evidence]
     coverage: dict[tuple[int, ...], tuple[int, int]]
-    measurements: dict[int, tuple[float, float | None, float | None]]
+    measurements: _Measurements
     thresholds: dict[int, float]
     bad: set[int]
     fs: float
@@ -315,7 +363,7 @@ class _UnitRows(Sequence[UnitSummary]):
         rows = []
         for (_, uid), fact in sorted(self.facts.items()):
             ch, members, n, waveforms, ptp, tally = fact
-            sigma, recent, symmetry = self.measurements.get(ch, (None, None, None))
+            sigma, recent, symmetry = self.measurements.values.get(ch, (None, None, None))
             snr = ptp / (2 * sigma) if sigma and sigma > 0 else None
             t = tally.result(self.fs, *self.coverage[members])
             grade, reason = grade_unit(
@@ -840,7 +888,8 @@ class SessionStatisticsEngine:
                     e.rhx[ch] * self.fs / event_samples if event_samples else None,
                     event_status,
                     kind == "normal" and ch not in e.persistent_faults,
-                    tuple(e.traces[ch].history) if ch in e.traces else (),
+                    _ThresholdCut(trace.history, len(trace.history))
+                    if (trace := e.traces.get(ch)) is not None else (),
                 )
             )
         return tuple(result)
@@ -853,9 +902,11 @@ class SessionStatisticsEngine:
         e.single.refresh(ahead)
         coverage = {(ch,): (v.samples, v.valid) for ch, v in e.coverage.items()}
         coverage.update({ids: (v.samples, v.valid) for ids, v in e.unions.items()})
-        measurements = {}
-        if e.main.facts or e.single.facts:
-            measurements = {ch: trace.measure(self.fs) for ch, trace in e.traces.items()}
+        # 封存会立即生成全部单元行，实时读数只需固定当前窗口，耗时的分级在锁外读行时算。
+        traces = e.traces
+        if not sealed and (e.main.facts or e.single.facts):
+            traces = {ch: trace.capture() for ch, trace in e.traces.items()}
+        measurements = _Measurements(traces, self.fs)
         thresholds = {ch: trace.history[-1][1] for ch, trace in e.traces.items()}
         bad = {ch for ch, kind in self.classes.items() if kind in ("short", "open")}
 
