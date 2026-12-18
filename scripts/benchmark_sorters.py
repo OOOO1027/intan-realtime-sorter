@@ -7,8 +7,8 @@ import time
 
 import numpy as np
 
+from devtools.mock_source import _build_synthetic_templates
 from intan_realtime_sorter.core.types import ProbeGeometry, WaveformBlock
-from intan_realtime_sorter.io.mock_source import _build_synthetic_templates
 from intan_realtime_sorter.sorting import create_sorter, list_sorters
 
 

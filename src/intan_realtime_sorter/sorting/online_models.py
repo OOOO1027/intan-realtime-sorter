@@ -28,7 +28,22 @@ _REFIT_EVERY = 96
 _PCA_DIM = 3
 _CONFIDENCE = 0.55
 
-_FIT_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="online-fit")
+
+class _OnlineFits:
+    """每个分选实例独立拥有拟合线程，停用后可在下次采集时重建。"""
+
+    _executor: ThreadPoolExecutor | None = None
+
+    def _request_fit(self, model: _RollingModel) -> None:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="online-fit")
+        model.request_fit(self._executor)
+
+    def close(self) -> None:
+        """Drain this sorter's outstanding fits once dispatch has stopped."""
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
 
 
 class _RollingModel:
@@ -312,7 +327,7 @@ class _RollingModel:
         return int(comp_uid.get(idx, 0)), projected
 
 
-class _OnlineSorterBase(BaseSpikeSorter):
+class _OnlineSorterBase(_OnlineFits, BaseSpikeSorter):
     """在线增量分选器的公共检波/参数处理。"""
 
     supports_multichannel = False
@@ -414,7 +429,7 @@ class OnlineGMMSorter(_OnlineSorterBase):
             model.add(snip.waveform_uv)
         for ch in sorted(self._models):
             if self._models[ch].pending:
-                self._models[ch].request_fit(_FIT_EXECUTOR)
+                self._request_fit(self._models[ch])
                 break
         out.sort(key=lambda s: (s.timestamp, s.channel_index))
         return out
@@ -441,7 +456,7 @@ class OnlineBayesSorter(OnlineGMMSorter):
     cluster_method = "bayes"
 
 
-class _OnlineSpatialBase(SpatialMultiChannelSorter):
+class _OnlineSpatialBase(_OnlineFits, SpatialMultiChannelSorter):
     supports_multichannel = True
     cluster_method = "gmm"
 
@@ -479,7 +494,7 @@ class _OnlineSpatialBase(SpatialMultiChannelSorter):
                 model.add(feat)
         for gid in sorted(self._group_models):
             if self._group_models[gid].pending:
-                self._group_models[gid].request_fit(_FIT_EXECUTOR)
+                self._request_fit(self._group_models[gid])
                 break
         out.sort(key=lambda s: (s.timestamp, s.channel_index))
         return out

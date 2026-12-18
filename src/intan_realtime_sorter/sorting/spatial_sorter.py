@@ -48,7 +48,6 @@ class _SpatialGroupModel:
         self._feature_centers: np.ndarray | None = None
         self._center_sq_norms: np.ndarray | None = None
         self._max_distances: np.ndarray | None = None
-        self._cluster_primary_channels: np.ndarray | None = None
         self._cluster_unit_ids: np.ndarray | None = None
         self._templates: list[UnitTemplate] = []
 
@@ -117,12 +116,10 @@ class _SpatialGroupModel:
         duration_s = max(1e-3, float(ts_span) / self.sample_rate_hz)
 
         unique_labels = sorted(set(int(lbl) for lbl in labels))
-        unit_counter_per_ch: dict[int, int] = defaultdict(int)
 
         templates: list[UnitTemplate] = []
         centers: list[np.ndarray] = []
         max_dists: list[float] = []
-        primary_chs: list[int] = []
         unit_ids: list[int] = []
 
         for raw_lbl in unique_labels:
@@ -135,16 +132,17 @@ class _SpatialGroupModel:
             # 选取该簇出现次数最多的主通道作为归属通道
             uniq_ch, ch_counts = np.unique(cluster_chs, return_counts=True)
             primary_ch = int(uniq_ch[int(np.argmax(ch_counts))])
-            unit_counter_per_ch[primary_ch] += 1
-            uid = unit_counter_per_ch[primary_ch]
+            # 组内编号唯一，来源道改变时仍能反查同一个模板。
+            uid = len(templates) + 1
 
             center = np.mean(cluster_proj, axis=0).astype(np.float32)
             dists = np.linalg.norm(cluster_proj - center, axis=1)
             med_d = float(np.median(dists))
             mad_d = float(1.4826 * np.median(np.abs(dists - med_d)))
-            mean_wf = np.mean(cluster_wfs, axis=0).astype(np.float32)
+            # 判别仍用全簇的空间特征，模板电压与噪声只用主道自己的记录。
+            mean_wf = np.mean(cluster_wfs[cluster_chs == primary_ch], axis=0).astype(np.float32)
             scale_floor = max(
-                self.min_rejection_distance, 0.22 * float(np.linalg.norm(mean_wf))
+                self.min_rejection_distance, 0.22 * float(np.linalg.norm(cluster_wfs.mean(axis=0)))
             )
             max_dist = max(med_d + self.rejection_sigma * max(mad_d, 1e-3), scale_floor)
 
@@ -175,7 +173,6 @@ class _SpatialGroupModel:
             )
             centers.append(center)
             max_dists.append(max_dist)
-            primary_chs.append(primary_ch)
             unit_ids.append(uid)
 
         self._pca_mean = pca.mean_.astype(np.float32)
@@ -184,7 +181,6 @@ class _SpatialGroupModel:
         self._feature_centers = np.vstack(centers).astype(np.float32)
         self._center_sq_norms = np.sum(self._feature_centers ** 2, axis=1).astype(np.float32)
         self._max_distances = np.asarray(max_dists, dtype=np.float32)
-        self._cluster_primary_channels = np.asarray(primary_chs, dtype=np.int32)
         self._cluster_unit_ids = np.asarray(unit_ids, dtype=np.int32)
         return self.templates
 
@@ -203,7 +199,6 @@ class _SpatialGroupModel:
         assert self._feature_centers is not None
         assert self._center_sq_norms is not None
         assert self._max_distances is not None
-        assert self._cluster_primary_channels is not None
         assert self._cluster_unit_ids is not None
 
         projected = ((spatial_vectors - self._pca_mean) @ self._pca_components_T).astype(
@@ -223,14 +218,12 @@ class _SpatialGroupModel:
             if accepted[idx]:
                 c_idx = int(nearest_idx[idx])
                 uid = int(self._cluster_unit_ids[c_idx])
-                ch_idx = int(self._cluster_primary_channels[c_idx])
             else:
                 uid = 0
-                ch_idx = snip.channel_index
             results.append(
                 SpikeSnippet(
                     timestamp=snip.timestamp,
-                    channel_index=ch_idx,
+                    channel_index=snip.channel_index,
                     waveform_uv=snip.waveform_uv,
                     unit_id=uid,
                     feature_coords=projected[idx].astype(np.float32, copy=True),
@@ -541,6 +534,16 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
 
         results.sort(key=lambda s: (s.timestamp, s.channel_index))
         return results
+
+    def template_channel_for(self, snippet: SpikeSnippet) -> int | None:
+        """Return the current spatial template electrode, or None for an unassigned event."""
+        gid = self._ch_to_group.get(snippet.channel_index)
+        model = self._models.get(gid) if gid is not None else None
+        if model is None or snippet.unit_id <= 0:
+            return None
+        return next(
+            (t.channel_index for t in model.templates if t.unit_id == snippet.unit_id), None
+        )
 
     def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
         templates: list[UnitTemplate] = []

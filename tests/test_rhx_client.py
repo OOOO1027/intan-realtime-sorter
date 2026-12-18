@@ -390,6 +390,8 @@ def _make_client(server: _FakeRHX) -> RHXClient:
 def _running_client(**server_kwargs: Any) -> Iterator[tuple[_FakeRHX, RHXClient]]:
     server = _FakeRHX(**server_kwargs).start()
     client = _make_client(server)
+    # 原有联调场景需要主动配置设备，显式选择可写。
+    client.config.read_only = False
     try:
         yield server, client
     finally:

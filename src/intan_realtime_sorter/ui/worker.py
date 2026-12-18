@@ -36,6 +36,7 @@ class AcquisitionWorker:
 
         self._source: BaseDataSource | None = None
         self._metadata: AcquisitionMetadata | None = None
+        self.disconnect_notice = ""
         self._active_channels: list[int] = list(state.get_active_channels())
         self._global_threshold_uv: float = float(global_threshold_uv)
         self._max_clusters = max(1, int(max_clusters))
@@ -117,10 +118,10 @@ class AcquisitionWorker:
 
     def connect(self, source: BaseDataSource) -> AcquisitionMetadata:
         """连接数据源并同步采样率、通道列表与阈值配置。"""
+        if self._source is not None:
+            self.disconnect()
         with self._control_lock:
-            if self._source is not None:
-                self.disconnect()
-
+            self.disconnect_notice = ""
             meta = source.connect()
             self._source = source
             self._metadata = meta
@@ -158,27 +159,26 @@ class AcquisitionWorker:
             return meta
 
     def disconnect(self) -> None:
-        """停止采集线程并安全断开数据源连接（自动阈值会先恢复为手动阈值）。"""
+        """Stop dispatch and disconnect without overwriting operator changes."""
+        # 工作线程退出前还需要控制锁，不能在持锁时等待它。
+        self.stop_acquisition()
         with self._control_lock:
-            self.stop_acquisition()
-            if self._source is not None:
-                if self._auto_threshold_enabled and self._source.is_connected():
-                    for ch in self._active_channels:
-                        try:
-                            self._source.set_channel_threshold(ch, self._global_threshold_uv)
-                        except NotImplementedError:
-                            break
-                    # 给 RHX 留出处理/回执时间，避免最后一条阈值命令随 socket 关闭丢失
-                    time.sleep(0.2)
-                try:
-                    self._source.disconnect()
-                finally:
-                    self._source = None
-                self._auto_threshold_values.clear()
-            self._calib_requested = False
-            self._calib_blocks.clear()
+            source, self._source = self._source, None
+            self._auto_threshold_values.clear()
             self._calib_generation += 1
             self._state.set_connection_state(connected=False, running=False)
+        if source is not None:
+            source.disconnect()
+            if hasattr(source, "rx_stats"):
+                stats = source.rx_stats()
+                if stats.get("restore_failures") or stats.get("restore_skipped"):
+                    self.disconnect_notice = source.last_error or "请核对 RHX 设置"
+                    self._state.set_error(self.disconnect_notice)
+
+    def _finish_fits(self) -> None:
+        close = getattr(self._sorter, "close", None)
+        if callable(close):
+            close()
 
     def start_acquisition(self) -> None:
         """启动底层采集并拉起后台轮询/分选工作线程。"""
@@ -189,6 +189,7 @@ class AcquisitionWorker:
                 return
             self._source.set_active_waveform_channels(self._active_channels)
             self._source.start_acquisition()
+            self._sync_source_channels(self._source)
             self._auto_threshold_blocks.clear()
             self._auto_threshold_start_t = time.monotonic()
             self._auto_threshold_done = False
@@ -198,26 +199,29 @@ class AcquisitionWorker:
                 name="IntanSorterWorker",
                 daemon=True,
             )
-            self._thread.start()
-            self._state.set_connection_state(connected=True, running=True)
+            self._state.set_connection_state(connected=True, running=False)
             self._state.set_error("")
+            self._thread.start()
 
     def stop_acquisition(self) -> None:
         """停止后台轮询工作线程并通知数据源停流。"""
         with self._control_lock:
             self._stop_event.set()
             thread = self._thread
-            self._thread = None
 
         if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+            thread.join()
 
         with self._control_lock:
-            if self._source is not None and self._source.is_connected():
-                try:
+            self._thread = None
+            try:
+                if self._source is not None:
                     self._source.stop_acquisition()
-                except NotImplementedError:
-                    pass
+            except NotImplementedError:
+                pass
+            finally:
+                with self._sorter_lock:
+                    self._finish_fits()
             self._calib_requested = False
             self._calib_blocks.clear()
             self._state.set_calibration_status(
@@ -247,16 +251,16 @@ class AcquisitionWorker:
                 raise ValueError("激活通道列表不能为空")
 
             previous = set(self._active_channels)
-            self._active_channels = cleaned
-            self._state.set_active_channels(cleaned)
-
             if self._source is not None and self._source.is_connected():
                 self._source.set_active_waveform_channels(cleaned)
+                cleaned = list(getattr(self._source, "active_waveform_channels", cleaned))
                 # 只给新增通道补下阈值；已有通道的阈值不必每次点击都重发。
                 added = [ch for ch in cleaned if ch not in previous]
                 if added:
                     self._apply_threshold_to_source_locked(added, self._global_threshold_uv)
 
+            self._active_channels = cleaned
+            self._state.set_active_channels(cleaned)
             with self._sorter_lock:
                 for ch in cleaned:
                     self._sorter.set_channel_threshold(
@@ -302,6 +306,7 @@ class AcquisitionWorker:
                 new_sorter.configure(sample_rate_hz=sr, thresholds_uv=thr)
                 for ch in active:
                     new_sorter.set_channel_threshold(ch, thr)
+                self._finish_fits()
                 self._sorter = new_sorter
                 self._apply_artifact_rejection_locked(new_sorter)
 
@@ -383,7 +388,8 @@ class AcquisitionWorker:
                 self._sorter.reset()
             self._state.clear_data()
             connected = source is not None and source.is_connected()
-            self._state.set_connection_state(connected=connected, running=self.is_running)
+            running = self.is_running and getattr(source, "connection_state", "正常") == "正常"
+            self._state.set_connection_state(connected=connected, running=running)
             dropped = source.get_dropped_count() if source is not None else 0
             self._state.update_metrics(None, dropped)
 
@@ -477,14 +483,27 @@ class AcquisitionWorker:
             )
         return thresholds
 
+    def _sync_source_channels(self, source: BaseDataSource) -> None:
+        # 只读连接只能选 RHX 实际在送的通道；上游改变后也以生效表为准。
+        channels = getattr(source, "active_waveform_channels", None)
+        if channels is not None and list(channels) != self._active_channels:
+            self._active_channels = list(channels)
+            self._state.set_active_channels(channels)
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             with self._control_lock:
                 source = self._source
 
             if source is None or not source.is_connected():
-                time.sleep(0.01)
-                continue
+                self._state.set_connection_state(connected=False, running=False)
+                self._state.set_error(getattr(source, "last_error", None) or "数据源已断开")
+                return
+            connection = getattr(source, "connection_state", None)
+            if connection is not None:
+                self._state.set_connection_state(connected=True, running=connection == "正常")
+                with self._control_lock:
+                    self._sync_source_channels(source)
 
             try:
                 events = source.poll_spike_events(max_events=4096)
@@ -497,8 +516,12 @@ class AcquisitionWorker:
                 time.sleep(0.02)
                 continue
 
+            if self._stop_event.is_set():
+                break
             if blocks:
-                self._state.record_trace_blocks(blocks[-16:])
+                if connection is None:
+                    self._state.set_connection_state(connected=True, running=True)
+                self._state.record_trace_blocks(blocks)
                 self._maybe_apply_auto_threshold(blocks, source)
 
             self._handle_calibration_step(blocks)
@@ -515,6 +538,8 @@ class AcquisitionWorker:
             with self._sorter_lock:
                 sorter = self._sorter
                 for block in blocks:
+                    if self._stop_event.is_set():
+                        break
                     collected_snippets.extend(sorter.process_block(block))
             latency_ms = (time.perf_counter() - t_start) * 1000.0
 
@@ -540,19 +565,16 @@ class AcquisitionWorker:
         self._auto_threshold_blocks.clear()
         if not thresholds:
             return
-        with self._sorter_lock:
-            for ch, thr in thresholds.items():
-                self._sorter.set_channel_threshold(ch, thr)
-            with self._control_lock:
-                self._auto_threshold_values = dict(thresholds)
-                self._state.set_channel_thresholds(thresholds)
-                self._auto_threshold_done = True
-                if source.is_connected():
-                    for ch, thr in thresholds.items():
-                        try:
-                            source.set_channel_threshold(ch, thr)
-                        except NotImplementedError:
-                            break
+        with self._control_lock:
+            if self._stop_event.is_set() or not self._auto_threshold_enabled:
+                return
+            with self._sorter_lock:
+                for ch, thr in thresholds.items():
+                    self._sorter.set_channel_threshold(ch, thr)
+            self._auto_threshold_values = dict(thresholds)
+            self._state.set_channel_thresholds(thresholds)
+            self._auto_threshold_done = True
+            self._apply_threshold_to_source_locked(list(thresholds), self._global_threshold_uv)
 
     def _handle_calibration_step(self, blocks: Sequence[WaveformBlock]) -> None:
         calib_blocks_to_fit: list[WaveformBlock] | None = None

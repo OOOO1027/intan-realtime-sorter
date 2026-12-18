@@ -122,7 +122,10 @@ class MainWindow(QMainWindow):
         self._listen_mode = False
         self._op_inflight = False
         self._op_generation = 0
+        self._op_thread: threading.Thread | None = None
+        self._closing = threading.Event()
         self._op_label = ""
+        self._connection_error = ""
         self._rx_alerted = False
         self._rx_watchdog_enabled = os.environ.get("INTAN_RX_WATCHDOG") == "1"
         self._rx_monitor_stop = threading.Event()
@@ -202,6 +205,10 @@ class MainWindow(QMainWindow):
         if src_idx >= 0:
             self.source_combo.setCurrentIndex(src_idx)
         row1.addWidget(self.source_combo)
+        self.access_combo = QComboBox()
+        self.access_combo.addItems(["只读", "可写"])
+        self.access_combo.setToolTip("只读仅查看 RHX 已开输出。可写将更改输出、阈值和端口设置。")
+        row1.addWidget(self.access_combo)
 
         row1.addWidget(QLabel("缓冲区："))
         self.recv_buffer_spin = QDoubleSpinBox()
@@ -359,6 +366,9 @@ class MainWindow(QMainWindow):
         # 3. 底部状态栏
         status_bar = QStatusBar()
         self.setStatusBar(status_bar)
+        self.connection_label = QLabel("已断开")
+        self.connection_label.setMaximumWidth(360)
+        status_bar.addWidget(self.connection_label, 1)
         self.fps_label = QLabel("UI 刷新: 0.0 FPS")
         self.latency_label = QLabel("分选延迟: 0.00 ms")
         self.dropped_label = QLabel("丢帧数: 0")
@@ -391,19 +401,31 @@ class MainWindow(QMainWindow):
         if show_popup and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             QMessageBox.warning(self, title, message)
 
+    def _make_source(self, key: str, read_only: bool, buffer_bytes: int) -> BaseDataSource:
+        source = self._source_factory(key)
+        if isinstance(source, RHXClient):
+            source.config.read_only = read_only
+        if hasattr(source, "set_recv_buffer_bytes"):
+            source.set_recv_buffer_bytes(buffer_bytes)
+        return source
+
     def connect_source(self, silent: bool = False) -> bool:
         """连接当前选中的数据源。"""
         source_key = str(self.source_combo.currentData() or "rhx")
         try:
-            source = self._source_factory(source_key)
-            if hasattr(source, "set_recv_buffer_bytes"):
-                source.set_recv_buffer_bytes(self._recv_buffer_bytes)
+            self._connection_error = ""
+            source = self._make_source(
+                source_key, self.access_combo.currentIndex() == 0, self._recv_buffer_bytes
+            )
             meta = self._worker.connect(source)
         except NotImplementedError as exc:
+            self._connection_error = str(exc)
             self._report_error("数据源暂未实现", str(exc), show_popup=not silent)
             self._sync_controls_state()
             return False
         except Exception as exc:
+            self._worker.disconnect()
+            self._connection_error = str(exc)
             self._report_error(
                 "连接数据源失败", f"无法连接 {source_key}：{exc}", show_popup=not silent
             )
@@ -415,10 +437,10 @@ class MainWindow(QMainWindow):
         self.spike_panel.set_channels_metadata(meta.channels)
         self._apply_active_channels(self._worker.active_channels[: self._grid_size])
         self.heatmap_panel.set_filter_hint(
-            f"已连接 {meta.source_name}（{meta.num_channels} 通道 @ {meta.sample_rate_hz:.0f} Hz）"
+            f"命令已连 {meta.source_name}（{meta.num_channels} 道 @ {meta.sample_rate_hz:.0f} Hz）"
         )
         self._start_rx_monitor()
-        self._show_toast(f"已连接 {meta.source_name}（{meta.num_channels} 通道）")
+        self._show_toast(f"命令已连 {meta.source_name}（{meta.num_channels} 通道）")
         self._sync_controls_state()
         return True
 
@@ -502,14 +524,18 @@ class MainWindow(QMainWindow):
         self._worker.disconnect()
         self._worker.auto_threshold_values.clear()
         self._refresh_auto_threshold_label()
-        self.heatmap_panel.set_filter_hint("已断开数据源连接")
-        self._show_toast("已断开数据源连接")
+        self._connection_error = self._worker.disconnect_notice
+        message = self._connection_error or "已断开数据源连接"
+        self.heatmap_panel.set_filter_hint(message, is_error=bool(self._connection_error))
+        self._show_toast(message, success=not self._connection_error)
         self._sync_controls_state()
 
     def start_acquisition(self, silent: bool = False) -> bool:
         try:
             self._worker.start_acquisition()
         except Exception as exc:
+            self._worker.disconnect()
+            self._connection_error = str(exc)
             self._report_error("启动采集失败", str(exc), show_popup=not silent)
             self._sync_controls_state()
             return False
@@ -524,7 +550,11 @@ class MainWindow(QMainWindow):
         """两态按钮：未连接 -> 后台连接并采集；采集中 -> 后台断开。"""
         if self._op_inflight:
             return
-        if self._worker.is_running or self._listen_mode:
+        if (
+            self._worker.is_running
+            or self._listen_mode
+            or self._worker.rx_stats().get("stream_error")
+        ):
             self._listen_mode = False
             self._listen_timer.stop()
             self._start_disconnect_task()
@@ -537,6 +567,8 @@ class MainWindow(QMainWindow):
         self._op_generation += 1
         self._op_inflight = True
         self._op_label = label
+        self.connection_label.setText(label)
+        self.access_combo.setEnabled(False)
         self.acquire_btn.setEnabled(False)
         self.acquire_btn.setText(label)
         return self._op_generation
@@ -547,43 +579,53 @@ class MainWindow(QMainWindow):
         source_key = str(self.source_combo.currentData() or "rhx")
         buffer_bytes = int(self._recv_buffer_bytes)
         gen = self._begin_op("连接中…")
-        threading.Thread(
+        self._op_thread = threading.Thread(
             target=self._connect_worker,
-            args=(gen, source_key, buffer_bytes),
+            args=(gen, source_key, buffer_bytes, self.access_combo.currentIndex() == 0),
             name="RHXConnectTask",
             daemon=True,
-        ).start()
+        )
+        self._op_thread.start()
 
-    def _connect_worker(self, gen: int, source_key: str, buffer_bytes: int) -> None:
+    def _connect_worker(
+        self, gen: int, source_key: str, buffer_bytes: int, read_only: bool = True
+    ) -> None:
         """后台执行连接 + 启动采集；不触碰任何 Qt 控件。"""
         meta = None
         error = ""
         try:
-            source = self._source_factory(source_key)
-            if hasattr(source, "set_recv_buffer_bytes"):
-                source.set_recv_buffer_bytes(buffer_bytes)
+            source = self._make_source(source_key, read_only, buffer_bytes)
+            if self._closing.is_set():
+                return
             meta = self._worker.connect(source)
+            if self._closing.is_set():
+                return
             self._worker.start_acquisition()
         except Exception as exc:
+            meta = None
             error = str(exc)
             try:
                 self._worker.disconnect()
-            except Exception:
-                pass
+                if self._worker.disconnect_notice:
+                    error += "；" + self._worker.disconnect_notice
+            except Exception as cleanup:
+                error += f"；断开失败：{cleanup}"
         self.connect_finished.emit(gen, meta is not None, meta, error)
 
     def _start_disconnect_task(self) -> None:
         if self._op_inflight:
             return
         gen = self._begin_op("断开中…")
-        threading.Thread(
+        self._op_thread = threading.Thread(
             target=self._disconnect_worker, args=(gen,), name="RHXDisconnectTask", daemon=True
-        ).start()
+        )
+        self._op_thread.start()
 
     def _disconnect_worker(self, gen: int) -> None:
         error = ""
         try:
             self._worker.disconnect()
+            error = self._worker.disconnect_notice
             self._stop_rx_monitor()
         except Exception as exc:
             error = str(exc)
@@ -594,10 +636,9 @@ class MainWindow(QMainWindow):
             return
         self._op_inflight = False
         self.acquire_btn.setEnabled(True)
+        self._connection_error = message
         if not ok or meta is None:
-            self.heatmap_panel.set_filter_hint(
-                f"未检测到 Intan RHX，正在等待其启动并开启 TCP…（{message}）"
-            )
+            self.heatmap_panel.set_filter_hint(f"连接或启动失败：{message}", is_error=True)
             if self._listen_mode:
                 self._listen_timer.start(1000)
             self._sync_controls_state()
@@ -610,9 +651,9 @@ class MainWindow(QMainWindow):
         self._apply_active_channels(self._worker.active_channels[: self._grid_size])
         self._start_rx_monitor()
         self.heatmap_panel.set_filter_hint(
-            f"已连接 {meta.source_name}（{meta.num_channels} 通道 @ {meta.sample_rate_hz:.0f} Hz）"
+            f"命令已连 {meta.source_name}（{meta.num_channels} 道 @ {meta.sample_rate_hz:.0f} Hz）"
         )
-        self._show_toast(f"已连接 {meta.source_name}（{meta.num_channels} 通道）")
+        self._show_toast(f"命令已连 {meta.source_name}（{meta.num_channels} 通道）")
         self._sync_controls_state()
 
     def _on_disconnect_finished(self, gen: int, ok: bool, message: str) -> None:
@@ -624,8 +665,9 @@ class MainWindow(QMainWindow):
         self._listen_timer.stop()
         self._worker.auto_threshold_values.clear()
         self._refresh_auto_threshold_label()
-        self.heatmap_panel.set_filter_hint("已断开数据源连接")
-        self._show_toast("已断开数据源连接" if ok else f"断开时出现异常：{message}")
+        self._connection_error = message
+        self.heatmap_panel.set_filter_hint(message or "已断开数据源连接", is_error=not ok)
+        self._show_toast(message or "已断开数据源连接", success=ok)
         self._sync_controls_state()
 
     def _try_listen_and_start(self) -> None:
@@ -776,7 +818,8 @@ class MainWindow(QMainWindow):
         self._manual_threshold_uv = float(value)
         self._worker.set_global_threshold(value)
         self.auto_threshold_label.setText("")
-        self._show_toast(f"阈值修改成功：{value:.0f} µV")
+        warning = self._worker.rx_stats().get("threshold_warning")
+        self._show_toast(warning or f"本地阈值：{value:.0f} µV", success=not warning)
         self.snaps_panel.set_threshold_uv(value)
 
     def _set_threshold_display(self, value: float) -> None:
@@ -860,7 +903,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._report_error("切换通道失败", str(exc))
             return
-        self.spike_panel.set_channels(selected)
+        self.spike_panel.set_channels(self._worker.active_channels)
         self._sync_controls_state()
 
     def _on_top_n_requested(self, top_n: int) -> None:
@@ -939,7 +982,20 @@ class MainWindow(QMainWindow):
         running = self._worker.is_running
         status = self._state.get_status_snapshot()
 
-        active = running or self._listen_mode
+        stats = self._worker.rx_stats()
+        state = stats.get("connection_state")
+        if not state:
+            state = "正常" if status.running else "命令已连" if connected else "已断开"
+        detail = (
+            stats.get("stream_error") or stats.get("threshold_warning") or self._connection_error
+        )
+        if state == "等首包":
+            detail = f"{stats['waveform_port']} 波形"
+        text = f"{state} · {detail}" if detail else state
+        self.connection_label.setText(text)
+        self.connection_label.setToolTip(text)
+        active = running or self._listen_mode or bool(stats.get("stream_error"))
+        self.access_combo.setEnabled(not active and not connected)
         self.source_combo.setEnabled(not active)
         self.acquire_btn.setEnabled(True)
         self.acquire_btn.setText("断开" if active else "连接")
@@ -968,6 +1024,8 @@ class MainWindow(QMainWindow):
         rates = self._state.get_firing_rates()
         active = self._state.get_active_channels()
         unit_counts = self._state.get_channel_unit_counts()
+        if self.spike_panel.active_channels != sorted(active):
+            self.spike_panel.set_channels(active)
 
         current_tab = self.right_tabs.currentWidget()
         if current_tab is self.row_view_page:
@@ -989,7 +1047,7 @@ class MainWindow(QMainWindow):
         self._last_calibrating = status.calibrating
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
         self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms")
-        self.dropped_label.setText(f"丢帧数: {status.dropped_count}")
+        self.dropped_label.setText(f"丢帧数: {status.dropped_count} 块")
         self.artifact_label.setText(f"伪迹抑制: {status.suppressed_artifact_count}")
         self.active_ch_label.setText(
             f"激活通道: {status.active_channel_count} / {status.total_channels}"
@@ -1058,8 +1116,9 @@ class MainWindow(QMainWindow):
             age = float(stats.get("spike_age_s", -1.0))
             if not stats.get("spike_reader_alive", False):
                 problems.append("5002 Spike reader 已停止")
-            elif age > 2.0:
-                problems.append(f"5002 Spike {age:.1f}s 无数据")
+            elif problems and age > 2.0:
+                # 事件是稀疏的，仅作为波形故障的背景，不独立触发告警。
+                problems.append(f"5002 已 {age:.1f}s 无事件，连接仍开")
 
         if problems:
             loop_w = float(stats.get("waveform_loop_age_s", -1.0))
@@ -1096,9 +1155,14 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._closing.set()
         self._ui_timer.stop()
+        self._listen_timer.stop()
+        self._listen_mode = False
         self._op_generation += 1
         self._op_inflight = False
+        if self._op_thread is not None:
+            self._op_thread.join()
         self._stop_rx_monitor()
         for dlg in list(self._detail_dialogs.values()):
             dlg.close()
