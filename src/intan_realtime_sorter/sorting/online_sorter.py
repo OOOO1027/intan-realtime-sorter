@@ -169,8 +169,12 @@ def _build_threshold_array(
 ) -> np.ndarray:
     num_channels = channel_indices.shape[0]
     if isinstance(thresholds_uv, dict):
+        # get 不调用 defaultdict 的默认工厂，未列出的通道也要沿用全局值。
+        default = -50.0
+        if isinstance(thresholds_uv, defaultdict) and thresholds_uv.default_factory is not None:
+            default = thresholds_uv.default_factory()
         return np.fromiter(
-            (float(thresholds_uv.get(int(ch), -50.0)) for ch in channel_indices.tolist()),
+            (float(thresholds_uv.get(int(ch), default)) for ch in channel_indices.tolist()),
             dtype=np.float32,
             count=num_channels,
         )[:, None]

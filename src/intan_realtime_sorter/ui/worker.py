@@ -382,32 +382,27 @@ class AcquisitionWorker:
 
             self._active_channels = cleaned
             self._state.set_active_channels(cleaned)
-            for model in self._models():
-                for ch in cleaned:
-                    model.set_channel_threshold(
-                        ch, self._effective_threshold(ch, self._global_threshold_uv)
-                    )
-            self._state.set_channel_thresholds(
-                {ch: self._effective_threshold(ch, self._global_threshold_uv) for ch in cleaned}
-            )
+            self._sync_local_thresholds(cleaned)
+
+    def _sync_local_thresholds(self, channels: Sequence[int]) -> None:
+        values = {ch: self._effective_threshold(ch, self._global_threshold_uv) for ch in channels}
+        for model in self._models():
+            for ch, threshold in values.items():
+                model.set_channel_threshold(ch, threshold)
+        self._state.set_channel_thresholds(values)
 
     def set_global_threshold(self, threshold_uv: float) -> None:
         """同步调整当前分选器与数据源的全局检波阈值（µV）。"""
         thr = float(threshold_uv)
         with self._control_lock, self._sorter_lock:
             if self._auto_threshold_enabled or thr != self._global_threshold_uv:
-                self._threshold_boundary("manual_threshold")
+                self._threshold_boundary("manual_threshold", thr)
             self._auto_threshold_enabled = False
             self._auto_threshold_values.clear()
             self._global_threshold_uv = thr
             active = self._observed_channels()
             self._apply_threshold_to_source_locked(active, thr)
-            self._state.set_channel_thresholds(
-                {ch: self._effective_threshold(ch, thr) for ch in active}
-            )
-            for model in self._models():
-                for ch in active:
-                    model.set_channel_threshold(ch, thr)
+            self._sync_local_thresholds(active)
 
     def switch_sorter(self, sorter_name: str, max_units: int | None = None) -> BaseSpikeSorter:
         """运行中热切换 BaseSpikeSorter 插件并清空旧分选状态。"""
@@ -582,14 +577,20 @@ class AcquisitionWorker:
         # 只读连接只能选 RHX 实际在送的通道；上游改变后也以生效表为准。
         channels = getattr(source, "active_waveform_channels", None)
         if channels is not None and list(channels) != self._active_channels:
+            previous = set(self._active_channels)
             self._active_channels = list(channels)
             self._state.set_active_channels(channels)
+            self._sync_local_thresholds([ch for ch in channels if ch not in previous])
 
-    def _threshold_boundary(self, reason: str) -> None:
+    def _threshold_boundary(self, reason: str, default_uv: float | None = None) -> None:
         self._state.new_epoch(reason)
         # 阈值改变后，不能再把上段尾部尚不完整的波形按新阈值记入下一段。
         for model in self._models():
-            begin_segment(model, detection_context(model))
+            context = detection_context(model)
+            if default_uv is not None:
+                # 同时更新未出现通道的默认值。configure 会重建检峰器，随后恢复边界。
+                model.configure(self._state.sample_rate_hz, default_uv)
+            begin_segment(model, context)
         if self._calib_task is not None:
             self._cancel_calibration()
             self._state.set_calibration_status(False, 0, "阈值已变，请重新校准")
@@ -784,6 +785,8 @@ class AcquisitionWorker:
         self._state.set_suppressed_artifact_count(suppressed)
         if skip:
             if not stopping:
+                # 本批电压不入账，已用于检峰的自动阈值仍从下一有效块沿用。
+                self._state.set_channel_thresholds(self._auto_threshold_values)
                 self._restart_preprocessing()
                 for model in self._models():
                     begin_segment(model)
