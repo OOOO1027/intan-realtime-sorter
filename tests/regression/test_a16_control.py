@@ -16,10 +16,10 @@ def test_drag_sends_only_final_command_off_ui_thread(qapp: object, action: str) 
         win = MainWindow(source_factory=lambda _: client)
         win.access_combo.setCurrentText("可写")
         win.auto_threshold_check.setChecked(False)
+        entered, release = threading.Event(), threading.Event()
         try:
             assert win.connect_source()
             calls = []
-            entered, release = threading.Event(), threading.Event()
             name = (
                 "set_active_waveform_channels" if action == "channels" else "set_channel_threshold"
             )
@@ -28,7 +28,9 @@ def test_drag_sends_only_final_command_off_ui_thread(qapp: object, action: str) 
             def slow(*args: object) -> None:
                 calls.append((threading.get_ident(), args))
                 entered.set()
-                release.wait(0.15)
+                # 等界面检查完旧状态再发命令，超时不能当作已放行。
+                if not release.wait(2):
+                    raise TimeoutError("UI did not release the simulated device write")
                 send(*args)
 
             setattr(client, name, slow)
@@ -65,6 +67,7 @@ def test_drag_sends_only_final_command_off_ui_thread(qapp: object, action: str) 
                 assert {server.thresholds[ch] for ch in range(4)} == {-73}
                 assert len(calls) == 4
         finally:
+            release.set()
             win.close()
 
 
