@@ -373,6 +373,8 @@ class RHXClient(BaseDataSource):
         self._layout_changes = 0
         self._next_sample: int | None = None
         self._max_spike_sample = -1
+        self._spike_rewound = False
+        self._spike_before_wave_reset: int | None = None
         self._clock_id = 0
         self._previous_end = 0
         self._layout_transition = False
@@ -1550,7 +1552,7 @@ class RHXClient(BaseDataSource):
                 self._publish_runs(ticks, counts, layout)
             del buffer[:block_bytes]
 
-    def _expand_tick(self, tick: int, reference: int) -> int:
+    def _expand_tick(self, tick: int, reference: int) -> tuple[int, bool]:
         # 先取有符号差，跨过 uint32 零点后继续使用展开的样点号。
         delta = (tick - reference + 2**31) % 2**32 - 2**31
         # 从高半区重置到零也可能算出正差。跨零且缺口超过断流时限时，
@@ -1558,8 +1560,8 @@ class RHXClient(BaseDataSource):
         if tick < reference % 2**32 and delta > max(
             RHX_FRAMES_PER_BLOCK, _WAVEFORM_STALL_S * self._sample_rate_hz
         ):
-            return tick
-        return reference + delta
+            return tick, True
+        return reference + delta, False
 
     def _mark_overlap(self) -> None:
         # 两路独立传输，旧段覆盖到哪一路更远就保护到哪一路，右端点不含。
@@ -1572,8 +1574,16 @@ class RHXClient(BaseDataSource):
         # 新时钟从原始样点重新起算。只保留从该起点到旧段末尾最近一圈的重叠，
         # 否则先自然回绕、再重置时会把整个新一圈都判为待确认。
         if self._previous_end >= 2**32:
-            self._previous_end = start + (self._previous_end - start) % 2**32
+            overlap = (self._previous_end - start) % 2**32
+            # 旧段恰好走完整圈时，余数为零仍有一圈重叠。
+            self._previous_end = start + (overlap or 2**32)
+        # 若 5001 先切段，保留旧事件参照，供迟到的 5002 识别同一次回退。
+        # -1 表示旧段还没有事件，None 表示两路已同步。
+        self._spike_before_wave_reset = None if self._spike_rewound else self._max_spike_sample
+        if self._spike_before_wave_reset is not None and self._spike_before_wave_reset >= 2**32:
+            self._spike_before_wave_reset %= 2**32
         self._max_spike_sample = -1
+        self._spike_rewound = False
         self._clock_id += 1
 
     def _publish_runs(
@@ -1584,16 +1594,23 @@ class RHXClient(BaseDataSource):
         for lo, hi in zip([0, *cuts], [*cuts, len(ticks)]):
             start = int(ticks[lo])
             if self._next_sample is not None:
-                expanded = self._expand_tick(start, self._next_sample)
-                if expanded < self._next_sample:
+                expanded, reset = self._expand_tick(start, self._next_sample)
+                if reset or expanded < self._next_sample:
                     self._advance_clock(start)
                 else:
                     start = expanded
                     if start > self._next_sample:
                         self._record_gap(self._next_sample, start, layout=self._layout_transition)
+            elif self._spike_rewound:
+                # 首块波形到达前事件已回退，旧标签不能留给首块使用。
+                self._advance_clock(start)
             elif self._max_spike_sample >= 0:
                 # 5002 可能在首块波形到达前已经过零。
-                start = max(start, self._expand_tick(start, self._max_spike_sample))
+                expanded, reset = self._expand_tick(start, self._max_spike_sample)
+                if reset:
+                    self._advance_clock(start)
+                else:
+                    start = max(start, expanded)
             self._layout_transition = False
             self._next_sample = start + int(hi - lo)
             if counts is not None:
@@ -1666,14 +1683,28 @@ class RHXClient(BaseDataSource):
 
     def _stamp_spike(self, tick: int) -> tuple[int | None, int]:
         with self._publish_lock:
+            # 5001 还可能送来旧波形。即使新事件已超过旧段末尾，也不能归入旧段。
+            if self._spike_rewound:
+                return None, tick
             reference = max(self._max_spike_sample, self._next_sample or -1)
-            timestamp = self._expand_tick(tick, reference) if reference >= 0 else tick
+            timestamp, reset = (
+                self._expand_tick(tick, reference) if reference >= 0 else (tick, False)
+            )
             if timestamp < 0:
                 # 早于本次可展开的起点，保留原始值待确认，不影响本轮边界。
                 return None, tick
+            # 5001 先切段时，5002 看到回退或走出重叠区才算追上。此前只更新旧参照。
+            prior = self._spike_before_wave_reset
+            if prior is not None and not reset:
+                if timestamp < self._previous_end and timestamp + RHX_FRAMES_PER_BLOCK > prior:
+                    self._spike_before_wave_reset = max(prior, timestamp)
+                    return None, timestamp
+                self._spike_before_wave_reset = None
             # 容许同一块内各道的事件乱序。跨块回退先隔离，段号只由波形推进。
-            if timestamp + RHX_FRAMES_PER_BLOCK <= self._max_spike_sample:
+            if reset or timestamp + RHX_FRAMES_PER_BLOCK <= self._max_spike_sample:
                 self._mark_overlap()
+                self._spike_rewound = True
+                return None, timestamp
             self._max_spike_sample = max(self._max_spike_sample, timestamp)
             clock = None if timestamp < self._previous_end else self._clock_id
             return clock, timestamp
