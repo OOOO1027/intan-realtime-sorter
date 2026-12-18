@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .state import UIStateStore
+from .state import UIStateStore, format_firing_rate
 from .theme import (
     ACCENT_PRIMARY,
     ACCENT_WARNING,
@@ -167,7 +167,7 @@ class ChannelDetailDialog(QDialog):
         unit_count = len({t.unit_id for t in snap.templates} | {u for u in sorted_units if u > 0})
         self.summary_label.setText(
             f"{snap.channel_name} (Ch {snap.channel_index}) | "
-            f"发放率: {snap.firing_rate_hz:.1f} Hz | 单元数: {unit_count}"
+            f"发放率: {format_firing_rate(snap.firing_rate_hz)} | 单元数: {unit_count}"
         )
 
         # 1. 更新 2D 特征聚类散点图

@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.types import ChannelConfig, UnitTemplate
-from .state import UIStateStore, build_nan_joined_curves
+from .state import UIStateStore, build_nan_joined_curves, format_firing_rate
 from .theme import (
     BG_PLOT,
     PLOT_BORDER,
@@ -242,7 +242,8 @@ class ChannelSpikeRow(QWidget):
             name = self._channels[self.channel_index].native_name
         else:
             name = f"Ch-{self.channel_index:03d}"
-        return f"Ch {self.channel_index:02d} · {name} | {rate_hz:.1f} Hz | {unit_count} 单元组"
+        rate = format_firing_rate(rate_hz)
+        return f"Ch {self.channel_index:02d} · {name} | {rate} | {unit_count} 单元组"
 
     def _on_overlay_clicked(self, event) -> None:
         if event.double():

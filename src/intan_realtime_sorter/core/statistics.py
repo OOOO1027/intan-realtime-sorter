@@ -558,11 +558,21 @@ class SessionStatisticsEngine:
                 r.channel_index
                 for r in last.channels
                 if r.persistent_waveform_fault
-                or (r.stopped_sample is not None and not r.rhx_samples)
+                or (not r.rhx_samples and (r.stopped_sample is not None or not r.effective_samples))
             }
-        return excluded | e.persistent_faults | {
-            ch for ch in e.stopped if not self._event_duration(ch)[0]
-        }
+        if e.start is None and not e.rhx_loss:
+            # 未收到首包时，初选通道只按阻抗筛选。
+            return excluded
+        usable = self._covered_channels()
+        usable.update(ch for ch, v in e.coverage.items() if v.samples and ch not in e.stopped)
+        return excluded | e.persistent_faults | (self.classes.keys() - usable)
+
+    def _covered_channels(self) -> set[int]:
+        e = self.current
+        if e.rhx_loss or e.start is None:
+            return set()
+        channels = e.rhx_channels if e.rhx_channels is not None else e.rhx.keys()
+        return set(channels) - e.rhx_uncertain
 
     def active_group_count(self) -> int:
         """Count observed labels once per model without scanning the event history."""
@@ -618,9 +628,18 @@ class SessionStatisticsEngine:
                 for row in last.channels:
                     if row.rhx_rate_hz is not None:
                         result[row.channel_index] = row.rhx_rate_hz
+                    elif not row.effective_samples:
+                        result[row.channel_index] = np.nan
                     elif row.stopped_sample is None and row.status != "已屏蔽":
                         result[row.channel_index] = row.local_rate_hz or 0
+            elif e.rhx_loss:
+                result.fill(np.nan)
             return result
+        # 无电压也无事件覆盖时没有分母。确实观察过但静默的道仍为 0 Hz。
+        missing = self.classes.keys() - self._covered_channels()
+        for ch in missing:
+            if not (spans := e.coverage.get(ch)) or not spans.samples:
+                result[ch] = np.nan
         for ch in e.local.keys() | e.rhx.keys():
             samples, _ = self._event_duration(ch)
             if samples:

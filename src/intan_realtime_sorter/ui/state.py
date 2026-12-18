@@ -233,6 +233,11 @@ def parse_channel_query(
     return selected
 
 
+def format_firing_rate(rate_hz: float) -> str:
+    """Distinguish missing coverage from a measured zero on all channel displays."""
+    return f"{rate_hz:.1f} Hz" if np.isfinite(rate_hz) else "未知"
+
+
 def select_top_active_channels(firing_rates_hz: np.ndarray, top_n: int) -> list[int]:
     """按实时发放率从高到低筛选 Top N 通道（同速率按通道索引升序稳定打破平局）。"""
     if top_n <= 0 or firing_rates_hz.size == 0:

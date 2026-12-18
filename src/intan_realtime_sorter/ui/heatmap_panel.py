@@ -82,7 +82,7 @@ class _ChannelBlockCanvas(QWidget):
         self._active = {int(ch) for ch in active}
         if unit_counts is not None:
             self._unit_counts = {int(k): int(v) for k, v in unit_counts.items()}
-        self._max_rate = max(10.0, float(self._rates.max()) if self._rates.size else 10.0)
+        self._max_rate = float(np.fmax.reduce(self._rates, initial=10.0))
         self.update()
 
     def set_hover(self, channel: int) -> None:
@@ -376,10 +376,11 @@ class HeatmapOverviewPanel(QFrame):
             if 0 <= channel < len(self._channels)
             else f"Ch-{channel:03d}"
         )
-        if channel in self._canvas.excluded:
-            self._hover_label.setText(f"{name} (Ch {channel}) · × 不参加活跃榜")
-            return
         rate = float(self._last_rates[channel]) if 0 <= channel < self._last_rates.size else 0.0
+        if channel in self._canvas.excluded:
+            hint = "发放率未知 · " if not np.isfinite(rate) else ""
+            self._hover_label.setText(f"{name} (Ch {channel}) · {hint}× 不参加活跃榜")
+            return
         units = self._last_unit_counts.get(channel, 0)
         self._hover_label.setText(
             f"悬停：{name} (Ch {channel}) | 发放率 {rate:.1f} Hz | 单元 {units}"

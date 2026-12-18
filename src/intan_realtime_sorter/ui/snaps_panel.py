@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .state import UIStateStore, build_nan_joined_curves
+from .state import UIStateStore, build_nan_joined_curves, format_firing_rate
 from .theme import (
     BG_PLOT,
     BORDER_COLOR,
@@ -621,7 +621,7 @@ class TDTSnapsWorkbench(QFrame):
 
         info_text = (
             f"当前通道：{ch_name} (Ch {ch}) | "
-            f"发放率 {rate:.1f} Hz | 已分选 {unit_count} 单元"
+            f"发放率 {format_firing_rate(rate)} | 已分选 {unit_count} 单元"
         )
         if not is_active:
             info_text += " | 未激活"
