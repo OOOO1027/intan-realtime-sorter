@@ -11,9 +11,9 @@
 ``5001`` 波形端口
     每个数据块 = 4 字节魔数 ``0x2EF07A08`` + 128 帧；每帧 = 4 字节时间戳
     （uint32，逐采样点递增 1）+ 若干 2 字节采样字。采样字按 RHX 内部通道顺序
-    （``A-000`` → ``H-127``，再往后才是辅助/数字通道）逐通道排列，同一通道内部按
+    （每端口放大器后跟 AUX/VDD，最后是板载模拟、数字通道）排列，同一放大器内部按
     WIDE → LOW → HIGH → DC → STIM 的频段顺序排列，且只有被勾选输出的频段才会出现。
-    采样值是原始 ADC 计数（uint16，零点 32768，标度 0.195 µV/count）。
+    数字输入和输出各合为一字。HIGH 为 uint16，零点 32768，标度 0.195 µV/count。
 
 ``5002`` Spike 端口
     每个事件是 14 字节定长块 = 4 字节魔数 ``0x3AE2710F`` + 5 字节原生通道名
@@ -249,7 +249,8 @@ class RHXConnectionConfig:
 class _WaveformLayout:
     """某一时刻 5001 波形流的字布局快照（接收线程只读取该不可变对象）。"""
 
-    slots: tuple[tuple[int, str], ...]
+    amplifier_slots: tuple[tuple[int, str], ...]
+    words_per_frame: int
     high_slots: np.ndarray  # 形状 (C,)，每个活动通道 HIGH 采样字在帧内的下标
     active_channels: tuple[int, ...]  # 形状 (C,)，与 high_slots 一一对应
 
@@ -323,6 +324,9 @@ class RHXClient(BaseDataSource):
         self._num_channels = 0
         self._sample_rate_hz = 0.0
         self._native_names: list[str] = []
+        self._disabled: set[int] = set()
+        self._nonamp_after: dict[str, int] = {}
+        self._nonamp_outputs: tuple[str, ...] = ()
         self._name_to_index: dict[str, int] = {}
         self._raw_name_to_index: dict[bytes, int] = {}
         self._thresholds_uv: dict[int, float] = {}
@@ -419,6 +423,7 @@ class RHXClient(BaseDataSource):
                     channel_index=index,
                     native_name=name,
                     port=name[0],
+                    enabled=index not in self._disabled,
                     threshold_uv=self._thresholds_uv.get(index, -50.0),
                 )
                 for index, name in enumerate(self._native_names)
@@ -431,7 +436,7 @@ class RHXClient(BaseDataSource):
             )
             self._connected = True
             self._last_error = None
-            default_active = list(range(min(16, self._num_channels)))
+            default_active = [c.channel_index for c in channels if c.enabled][:16]
             with self._state_lock:
                 self._active_channels = default_active
             logger.info(
@@ -475,6 +480,7 @@ class RHXClient(BaseDataSource):
                 self._select_available()
             else:
                 self._set_outputs(set(self._active_channels), include_spikes=True)
+            self._nonamp_outputs = self._read_nonamp_outputs()
             self._ensure_data_ports_listening()
             self._rebuild_layout()
             # 通流前先实测一次稳态查询，避免慢设备第一轮就把暂存队列写满。
@@ -572,7 +578,12 @@ class RHXClient(BaseDataSource):
 
         with self._command_lock:
             if not self._running:
-                self._active_channels = validated
+                # 界面启动前会重新传入默认索引，不能把禁用道又选回来。
+                self._active_channels = [i for i in validated if i not in self._disabled]
+                if validated and not self._active_channels:
+                    self._active_channels = [
+                        i for i in range(self._num_channels) if i not in self._disabled
+                    ][:len(validated)]
                 self._layout = None
                 return
             if self.config.read_only:
@@ -589,6 +600,7 @@ class RHXClient(BaseDataSource):
                     with self._publish_lock:
                         self._invalidate_layout()
                     self._set_outputs(set(validated), include_spikes=False)
+                    self._nonamp_outputs = self._read_nonamp_outputs()
                 self._active_channels = validated
                 self._rebuild_layout()
                 if reopen:
@@ -621,7 +633,7 @@ class RHXClient(BaseDataSource):
             flags = self._band_flags[i]
             if flags["high"] != (i in wanted):
                 updates[f"{name}.{_ITEM_BY_FLAG['high']}"] = str(i in wanted).lower()
-            if include_spikes and not flags["spike"]:
+            if include_spikes and i not in self._disabled and not flags["spike"]:
                 updates[f"{name}.{_SPIKE_ITEM_NAME}"] = "true"
         self._write_verified(updates)
         # 重新读全表，不能假定没发命令的道仍沿用旧配置。
@@ -832,14 +844,14 @@ class RHXClient(BaseDataSource):
         """
         counts: list[int] = []
         for offset in range(_MAX_SPI_PORTS):
-            count = self._probe_port_count(chr(ord("a") + offset))
+            count = self._probe_parameter(f"{chr(ord('a') + offset)}.numberamplifierchannels")
             if count is None:
                 break
-            counts.append(count)
+            counts.append(max(0, min(int(_parse_number(count) or 0), RHX_FRAMES_PER_BLOCK)))
 
         native_names: list[str] = []
         for port, count in enumerate(counts):
-            for number in range(max(0, min(count, RHX_FRAMES_PER_BLOCK))):
+            for number in range(count):
                 native_names.append(f"{chr(ord('A') + port)}-{number:03d}")
         self._native_names = native_names
         self._num_channels = len(native_names)
@@ -855,10 +867,52 @@ class RHXClient(BaseDataSource):
                 "RHX 报出的放大器通道数为 0：请确认 RHD 头级已连接且 RHX 中已识别到通道。"
             )
 
-    def _probe_port_count(self, port_letter: str) -> int | None:
-        """探测单个 SPI 端口是否存在及其放大器通道数；端口不存在时返回 ``None``。"""
-        param = f"{port_letter}.numberamplifierchannels"
-        expected_name = "numberamplifierchannels"
+        # 只在设备明确不支持 Enabled 时沿用全启用。TCP 输出开关仍逐项独立读取。
+        self._disabled = set()
+        if self._probe_parameter(f"{native_names[0]}.enabled") is not None:
+            keys = [f"{name}.enabled" for name in native_names]
+            values = self._read_settings(keys)
+            self._disabled = {i for i, key in enumerate(keys) if values[key] == "false"}
+        self._discover_nonamp_channels(counts)
+
+    def _discover_nonamp_channels(self, counts: list[int]) -> None:
+        """Record how many amplifier channels precede each optional output."""
+        self._nonamp_after = {}
+        self._nonamp_outputs = ()
+
+        def probe(name: str, after: int) -> bool:
+            if self._probe_parameter(f"{name}.tcpdataoutputenabled") is None:
+                return False
+            self._nonamp_after[name] = after
+            return True
+
+        # RHX 逐端口先排放大器，每片 RHD 再放三个 AUX 和一个 VDD。
+        if self._controller_type != _STIM_CONTROLLER_TYPE:
+            after = 0
+            for port, count in enumerate(counts):
+                if not count:
+                    continue
+                after += count
+                prefix = chr(ord("A") + port)
+                for chip in range(2):
+                    for aux in range(1, 4):
+                        probe(f"{prefix}-AUX{3 * chip + aux}", after)
+                    probe(f"{prefix}-VDD{chip + 1}", after)
+
+        # 无扩展板时只创建各方向前两路。USB2 从 00 起，其余从 1 / 01 起。
+        usb2 = self._controller_type == "ControllerRecordUSB2"
+        for group in ("ANALOG-IN", "ANALOG-OUT", "DIGITAL-IN", "DIGITAL-OUT"):
+            if group == "ANALOG-OUT" and self._controller_type != _STIM_CONTROLLER_TYPE:
+                continue
+            digital = group.startswith("DIGITAL")
+            for i in range(16 if digital else 8):
+                suffix = str(i if usb2 else i + 1).zfill(2 if digital or usb2 else 1)
+                if not probe(f"{group}-{suffix}", self._num_channels):
+                    break
+
+    def _probe_parameter(self, param: str) -> str | None:
+        """Probe one optional setting without misaligning unlabelled replies."""
+        expected_name = param.rsplit(".", 1)[-1].lower()
         with self._command_lock:
             self._send_commands([f"get {param}", "get runmode"])
             deadline = time.monotonic() + _PORT_PROBE_TIMEOUT_S
@@ -872,7 +926,7 @@ class RHXClient(BaseDataSource):
                     ):
                         break
                     if time.monotonic() >= deadline:
-                        break
+                        raise RHXProtocolError(f"探测 {param} 回执超时")
                     try:
                         chunk = self._require_command_socket().recv(65536)
                     except socket.timeout:
@@ -886,8 +940,10 @@ class RHXClient(BaseDataSource):
                 text = self._command_rx.decode("latin-1")
                 for name, value in _RETURN_MARKER_RE.findall(text):
                     if _marker_matches(name, expected_name):
-                        return int(_parse_number(value) or 0)
-                return None
+                        return value.strip()
+                if "unrecognized parameter" in text.lower():
+                    return None
+                raise RHXProtocolError(f"探测 {param} 回执无效")
             finally:
                 # 哨兵 runmode 已在上方循环中收齐并随缓冲清空，避免残留在 socket 污染后续批量查询。
                 self._command_rx.clear()
@@ -925,10 +981,18 @@ class RHXClient(BaseDataSource):
                 flags[index][flag] = values[key] == "true"
         return flags
 
+    def _read_nonamp_outputs(self) -> tuple[str, ...]:
+        keys = [f"{name}.tcpdataoutputenabled" for name in self._nonamp_after]
+        values = self._read_settings(keys)
+        return tuple(name for name, key in zip(self._nonamp_after, keys) if values[key] == "true")
+
+    def _available_high(self, flags: dict[int, dict[str, bool]]) -> list[int]:
+        return [i for i, f in flags.items() if f["high"] and i not in self._disabled]
+
     def _select_available(self) -> None:
-        enabled = [i for i, flags in self._band_flags.items() if flags["high"]]
+        enabled = self._available_high(self._band_flags)
         if not enabled:
-            raise RHXProtocolError(f"{self.config.waveform_port} 未开启任何 HIGH 波形输出")
+            raise RHXProtocolError(f"{self.config.waveform_port} 请为已启用的放大器开启 HIGH 输出")
         selected = [i for i in self._active_channels if i in enabled]
         self._active_channels = selected or enabled[:len(self._active_channels) or 16]
 
@@ -937,7 +1001,11 @@ class RHXClient(BaseDataSource):
         layout = self._layout
         if layout is None:
             return False
-        keys = [f"{self._native_names[ch]}.{_BAND_ITEM_BY_NAME[band]}" for ch, band in layout.slots]
+        keys = [
+            f"{self._native_names[ch]}.{_BAND_ITEM_BY_NAME[band]}"
+            for ch, band in layout.amplifier_slots
+        ]
+        keys.extend(f"{name}.tcpdataoutputenabled" for name in self._nonamp_outputs)
         return all(value == "true" for value in self._read_settings(keys).values())
 
     def _reserve_pending(self, scan_s: float) -> None:
@@ -972,14 +1040,19 @@ class RHXClient(BaseDataSource):
                     # 只增不减会改变帧宽，旧字间距读出的时间戳不再连续。
                     if changed or self._waveform_resync_streak:
                         flags = self._discover_band_flags()
-                        changed = changed or flags != self._band_flags
+                        nonamp = self._read_nonamp_outputs()
+                        changed = (
+                            changed or flags != self._band_flags or nonamp != self._nonamp_outputs
+                        )
                         if changed and not self._stop_event.is_set():
                             # 整表可能跨越一次换道，不能采用混合回复。
                             flags = self._discover_band_flags()
+                            nonamp = self._read_nonamp_outputs()
                         elif self._waveform_resync_streak >= _MAX_WAVEFORM_RESYNC_STREAK:
+                            remove = "、".join(nonamp) or "除所需 HIGH 和 SPK 外的所有输出"
                             self._stream_failed(
                                 self.config.waveform_port,
-                                "波形流持续无法对齐，请关闭非放大器输出后重新开始采集。",
+                                f"波形流持续无法对齐，请在 Data Output 关闭{remove}后重新连接。",
                             )
                             return
                     with self._publish_lock:
@@ -988,8 +1061,9 @@ class RHXClient(BaseDataSource):
                         if changed:
                             self._invalidate_layout()
                             self._layout_changes += 1
-                            previous = {i for i, f in self._band_flags.items() if f["high"]}
-                            enabled = [i for i, f in flags.items() if f["high"]]
+                            previous = set(self._available_high(self._band_flags))
+                            enabled = self._available_high(flags)
+                            self._nonamp_outputs = nonamp
                             # 原本观察全部输出时，同宽替换仍观察全部，不能只留下交集。
                             if (
                                 previous == set(self._active_channels)
@@ -1046,16 +1120,26 @@ class RHXClient(BaseDataSource):
 
     def _rebuild_layout(self) -> None:
         """根据当前频段开关生成不可变布局快照并原子替换。"""
+        # 禁用的放大器仍占字。板载数字线按方向打包，整组仅占一字。
+        extras: dict[int, int] = {}
+        digital_words = set()
+        for name in self._nonamp_outputs:
+            if name.startswith("DIGITAL-"):
+                digital_words.add(name.rsplit("-", 1)[0])
+            else:
+                after = self._nonamp_after[name]
+                extras[after] = extras.get(after, 0) + 1
         slots: list[tuple[int, str]] = []
+        high_position = {}
+        offset = 0
         for index in range(self._num_channels):
             flags = self._band_flags.get(index, {})
             for band in RHX_BAND_ORDER:
                 if flags.get(band):
+                    if band == "high":
+                        high_position[index] = len(slots) + offset
                     slots.append((index, band))
-
-        high_position = {
-            channel: position for position, (channel, band) in enumerate(slots) if band == "high"
-        }
+            offset += extras.get(index + 1, 0)
         with self._state_lock:
             active = tuple(self._active_channels)
             missing = [channel for channel in active if channel not in high_position]
@@ -1063,7 +1147,8 @@ class RHXClient(BaseDataSource):
                 logger.warning("以下通道的 HIGH 输出未生效，已从波形块中剔除：%s", missing)
             kept_active = tuple(channel for channel in active if channel in high_position)
             layout = _WaveformLayout(
-                slots=tuple(slots),
+                amplifier_slots=tuple(slots),
+                words_per_frame=len(slots) + offset + len(digital_words),
                 high_slots=np.array(
                     [high_position[channel] for channel in kept_active], dtype=np.intp
                 ),
@@ -1527,7 +1612,7 @@ class RHXClient(BaseDataSource):
         if layout is None or epoch != self._layout_epoch:
             buffer.clear()
             return
-        dtype = self._block_dtype(len(layout.slots))
+        dtype = self._block_dtype(layout.words_per_frame)
         block_bytes = dtype.itemsize
         while True:
             if len(buffer) < 4:
@@ -1777,7 +1862,7 @@ class RHXClient(BaseDataSource):
         self._resync_warning_time = now
         self._queue_warning(
             f"{stream}流字节对齐失配，已丢弃累计 {dropped_bytes} 字节并重新同步"
-            "（若持续出现，请检查 RHX 是否还开启了放大器以外的 TCP 输出）"
+            "（若持续出现，请固定 RHX 的 Data Output 设置后重新连接）"
         )
 
 
