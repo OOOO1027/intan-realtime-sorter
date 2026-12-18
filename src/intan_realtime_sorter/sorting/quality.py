@@ -186,20 +186,60 @@ class PeakCounts:
         return self.tally().result(e.fs, e.samples, e.valid)
 
 
-def _crossing_peaks(x: np.ndarray, limits: np.ndarray, fs: float) -> np.ndarray:
-    # 与离线质检相同，一次上穿只取 1.5 ms 内最高点，1 ms 内保留较大的峰。
-    crossings = np.flatnonzero((x[:-1] < limits[1:]) & (x[1:] >= limits[1:])) + 1
+class PolarityState(NamedTuple):
+    """Last retained peaks (sample relative to the cut, height) before the overlap."""
+
+    positive: tuple[int, float] | None = None
+    negative: tuple[int, float] | None = None
+
+
+def _crossing_peaks(
+    x: np.ndarray, limits: np.ndarray, fs: float, lo: int, hi: int,
+    previous: tuple[int, float] | None,
+) -> tuple[np.ndarray, tuple[int, float] | None]:
+    # 向前留出找峰和回弹各 1.5 ms。按过线时刻续算，不能从缓存首点重新合并长串。
+    overlap = math.ceil(0.003 * fs)
+    first = max(1, lo - overlap) if previous is not None else 1
+    crossings = np.flatnonzero(
+        (x[first - 1 : -1] < limits[first:]) & (x[first:] >= limits[first:])
+    ) + first
     search = max(1, int(fs * 0.0015))
     refractory = max(1, int(fs * 0.001))
     peaks: list[int] = []
+    if previous is not None:
+        sample, height = previous
+        peaks.append(lo + sample)
+    carry = None
     for i in crossings.tolist():
         peak = i + int(np.argmax(x[i : i + search]))
         if peaks and peak - peaks[-1] < refractory:
-            if x[peak] > x[peaks[-1]]:
-                peaks[-1] = peak
+            if x[peak] <= height:
+                continue
+            peaks[-1] = peak
         else:
             peaks.append(peak)
-    return np.asarray(peaks, dtype=np.int64)
+        height = x[peak]
+        if i < hi - overlap:
+            carry = (peak - hi, height)
+    return np.asarray(peaks, dtype=np.int64), carry
+
+
+def polarity_window(
+    x: np.ndarray, fs: float, thresholds: np.ndarray, lo: int, hi: int,
+    previous: PolarityState,
+) -> tuple[int, int, PolarityState]:
+    """Resume both crossing chains and count only peaks inside the given sample cut."""
+    limits = np.abs(thresholds)
+    neg, negative = _crossing_peaks(-x, limits, fs, lo, hi, previous.negative)
+    pos, positive = _crossing_peaks(x, limits, fs, lo, hi, previous.positive)
+    pos = pos[(pos >= lo) & (pos < hi)]
+    left = np.searchsorted(neg, pos - round(0.0015 * fs))
+    right = np.searchsorted(neg, pos + round(0.0003 * fs), "right")
+    return (
+        int(np.sum(left == right)),
+        int(np.sum((neg >= lo) & (neg < hi))),
+        PolarityState(positive, negative),
+    )
 
 
 def polarity_counts(
@@ -210,14 +250,9 @@ def polarity_counts(
     hi: int | None = None,
 ) -> tuple[int, int]:
     """Count positive and negative crossings with both rebound limits included."""
-    limits = np.abs(thresholds)
-    neg = _crossing_peaks(-x, limits, fs)
-    pos = _crossing_peaks(x, limits, fs)
-    hi = len(x) if hi is None else hi
-    pos = pos[(pos >= lo) & (pos < hi)]
-    left = np.searchsorted(neg, pos - round(0.0015 * fs))
-    right = np.searchsorted(neg, pos + round(0.0003 * fs), "right")
-    return int(np.sum(left == right)), int(np.sum((neg >= lo) & (neg < hi)))
+    end = len(x) if hi is None else hi
+    pos, neg, _ = polarity_window(x, fs, thresholds, lo, end, PolarityState())
+    return pos, neg
 
 
 def grade_unit(

@@ -20,9 +20,11 @@ from ..sorting.quality import (
     Exposure,
     PeakCounts,
     PeakTally,
+    PolarityState,
     Span,
     grade_unit,
     polarity_counts,
+    polarity_window,
 )
 from .history import Event, History, HistoryWriter, PendingEvent
 from .types import ChannelConfig, SpikeEvent, SpikeSnippet, WaveformBlock
@@ -249,6 +251,7 @@ class _Trace:
     counted: int = 0
     pos: int = 0
     neg: int = 0
+    previous: PolarityState = PolarityState()
 
     def _thresholds(self, size: int) -> np.ndarray:
         # 回弹可能横跨两个判定线生效区间，每个样点沿用当时的值。
@@ -263,13 +266,18 @@ class _Trace:
             end = left
         return limits
 
-    def _counts(self, fs: float, end: int) -> tuple[int, int]:
+    def _counts(self, fs: float, end: int, *, advance: bool = False) -> tuple[int, int]:
         x = np.concatenate([row for _, row in self.chunks])
         origin = self.chunks[-1][0] - len(x)
-        return polarity_counts(x, fs, self._thresholds(len(x)), self.counted - origin, end - origin)
+        pos, neg, carry = polarity_window(
+            x, fs, self._thresholds(len(x)), self.counted - origin, end - origin, self.previous
+        )
+        if advance:
+            self.previous = carry
+        return pos, neg
 
     def _finish(self, fs: float, end: int) -> None:
-        a, b = self._counts(fs, end)
+        a, b = self._counts(fs, end, advance=True)
         self.pos += a
         self.neg += b
         self.counted = end
@@ -281,6 +289,7 @@ class _Trace:
             self.chunks.clear()
         if not self.chunks:
             self.counted = start
+            self.previous = PolarityState()
         if not self.history or self.history[-1][1] != threshold:
             self.history.append((start, threshold))
         end = start + len(row)
