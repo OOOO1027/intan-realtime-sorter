@@ -1852,6 +1852,7 @@ def launch_gui(
     auto_connect: bool = False,
     auto_start: bool = False,
     max_clusters: int = 4,
+    smoke_test: bool = False,
 ) -> int:
     """配置 pyqtgraph 与 PySide6 应用并启动主监控窗口。"""
     # 更细的 GIL 切换粒度，降低接收线程被长任务饿死的概率。
@@ -1877,6 +1878,14 @@ def launch_gui(
     # 防止在外部已创建 QApplication 的场景下局部引用被提前垃圾回收
     app._intan_main_window = window  # type: ignore[attr-defined]
     window.show()
+    if smoke_test:
+        QTimer.singleShot(500, window.close)
+    if owns_app and smoke_test:
+        result = int(app.exec())
+        if result == 0 and not window.isVisible():
+            print("GUI smoke test passed")
+            return 0
+        return result or 1
     if owns_app:
         return int(app.exec())
     return 0

@@ -58,7 +58,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="兼容旧参数；现在默认就不自动连接",
     )
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="启动主窗口并自动关闭，不连接数据源",
+    )
     args = parser.parse_args(argv)
+    if args.smoke_test and (args.auto_connect or args.auto_start or args.list_sorters):
+        parser.error("--smoke-test 不能与自动连接、自动采集或列出算法同时使用")
 
     if args.list_sorters:
         print("当前分选算法（算法 × 模式）：")
@@ -88,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         auto_connect=args.auto_connect or args.auto_start,
         auto_start=args.auto_start,
         max_clusters=args.max_clusters,
+        smoke_test=args.smoke_test,
     )
 
 

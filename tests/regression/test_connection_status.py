@@ -47,7 +47,13 @@ def test_closed_port_revokes_running_status(stream: str) -> None:
             assert _wait_until(lambda: worker.state.get_status_snapshot().running, timeout=2)
             sock = getattr(client, f"_{stream}_sock")
             port = sock.getpeername()[1]
-            sock.shutdown(socket.SHUT_RDWR)
+            # 从模拟设备端结束发送，使空闲的事件流也能收到真实的 EOF。
+            with server.lock:
+                peer = next(
+                    conn for conn in server._connections
+                    if conn.fileno() != -1 and conn.getsockname()[1] == port
+                )
+            peer.shutdown(socket.SHUT_WR)
             assert _wait_until(lambda: not worker.is_running, timeout=1)
             status = worker.state.get_status_snapshot()
             assert not status.running
