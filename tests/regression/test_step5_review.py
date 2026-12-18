@@ -349,6 +349,7 @@ def test_override_waits_for_writable_readback(monkeypatch: pytest.MonkeyPatch) -
             assert server.thresholds[0] == w.state.get_channel_threshold(0) == -50
             assert w.snaps_panel.trace_thr_line.value() == -50
         finally:
+            w.worker.disconnect()
             w.close()
 
 

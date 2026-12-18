@@ -76,6 +76,7 @@ def test_window_mode_is_explicit_and_locked_during_session(qapp) -> None:
             assert set(server.status_on_disconnect.values()) == {"Pending"}
         finally:
             win.close()
+            assert _wait_until(lambda: qapp.processEvents() or not win._op_inflight, 3)
         assert set(server.status_on_disconnect.values()) == {"Disconnected"}
 
 

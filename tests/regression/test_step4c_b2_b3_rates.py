@@ -30,6 +30,7 @@ def test_saturated_channel_cannot_fill_top16(qapp: object, sealed: bool) -> None
         bad, silent = win.state.statistics_copy().epochs[0].channels
         assert bad.saturated_samples == 30000 and bad.effective_samples == 0
         assert bad.status == "已屏蔽" and silent.local_rate_hz == 0
+        win._refresh_rate_summary()
         win.heatmap_panel.top16_btn.click()
         assert win.worker.active_channels == [1]
         assert win.state.excluded_channels() == {0}
@@ -71,6 +72,7 @@ def test_lost_events_without_voltage_show_unknown(qapp: object, sealed: bool) ->
         panel.update_heatmap(rates, [0, 1], {}, state.excluded_channels())
         panel._on_channel_hovered(1)
         assert "未知" in panel._hover_label.text()
+        win._refresh_rate_summary()
         panel.top16_btn.click()
         assert win.worker.active_channels == [0]
         assert state.excluded_channels() == {1} and rates[0] == 0

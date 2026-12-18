@@ -111,6 +111,7 @@ def test_threshold_refusal_is_visible_in_window(qapp) -> None:
             assert "A-000" in win.connection_label.toolTip()
             assert server.thresholds[0] == -50
         finally:
+            win.worker.disconnect()
             win.close()
 
 

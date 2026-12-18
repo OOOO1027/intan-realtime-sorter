@@ -68,6 +68,7 @@ def test_drag_sends_only_final_command_off_ui_thread(qapp: object, action: str) 
                 assert len(calls) == 4
         finally:
             release.set()
+            win.worker.disconnect()
             win.close()
 
 
@@ -99,4 +100,5 @@ def test_rejected_threshold_keeps_confirmed_detection_level(qapp: object) -> Non
             assert win.state.get_channel_threshold(0) == server.thresholds[0] == -50
             assert win.worker.global_threshold_uv == win.threshold_spin.value() == -50
         finally:
+            win.worker.disconnect()
             win.close()

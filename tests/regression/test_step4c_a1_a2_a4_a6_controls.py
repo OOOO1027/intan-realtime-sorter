@@ -77,6 +77,7 @@ def test_partial_threshold_readback(qapp: object, action: str) -> None:
                 assert f"A-{ch:03d} 阈值未确认" in win.connection_label.toolTip()
             assert "未确认" in win.auto_threshold_label.text()
         finally:
+            win.worker.disconnect()
             win.close()
 
 

@@ -25,6 +25,7 @@ def _window() -> Iterator[tuple]:
             assert _wait_until(lambda: "channels" in win.worker.controls.results(), timeout=2)
             yield win, server, client
         finally:
+            win.worker.disconnect()
             win.close()
 
 

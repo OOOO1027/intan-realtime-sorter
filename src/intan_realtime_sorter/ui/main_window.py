@@ -16,7 +16,7 @@ from tempfile import mkdtemp
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -63,7 +63,6 @@ from .snaps_panel import TDTSnapsWorkbench
 from .state import (
     UIStateStore,
     format_firing_rate,
-    select_sorted_channels,
     select_top_active_channels,
 )
 from .theme import (
@@ -163,6 +162,9 @@ class MainWindow(QMainWindow):
         self._manual_threshold_uv = -50.0
         self._showing_preset = False
         self._listen_mode = False
+        self._auto_connect = auto_connect or auto_start
+        self._connect_only = auto_connect and not auto_start
+        self._ready_source: AcquisitionMetadata | None = None
         self._op_inflight = False
         self._op_generation = 0
         self._op_thread: threading.Thread | None = None
@@ -213,10 +215,13 @@ class MainWindow(QMainWindow):
 
         self._update_calibration_controls()
 
-        if auto_connect:
-            self.connect_source()
-            if auto_start and self._worker.is_connected:
-                self.start_acquisition()
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        """Start the requested connection once the window has been shown."""
+        super().showEvent(event)
+        if self._auto_connect:
+            self._auto_connect = False
+            self._listen_mode = True
+            QTimer.singleShot(0, self._try_listen_and_start)
 
     @property
     def state(self) -> UIStateStore:
@@ -486,7 +491,7 @@ class MainWindow(QMainWindow):
             action = menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(True)
-            action.toggled.connect(lambda checked, k=key: self._change_preprocessing(k, checked))
+            action.toggled.connect(partial(self._change_preprocessing, key, action))
         menu.addSeparator()
         self.import_map_action = menu.addAction("导入构型映射表…")
         self.import_map_action.triggered.connect(self._import_channel_map)
@@ -517,10 +522,10 @@ class MainWindow(QMainWindow):
         self.folder_btn = QPushButton("打开目录")
         self.folder_btn.clicked.connect(self._open_export)
         self.folder_btn.hide()
-        status_bar.addPermanentWidget(self.folder_btn)
         self.connection_label = QLabel("已断开")
         self.connection_label.setMaximumWidth(360)
-        status_bar.addWidget(self.connection_label, 1)
+        status_bar.addPermanentWidget(self.connection_label, 1)
+        status_bar.addPermanentWidget(self.folder_btn)
         self.fps_label = QLabel("UI 刷新: 0.0 FPS")
         self.fps_label.setToolTip("UI 是界面。FPS 表示每秒刷新回调次数，不代表每条曲线的更新次数。")
         self.latency_label = QLabel("批计算耗时: 0.00 ms")
@@ -713,6 +718,7 @@ class MainWindow(QMainWindow):
         """两态按钮：未连接 -> 后台连接并采集；采集中 -> 后台断开。"""
         if self._op_inflight:
             return
+        self._connect_only = False
         if (
             self._worker.is_running
             or self._listen_mode
@@ -731,6 +737,8 @@ class MainWindow(QMainWindow):
         self._op_inflight = True
         self._op_label = label
         self.connection_label.setText(label)
+        self.heatmap_panel.set_filter_hint("正在连接" if label == "连接中…" else label)
+        self._set_connection_controls_enabled(False)
         self.access_combo.setEnabled(False)
         self.acquire_btn.setEnabled(False)
         self.acquire_btn.setText(label)
@@ -740,6 +748,15 @@ class MainWindow(QMainWindow):
         self.threshold_spin.setEnabled(False)
         return self._op_generation
 
+    def _set_connection_controls_enabled(self, enabled: bool) -> None:
+        # 这些入口会读取或修改本次连接的配置，连接和断开期间均不等待控制锁。
+        for widget in (
+            self.sorter_combo, self.mode_combo, self.max_clusters_spin, self.calibrate_btn,
+            self.artifact_reject_check, self.prep_btn, self.grid_size_combo, self.recv_buffer_spin,
+            self.heatmap_panel, self.right_tabs,
+        ):
+            widget.setEnabled(enabled)
+
     def _start_connect_task(self) -> None:
         if self._op_inflight:
             return
@@ -748,26 +765,29 @@ class MainWindow(QMainWindow):
         gen = self._begin_op("连接中…")
         self._op_thread = threading.Thread(
             target=self._connect_worker,
-            args=(gen, source_key, buffer_bytes, self.access_combo.currentIndex() == 0),
+            args=(gen, source_key, buffer_bytes, self.access_combo.currentIndex() == 0,
+                  self._connect_only, self._ready_source),
             name="RHXConnectTask",
             daemon=True,
         )
         self._op_thread.start()
 
     def _connect_worker(
-        self, gen: int, source_key: str, buffer_bytes: int, read_only: bool = True
+        self, gen: int, source_key: str, buffer_bytes: int, read_only: bool = True,
+        connect_only: bool = False, ready: AcquisitionMetadata | None = None,
     ) -> None:
         """后台执行连接 + 启动采集；不触碰任何 Qt 控件。"""
         meta = None
         error = ""
         try:
-            source = self._make_source(source_key, read_only, buffer_bytes)
-            if self._closing.is_set():
-                return
-            meta = self._worker.connect(source, defer_display=True)
-            if self._closing.is_set():
-                return
-            self._worker.start_acquisition()
+            if ready is not None and self._worker.is_connected:
+                meta = ready
+            else:
+                source = self._make_source(source_key, read_only, buffer_bytes)
+                if not self._closing.is_set():
+                    meta = self._worker.connect(source, defer_display=not connect_only)
+            if meta is not None and not connect_only and not self._closing.is_set():
+                self._worker.start_acquisition()
         except Exception as exc:
             meta = None
             error = str(exc)
@@ -782,7 +802,8 @@ class MainWindow(QMainWindow):
     def _start_disconnect_task(self) -> None:
         if self._op_inflight:
             return
-        gen = self._begin_op("断开中…")
+        self._ready_source = None
+        gen = self._begin_op("正在恢复 RHX 设置…" if self._closing.is_set() else "断开中…")
         self._op_thread = threading.Thread(
             target=self._disconnect_worker, args=(gen,), name="RHXDisconnectTask", daemon=True
         )
@@ -809,8 +830,16 @@ class MainWindow(QMainWindow):
         if gen != self._op_generation:
             return
         self._op_inflight = False
+        if self._closing.is_set():
+            if self._worker.controls is not None:
+                self._start_disconnect_task()
+            else:
+                self._finish_close(message)
+            return
+        self._set_connection_controls_enabled(True)
         self.acquire_btn.setEnabled(True)
         self._connection_error = message
+        self._ready_source = None
         if not ok or meta is None:
             self.heatmap_panel.set_filter_hint(f"连接或启动失败：{message}", is_error=True)
             if self._listen_mode:
@@ -819,12 +848,18 @@ class MainWindow(QMainWindow):
             return
         self._listen_mode = False
         self._listen_timer.stop()
+        if self._connect_only:
+            self._ready_source = meta
         self._show_source(meta)
 
     def _on_disconnect_finished(self, gen: int, ok: bool, message: str, cleared: bool) -> None:
         if gen != self._op_generation:
             return
         self._op_inflight = False
+        if self._closing.is_set():
+            self._finish_close(message)
+            return
+        self._set_connection_controls_enabled(True)
         self.acquire_btn.setEnabled(True)
         self._listen_mode = False
         self._listen_timer.stop()
@@ -880,15 +915,31 @@ class MainWindow(QMainWindow):
         self._refresh_open_dialogs()
         self._update_calibration_controls()
 
+    def _reject_busy_selection(self, combo: QComboBox, current: str | int) -> bool:
+        # 控件禁用前已经排队的信号仍可到达，退回本次连接实际采用的配置。
+        if not self._op_inflight:
+            return False
+        with QSignalBlocker(combo):
+            combo.setCurrentIndex(combo.findData(current))
+        return True
+
     def _on_sorter_changed(self) -> None:
+        if self._reject_busy_selection(self.sorter_combo, self._algorithm_key):
+            return
         self._algorithm_key = str(self.sorter_combo.currentData() or "pca_gmm")
         self._apply_sorter_selection()
 
     def _on_mode_changed(self) -> None:
+        if self._reject_busy_selection(self.mode_combo, self._mode):
+            return
         self._mode = str(self.mode_combo.currentData() or "single")
         self._apply_sorter_selection()
 
     def _on_max_clusters_changed(self, value: int) -> None:
+        if self._op_inflight:
+            with QSignalBlocker(self.max_clusters_spin):
+                self.max_clusters_spin.setValue(self._max_clusters)
+            return
         self._max_clusters = max(1, int(value))
         self._worker.set_max_clusters(self._max_clusters)
         self.heatmap_panel.set_filter_hint(
@@ -896,7 +947,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_calibrate_clicked(self) -> None:
-        if not self._current_requires_calibration():
+        if self._op_inflight or not self._current_requires_calibration():
             return
         # 点击「校准完成」或「校准分选」后按钮先恢复为「校准分选」，再开始新一轮校准
         self._calibration_done = False
@@ -1006,7 +1057,9 @@ class MainWindow(QMainWindow):
         self.snaps_panel.reset_data()
         self._refresh_rate_summary()
         self._refresh_auto_threshold_label()
-        if auto_threshold and self.worker.controls is not None:
+        if self.worker.thresholds_deferred:
+            hint = toast = "已清除当前数据，阈值预设下次开始时生效"
+        elif auto_threshold and self.worker.controls is not None:
             hint = toast = "已清除当前数据，按 RHX 读回值启动自动阈值重估"
         elif auto_threshold:
             hint = "已清除当前数据；自动阈值已重置为初始值，将按新数据重新估计"
@@ -1022,6 +1075,10 @@ class MainWindow(QMainWindow):
         self._sync_controls_state()
 
     def _on_recv_buffer_changed(self, value: float) -> None:
+        if self._op_inflight:
+            with QSignalBlocker(self.recv_buffer_spin):
+                self.recv_buffer_spin.setValue(self._recv_buffer_bytes / (1024 * 1024))
+            return
         self._recv_buffer_bytes = int(round(float(value) * 1024 * 1024))
         self._settings["recv_buffer_mb"] = float(value)
         saved = save_settings(self._settings)
@@ -1211,11 +1268,15 @@ class MainWindow(QMainWindow):
         self._refresh_overrides()
 
     def _import_channel_map(self) -> None:
+        if self._op_inflight:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "导入构型映射表", "", "CSV (*.csv)")
         if path:
             self._change_channel_map(Path(path))
 
     def _change_channel_map(self, path: Path | None) -> None:
+        if self._op_inflight:
+            return
         try:
             result = self._worker.set_channel_map(path)
         except (OSError, ValueError) as exc:
@@ -1230,12 +1291,23 @@ class MainWindow(QMainWindow):
             self._refresh_snaps()
         self.statusBar().showMessage(f"{basis} · {result}", 6000)
 
-    def _change_preprocessing(self, key: str, checked: bool) -> None:
+    def _reject_busy_toggle(self, control: QAction | QCheckBox, checked: bool) -> bool:
+        if not self._op_inflight:
+            return False
+        with QSignalBlocker(control):
+            control.setChecked(not checked)
+        return True
+
+    def _change_preprocessing(self, key: str, action: QAction, checked: bool) -> None:
+        if self._reject_busy_toggle(action, checked):
+            return
         self._worker.set_preprocessing(**{key: checked})
         self._last_heatmap_t = 0
         self.statusBar().showMessage("预处理已变更，开始新段。之前的结果仍可导出。", 5000)
 
     def _adjust_threshold(self, delta: float) -> None:
+        if self._op_inflight:
+            return
         ch = self.snaps_panel.focused_channel
         value = self._state.get_channel_threshold(ch, self._worker.global_threshold_uv) + delta
         self._set_override(ch, min(-5, max(-500, value)))
@@ -1281,11 +1353,15 @@ class MainWindow(QMainWindow):
         )
 
     def _open_snaps(self, channel: int) -> None:
+        if self._op_inflight:
+            return
         self.snaps_panel.set_channel(channel)
         self.right_tabs.setCurrentWidget(self.snaps_panel)
         self._refresh_snaps()
 
     def _join_snaps(self) -> None:
+        if self._op_inflight:
+            return
         ch = self.snaps_panel.focused_channel
         active = self._worker.active_channels
         if ch not in active:
@@ -1293,6 +1369,8 @@ class MainWindow(QMainWindow):
         self._refresh_snaps()
 
     def _refresh_snaps(self) -> None:
+        if self._op_inflight:
+            return
         panel = self.snaps_panel
         ch = panel.focused_channel
         outputs = self._worker.read_only_outputs()
@@ -1314,12 +1392,16 @@ class MainWindow(QMainWindow):
             self._last_heatmap_t = 0
 
     def _on_artifact_rejection_toggled(self, checked: bool) -> None:
+        if self._reject_busy_toggle(self.artifact_reject_check, checked):
+            return
         self._worker.set_artifact_rejection(bool(checked))
         self.heatmap_panel.set_filter_hint(
             "已开启同步伪迹抑制（±0.3 ms / ≥50% 通道）" if checked else "已关闭同步伪迹抑制"
         )
 
     def _on_grid_size_changed(self) -> None:
+        if self._reject_busy_selection(self.grid_size_combo, self._grid_size):
+            return
         new_size = int(self.grid_size_combo.currentData() or 16)
         self._grid_size = new_size
         self.heatmap_panel.set_grid_size(new_size)
@@ -1374,7 +1456,17 @@ class MainWindow(QMainWindow):
         self._last_heatmap_t = 0
         self._sync_controls_state()
 
+    def _ranking_ready(self) -> bool:
+        if self._op_inflight:
+            return False
+        if self._epoch is None or self._display_revision != self._state.display_revision:
+            self.heatmap_panel.set_filter_hint("等待本段统计")
+            return False
+        return True
+
     def _on_top_n_requested(self, top_n: int) -> None:
+        if not self._ranking_ready():
+            return
         target_size = 32 if top_n >= 32 else 16
         if self._grid_size != target_size:
             idx = self.grid_size_combo.findData(target_size)
@@ -1387,12 +1479,8 @@ class MainWindow(QMainWindow):
 
         outputs = self._worker.read_only_outputs()
         excluded = self._state.excluded_channels()
-        order = self._ranking
-        if not order and self._epoch is None:
-            rates = self._state.get_firing_rates()
-            order = select_top_active_channels(rates, top_n=len(rates))
         top_channels = [
-            ch for ch in order if ch not in excluded and (outputs is None or ch in outputs)
+            ch for ch in self._ranking if ch not in excluded and (outputs is None or ch in outputs)
         ][:target_size]
         if not top_channels:
             self.heatmap_panel.set_filter_hint("当前暂无可用通道数据", is_error=True)
@@ -1404,19 +1492,9 @@ class MainWindow(QMainWindow):
         )
 
     def _on_sorted_only_requested(self) -> None:
-        excluded = self._state.excluded_channels()
-        if self._epoch is not None:
-            sorted_channels = sorted(self._primary_counts.keys() - excluded)
-        else:
-            sorted_channels = select_sorted_channels(
-                {k: v for k, v in self._state.get_templates_map().items() if k not in excluded},
-                {
-                    k: v
-                    for k, v in self._state.get_observed_units_map().items()
-                    if k not in excluded
-                },
-                max_count=len(self._state.channels),
-            )
+        if not self._ranking_ready():
+            return
+        sorted_channels = sorted(self._primary_counts.keys() - self._state.excluded_channels())
         if not sorted_channels:
             self.heatmap_panel.set_filter_hint(
                 "暂未发现已分选出单元的通道（请先校准分选或选择支持聚类的算法）",
@@ -1429,6 +1507,8 @@ class MainWindow(QMainWindow):
         )
 
     def _on_reset_channels_requested(self) -> None:
+        if self._op_inflight:
+            return
         total = self._state.get_status_snapshot().total_channels
         outputs = self._worker.read_only_outputs()
         candidates = sorted(outputs) if outputs is not None else range(total)
@@ -1510,7 +1590,7 @@ class MainWindow(QMainWindow):
         self.access_combo.setEnabled(not active and not connected)
         self.source_combo.setEnabled(not active)
         self.acquire_btn.setEnabled(True)
-        self.acquire_btn.setText("断开" if active else "连接")
+        self.acquire_btn.setText("断开" if active else "开始" if self._ready_source else "连接")
         self.calibrate_btn.setEnabled(
             connected
             and running
@@ -1852,12 +1932,27 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def _finish_close(self, message: str) -> None:
+        if message:
+            QMessageBox.warning(self, "请核对 RHX 设置", message)
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        """Keep the window responsive until writable RHX settings are restored."""
         self._closing.set()
-        self._grades.shutdown(wait=True, cancel_futures=True)
-        self._ui_timer.stop()
         self._listen_timer.stop()
         self._listen_mode = False
+        if self._worker.controls is not None or (
+            self._op_inflight and self.access_combo.currentIndex() == 1
+        ):
+            event.ignore()
+            if not self._op_inflight:
+                self._start_disconnect_task()
+            else:
+                self.connection_label.setText("正在恢复 RHX 设置…")
+            return
+        self._grades.shutdown(wait=True, cancel_futures=True)
+        self._ui_timer.stop()
         self._op_generation += 1
         self._op_inflight = False
         if self._op_thread is not None:

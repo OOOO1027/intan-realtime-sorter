@@ -527,6 +527,7 @@ def test_b04_writable_join_updates_waveform_outputs(qapp: object) -> None:
             assert 23 in w.worker.active_channels and server.flags[23, "high"]
             assert 0 not in w.worker.active_channels and not server.flags[0, "high"]
         finally:
+            w.worker.disconnect()
             w.close()
 
 

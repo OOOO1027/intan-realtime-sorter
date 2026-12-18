@@ -32,4 +32,5 @@ def test_unconfirmed_receipts_fit_status(qapp: object, size: tuple[int, int]) ->
             assert "滚动" not in w.auto_threshold_label.text()
             assert tuple(w.size().toTuple()) == size
         finally:
+            w.worker.disconnect()
             w.close()
