@@ -483,6 +483,8 @@ class AcquisitionWorker:
 
     def _configure_model(self, model: BaseSpikeSorter) -> None:
         model.configure(self._state.sample_rate_hz, self._global_threshold_uv)
+        if hasattr(model, "fit_on_peak_count"):
+            model.fit_on_peak_count = getattr(self._source, "fit_on_peak_count", False)
         for ch in self._observed_channels():
             model.set_channel_threshold(
                 ch, self._effective_threshold(ch, self._global_threshold_uv)

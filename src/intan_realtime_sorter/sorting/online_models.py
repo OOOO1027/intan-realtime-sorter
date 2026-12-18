@@ -33,6 +33,13 @@ class _OnlineFits:
     """每个分选实例独立拥有拟合线程，停用后可在下次采集时重建。"""
 
     _executor: ThreadPoolExecutor | None = None
+    fit_on_peak_count = False
+
+    def _learn(self, model: _RollingModel, feature: np.ndarray) -> None:
+        model.add(feature)
+        # 读文件时由分选线程按峰数更新，下一峰立即用新模型。现场采集仍异步拟合。
+        if self.fit_on_peak_count and model.pending:
+            model.fit()
 
     def _request_fit(self, model: _RollingModel) -> None:
         if self._executor is None:
@@ -426,7 +433,7 @@ class OnlineGMMSorter(_OnlineSorterBase):
                     feature_coords=coords,
                 )
             )
-            model.add(snip.waveform_uv)
+            self._learn(model, snip.waveform_uv)
         for ch in sorted(self._models):
             if self._models[ch].pending:
                 self._request_fit(self._models[ch])
@@ -491,7 +498,7 @@ class _OnlineSpatialBase(_OnlineFits, SpatialMultiChannelSorter):
                         feature_coords=coords,
                     )
                 )
-                model.add(feat)
+                self._learn(model, feat)
         for gid in sorted(self._group_models):
             if self._group_models[gid].pending:
                 self._request_fit(self._group_models[gid])

@@ -147,3 +147,34 @@ def test_silent_output_listed_in_export(tmp_path: Path) -> None:
     assert e["event_channels"] == ["A-001"]
     assert e["channels"] == ["A-000", "A-001"]
     assert "仅事件通道 A-001" in describe_export(report)
+
+
+@pytest.mark.parametrize("algorithm", ["online_gmm", "online_gmm_multichannel"])
+def test_file_fit_uses_peak_count_not_poll_timing(tmp_path: Path, algorithm: str) -> None:
+    """The sixteenth peak trains the model even when the next arrives in the same call."""
+    from test_b07_replay import _recording
+    from test_rhx_client import _wait_until
+
+    from devtools.replay_source import RHDReplaySource
+    from intan_realtime_sorter.ui.worker import AcquisitionWorker
+
+    folder = _recording(tmp_path)
+    x = np.random.default_rng(100).normal(0, 8, 20 * 128).astype("<i2")
+    times = np.arange(20) * 128 + 50
+    times[15] += 60  # 峰后窗越过包尾，第 16 和 17 个峰可能在同一包完成检测。
+    x[times] -= 510
+    x.tofile(folder / "amplifier.dat")
+    np.arange(x.size, dtype="<i4").tofile(folder / "time.dat")
+    for speed in (0, 1):
+        worker = AcquisitionWorker(UIStateStore(1), algorithm, max_clusters=1)
+        try:
+            worker.connect(RHDReplaySource(folder, speed=speed, bandpass=False))
+            worker.start_acquisition()
+            assert _wait_until(lambda: not worker.is_running, timeout=3)
+            (e,) = worker.state.statistics_copy().epochs
+            assert [row.timestamp_sample for row in e.events] == times.tolist()
+            assert [row.unit_or_spike_id for row in e.events] == [0] * 16 + [1] * 4
+            if algorithm.endswith("multichannel"):
+                assert [row.unit_or_spike_id for row in e.single_events] == [0] * 16 + [1] * 4
+        finally:
+            worker.disconnect()
