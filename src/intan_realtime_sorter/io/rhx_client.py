@@ -264,6 +264,13 @@ class _WaveformBytes(bytearray):
     epoch: int
 
 
+@dataclass(slots=True)
+class _ClockedBlock(WaveformBlock):
+    """Carry the decode-time clock through pending checks and channel changes."""
+
+    clock_id: int
+
+
 class RHXClient(BaseDataSource):
     """Intan RHX 实时 TCP 客户端（5000 控制 / 5001 波形 / 5002 Spike）。
 
@@ -281,10 +288,10 @@ class RHXClient(BaseDataSource):
                 f"block_size 不能设为 {self.config.block_size}"
             )
 
-        self._waveform_buffer: BoundedRingBuffer[WaveformBlock] = BoundedRingBuffer(
+        self._waveform_buffer: BoundedRingBuffer[_ClockedBlock] = BoundedRingBuffer(
             self.config.waveform_buffer_capacity
         )
-        self._spike_buffer: BoundedRingBuffer[SpikeEvent] = BoundedRingBuffer(
+        self._spike_buffer: BoundedRingBuffer[tuple[int | None, SpikeEvent]] = BoundedRingBuffer(
             self.config.spike_buffer_capacity
         )
 
@@ -296,7 +303,7 @@ class RHXClient(BaseDataSource):
         self._publish_lock = threading.Lock()
         self._layout_epoch = 0
         self._layout_thread: threading.Thread | None = None
-        self._pending_blocks: BoundedRingBuffer[WaveformBlock] = BoundedRingBuffer(
+        self._pending_blocks: BoundedRingBuffer[_ClockedBlock] = BoundedRingBuffer(
             self.config.waveform_buffer_capacity
         )
         self._metadata: AcquisitionMetadata | None = None
@@ -364,6 +371,8 @@ class RHXClient(BaseDataSource):
         self._gap_samples = self._layout_gap_samples = 0
         self._layout_changes = 0
         self._next_sample: int | None = None
+        self._clock_id = 0
+        self._previous_end = 0
         self._layout_transition = False
         self._waveform_bytes_received = 0
         self._spike_bytes_received = 0
@@ -471,6 +480,9 @@ class RHXClient(BaseDataSource):
             self._reserve_pending(time.monotonic() - started)
 
         self._last_waveform_release = 0.0
+        # 重启接收不复用上次的两路时钟标签。
+        if self._next_sample is not None:
+            self._advance_clock()
         self._next_sample = None
         self._layout_transition = False
         self._pending_blocks.clear()
@@ -637,10 +649,18 @@ class RHXClient(BaseDataSource):
                 self._metadata.channels[channel_index].threshold_uv = actual
 
     def poll_waveform_blocks(self, max_blocks: int = 32) -> list[WaveformBlock]:
+        return [block for _, block in self.poll_clocked_waveforms(max_blocks)]
+
+    def poll_clocked_waveforms(self, max_blocks: int = 32) -> list[tuple[int, WaveformBlock]]:
+        """Return the clock assigned at decode, even after delayed layout checks."""
         self._flush_warnings()
-        return self._waveform_buffer.pop_all(max_blocks)
+        return [(b.clock_id, b) for b in self._waveform_buffer.pop_all(max_blocks)]
 
     def poll_spike_events(self, max_events: int = 4096) -> list[SpikeEvent]:
+        return [event for _, event in self.poll_clocked_events(max_events)]
+
+    def poll_clocked_events(self, max_events: int = 4096) -> list[tuple[int | None, SpikeEvent]]:
+        """Return events with ambiguous reset intervals explicitly unassigned."""
         self._flush_warnings()
         return self._spike_buffer.pop_all(max_events)
 
@@ -922,7 +942,7 @@ class RHXClient(BaseDataSource):
         capacity = math.ceil(2 * window * self._sample_rate_hz / RHX_FRAMES_PER_BLOCK)
         if capacity <= self._pending_blocks.capacity:
             return
-        larger: BoundedRingBuffer[WaveformBlock] = BoundedRingBuffer(capacity)
+        larger: BoundedRingBuffer[_ClockedBlock] = BoundedRingBuffer(capacity)
         for block in self._pending_blocks.pop_all():
             larger.push(block)
         self._pending_blocks = larger
@@ -1528,6 +1548,11 @@ class RHXClient(BaseDataSource):
                 self._publish_runs(ticks, counts, layout)
             del buffer[:block_bytes]
 
+    def _advance_clock(self) -> None:
+        # 两个端口独立传输，回退后与旧段重叠的事件仅凭时间戳不能定圈。
+        self._previous_end = max(self._previous_end, self._next_sample or 0)
+        self._clock_id += 1
+
     def _publish_runs(
         self, ticks: np.ndarray, counts: np.ndarray | None, layout: _WaveformLayout
     ) -> None:
@@ -1536,6 +1561,8 @@ class RHXClient(BaseDataSource):
         for lo, hi in zip([0, *cuts], [*cuts, len(ticks)]):
             start = int(ticks[lo])
             if self._next_sample is not None:
+                if start < self._next_sample:
+                    self._advance_clock()
                 delta = (start - self._next_sample + 2**31) % 2**32 - 2**31
                 if delta > 0:
                     self._record_gap(
@@ -1550,7 +1577,7 @@ class RHXClient(BaseDataSource):
                     self._discard_pending(1)
                     self._pending_dropped_blocks += 1
                 target.push(
-                    WaveformBlock(
+                    _ClockedBlock(
                         start,
                         self._sample_rate_hz,
                         np.array(layout.active_channels, dtype=np.int32),
@@ -1559,6 +1586,7 @@ class RHXClient(BaseDataSource):
                             self.config.adc_zero_offset,
                             self.config.adc_to_uv_scale,
                         ),
+                        clock_id=self._clock_id,
                     )
                 )
 
@@ -1622,12 +1650,11 @@ class RHXClient(BaseDataSource):
             if consumed == 0:
                 self._resync_spikes(buffer)
                 continue
+            with self._publish_lock:
+                clock_id, previous_end = self._clock_id, self._previous_end
             for timestamp, channel_index, spike_id in events:
-                self._spike_buffer.push(
-                    SpikeEvent(
-                        timestamp=timestamp, channel_index=channel_index, spike_id=spike_id
-                    )
-                )
+                clock = None if timestamp < previous_end else clock_id
+                self._spike_buffer.push((clock, SpikeEvent(timestamp, channel_index, spike_id)))
             del buffer[:consumed]
 
     def _decode_spike_chunks(
