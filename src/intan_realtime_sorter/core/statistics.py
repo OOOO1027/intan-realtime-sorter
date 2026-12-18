@@ -27,6 +27,7 @@ from ..sorting.quality import (
     polarity_counts,
     polarity_window,
 )
+from .channel_map import ChannelLayout
 from .history import Event, History, HistoryWriter, PendingEvent
 from .types import ChannelConfig, SpikeEvent, SpikeSnippet, WaveformBlock
 
@@ -148,6 +149,7 @@ class EpochSnapshot:
     single_units: Sequence[UnitSummary]
     sample_rate_hz: float
     active_groups: int
+    layout: ChannelLayout = ChannelLayout()
 
     _unit_index: Mapping[int, tuple[UnitSummary, ...]] | None = field(
         default=None, init=False, repr=False, compare=False
@@ -158,15 +160,17 @@ class EpochSnapshot:
         """Index this cut once, sharing joint groups across their four-channel scope."""
         if self._unit_index is not None:
             return self._unit_index
-        width = 1 if self.grouping == "单通道独立" else 4
         groups = defaultdict(list)
         for unit in self.units:
-            groups[unit.channel_index // width].append(unit)
+            ch = unit.channel_index
+            members = (ch,) if self.grouping == "单通道独立" else self.layout.members(
+                ch, len(self.channels)
+            )
+            groups[members].append(unit)
         rows = {}
-        for index, units in groups.items():
+        for members, units in groups.items():
             group = tuple(units)
-            start = index * width
-            for ch in range(start, min(start + width, len(self.channels))):
+            for ch in members:
                 rows[ch] = group
         result = MappingProxyType(rows)
         object.__setattr__(self, "_unit_index", result)
@@ -516,6 +520,7 @@ class _Epoch:
     harmonics: list[tuple[int, tuple[float, ...]]] = field(default_factory=list)
     input_peaks: int = 0
     losses: Counter = field(default_factory=Counter)
+    layout: ChannelLayout = ChannelLayout()
 
     @property
     def as_of_sample(self) -> int | None:
@@ -527,22 +532,27 @@ class _Epoch:
         """Return the ownership scope for a positive label."""
         return self.algorithm.endswith("_multichannel") or self.algorithm == "spatial_pca_gmm"
 
-
-def _group_key(ch: int, uid: int, joint: bool) -> tuple[int, int]:
-    return (ch // 4 if joint else ch), uid
+    def group_key(self, ch: int, uid: int, joint: bool) -> tuple[int, int]:
+        """Separate repeated labels across independent models."""
+        if not joint:
+            return ch, uid
+        return (self.layout.groups[ch][0] if self.layout.groups else ch // 4), uid
 
 
 class SessionStatisticsEngine:
     """Append data under the state lock and seal complete epochs exactly once."""
 
     def __init__(
-        self, sample_rate: float, channels: Sequence[ChannelConfig], session_id: int, algorithm: str
+        self, sample_rate: float, channels: Sequence[ChannelConfig], session_id: int,
+        algorithm: str, layout: ChannelLayout = ChannelLayout(),
     ) -> None:
         self.fs = float(sample_rate)
         self.names = tuple(c.native_name for c in channels)
         self.session_id = session_id
         self._writer = HistoryWriter()
-        self.current = _Epoch(algorithm, "start", History(self._writer), History(self._writer))
+        self.current = _Epoch(
+            algorithm, "start", History(self._writer), History(self._writer), layout=layout
+        )
         self._sealed: list[EpochSnapshot] = []
         self._pending = History[PendingEvent](self._writer)
         self._waiting: list[PendingEvent] = []
@@ -609,7 +619,7 @@ class SessionStatisticsEngine:
         if not e.stopped:
             return len(e.main.groups)
         joint = e.joint
-        return len({_group_key(ch, uid, joint) for ch, uid in e.main.sums if ch not in e.stopped})
+        return len({e.group_key(ch, uid, joint) for ch, uid in e.main.sums if ch not in e.stopped})
 
     def active_summary(self) -> dict:
         """Return current channel-seconds without re-grading waveforms on the UI thread."""
@@ -838,8 +848,7 @@ class SessionStatisticsEngine:
         e = self.current
         times = {(ch,): PeakCounts(e.coverage[ch])}
         if joint:
-            base = ch // 4 * 4
-            others = [i for i in range(base, min(base + 4, len(self.names))) if i != ch]
+            others = [i for i in e.layout.members(ch, len(self.names)) if i != ch]
             for n in range(1, len(others) + 1):
                 for subset in combinations(others, n):
                     ids = tuple(sorted((ch, *subset)))
@@ -881,7 +890,7 @@ class SessionStatisticsEngine:
                 if ch not in e.channel_times:
                     e.channel_times[ch] = PeakCounts(e.coverage[ch])
             if uid > 0:
-                key = _group_key(ch, uid, joint)
+                key = e.group_key(ch, uid, joint)
                 if key not in groups:
                     groups[key] = self._group(ch, template, joint)
                 groups[key].add_channel(ch)
@@ -895,7 +904,7 @@ class SessionStatisticsEngine:
             if not single:
                 self._add_peak(ts, e.channel_times[ch])
             if uid > 0:
-                for counts in groups[_group_key(ch, uid, joint)].times.values():
+                for counts in groups[e.group_key(ch, uid, joint)].times.values():
                     self._add_peak(ts, counts)
 
     def _defer(self, rows: list[PendingEvent]) -> None:
@@ -1056,11 +1065,12 @@ class SessionStatisticsEngine:
             self._channels(),
             tuple(e.references),
             tuple(e.harmonics),
-            "按编号相邻假定" if joint else "单通道独立",
+            ("构型映射表" if e.layout.groups else "按编号相邻假定") if joint else "单通道独立",
             e.single_events.cut(sealed),
             units(e.single),
             self.fs,
             self.active_group_count(),
+            e.layout,
         )
 
     def new_epoch(
@@ -1069,6 +1079,7 @@ class SessionStatisticsEngine:
         reason: str,
         clock_id: int | None = None,
         replay_pass: int | None = None,
+        layout: ChannelLayout | None = None,
     ) -> None:
         """Seal before evicting traces. Empty control changes do not invent sample ranges."""
         e = self.current
@@ -1081,6 +1092,7 @@ class SessionStatisticsEngine:
             e.single_events,
             e.clock_id if clock_id is None else clock_id,
             e.replay_pass if replay_pass is None else replay_pass,
+            layout=layout if layout is not None else e.layout,
         )
         if reason in ("stop", "end"):
             for r in chain(*(batch for _, batch in self._deferred), self._waiting):

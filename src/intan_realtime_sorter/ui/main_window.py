@@ -488,7 +488,14 @@ class MainWindow(QMainWindow):
             action.setChecked(True)
             action.toggled.connect(lambda checked, k=key: self._change_preprocessing(k, checked))
         menu.addSeparator()
+        self.import_map_action = menu.addAction("导入构型映射表…")
+        self.import_map_action.triggered.connect(self._import_channel_map)
+        self.remove_map_action = menu.addAction("移除构型映射表")
+        self.remove_map_action.setEnabled(False)
+        self.remove_map_action.triggered.connect(lambda: self._change_channel_map(None))
+        menu.addSeparator()
         menu.addAction("改变以上选项将开始新段").setEnabled(False)
+        self.mode_combo.setToolTip("四通道联合 · 按编号相邻假定。可在预处理中导入构型表。")
         prep.setMenu(menu)
         self.export_btn = QPushButton("导出")
         self.export_btn.setToolTip("导出整个会话，含清除前的分段。保存前可查看各段范围。")
@@ -1202,6 +1209,26 @@ class MainWindow(QMainWindow):
             self._worker.active_channels[0] if self._worker.active_channels else 0
         )
         self._refresh_overrides()
+
+    def _import_channel_map(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "导入构型映射表", "", "CSV (*.csv)")
+        if path:
+            self._change_channel_map(Path(path))
+
+    def _change_channel_map(self, path: Path | None) -> None:
+        try:
+            result = self._worker.set_channel_map(path)
+        except (OSError, ValueError) as exc:
+            self._report_error("构型导入失败", str(exc))
+            return
+        self.remove_map_action.setEnabled(path is not None)
+        basis = f"构型映射表 · {path.name}" if path else "按编号相邻假定"
+        self.mode_combo.setToolTip(f"四通道联合 · {basis}")
+        self._refresh_rate_summary()
+        self._refresh_open_dialogs()
+        if self.right_tabs.currentWidget() is self.snaps_panel:
+            self._refresh_snaps()
+        self.statusBar().showMessage(f"{basis} · {result}", 6000)
 
     def _change_preprocessing(self, key: str, checked: bool) -> None:
         self._worker.set_preprocessing(**{key: checked})

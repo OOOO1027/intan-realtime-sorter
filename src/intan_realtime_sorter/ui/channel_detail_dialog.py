@@ -76,6 +76,11 @@ class ChannelDetailDialog(QDialog):
         close_btn.clicked.connect(self.close)
         top_bar.addWidget(close_btn)
         root.addLayout(top_bar)
+        self.identity_label = QLabel()
+        self.identity_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.identity_label.setWordWrap(True)
+        self.identity_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.identity_label)
 
         self.isi_stats_label = QLabel("校准期违规率：— | 实时违规率（< 2 ms）：0.00%")
         self.isi_stats_label.setObjectName("MutedLabel")
@@ -161,6 +166,7 @@ class ChannelDetailDialog(QDialog):
 
     def refresh(self) -> None:
         snap = self._state.get_channel_detail_snapshot(self._channel_index)
+        self.identity_label.setText(self._state.channel_identity(self._channel_index))
         self.setWindowTitle(f"通道详情分析 — {snap.channel_name} (Ch {snap.channel_index})")
 
         sorted_units = sorted(

@@ -8,10 +8,12 @@ from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 
-from ..core.types import AcquisitionMetadata, SpikeEvent, UnitTemplate, WaveformBlock
+from ..core.channel_map import ChannelMap
+from ..core.types import AcquisitionMetadata, ProbeGeometry, SpikeEvent, UnitTemplate, WaveformBlock
 from ..io.base import BaseDataSource
 from ..io.rhx_client import RHXClient
 from ..sorting import BaseSpikeSorter, create_sorter
@@ -62,6 +64,8 @@ class AcquisitionWorker:
         self._source: BaseDataSource | None = None
         self.controls: ControlQueue | None = None
         self._metadata: AcquisitionMetadata | None = None
+        self._channel_map = ChannelMap()
+        self._geometry: ProbeGeometry | None = None
         self._pending_source: tuple[AcquisitionMetadata, list[int]] | None = None
         self.disconnect_notice = ""
         self._active_channels: list[int] = list(state.get_active_channels())
@@ -132,6 +136,36 @@ class AcquisitionWorker:
             car=self._pre.car,
             mask_bad_channels=self._pre.mask_bad_channels,
         )
+
+    def set_channel_map(self, path: str | Path | None) -> str:
+        """Validate before switching. A finished session keeps its original wiring."""
+        mapping = ChannelMap(path)
+        meta = self._metadata
+        layout = mapping.bind(meta) if meta else None
+        with self._control_lock, self._sorter_lock:
+            if meta is not self._metadata:
+                raise ValueError("数据源已切换，请重新导入构型表")
+            if self._channel_map.version == mapping.version:
+                return "构型表未变化"
+            if layout is None or not self.can_override:
+                self._channel_map = mapping
+                return "下次连接生效"
+            geometry = layout.geometry()
+            self._state.new_epoch("channel_map", layout=layout)
+            self._channel_map = mapping
+            self._geometry = geometry
+            self._cancel_calibration()
+            self._finish_fits(cancel=True)
+            for model in self._models():
+                context = detection_context(model)
+                model.reset()
+                self._configure_model(model)
+                begin_segment(model, context)
+            self._state.clear_sorting_state()
+            self._state.set_calibration_status(
+                False, 0, "构型已变更", is_calibrated=self._sorter.is_calibrated
+            )
+            return "已开始新段，之前的结果仍可导出"
 
     def set_preprocessing(
         self,
@@ -308,7 +342,9 @@ class AcquisitionWorker:
         self._all_waveforms = getattr(source, "analyze_all", False)
         read = getattr(source, "get_channel_impedances", None)
         impedances = read() if read else {}
-        self._state.set_metadata(meta)
+        layout = self._channel_map.bind(meta)
+        self._geometry = layout.geometry()
+        self._state.set_metadata(meta, layout)
         self._pre.classes = self._state.set_signal_metadata(impedances, self._all_waveforms)
         self._restart_preprocessing()
         if self._all_waveforms and self._pre.mask_bad_channels:
@@ -684,7 +720,7 @@ class AcquisitionWorker:
         return True
 
     def _configure_model(self, model: BaseSpikeSorter) -> None:
-        model.configure(self._state.sample_rate_hz, self._global_threshold_uv)
+        model.configure(self._state.sample_rate_hz, self._global_threshold_uv, self._geometry)
         if hasattr(model, "fit_on_peak_count"):
             model.fit_on_peak_count = getattr(self._source, "fit_on_peak_count", False)
         for ch, level in self._local_thresholds(self._observed_channels()).items():
@@ -961,7 +997,7 @@ class AcquisitionWorker:
             context = detection_context(model)
             if default_uv is not None:
                 # 同时更新未出现通道的默认值。configure 会重建检峰器，随后恢复边界。
-                model.configure(self._state.sample_rate_hz, default_uv)
+                model.configure(self._state.sample_rate_hz, default_uv, self._geometry)
             begin_segment(model, context)
         if self._calib_task is not None:
             self._cancel_calibration()

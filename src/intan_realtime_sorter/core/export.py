@@ -7,6 +7,7 @@ import json
 from contextlib import ExitStack
 from pathlib import Path
 
+from .channel_map import MAP_COLUMNS
 from .statistics import (
     ChannelSummary,
     EpochSnapshot,
@@ -54,12 +55,15 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
     ids = ["session_id", "epoch_id", "clock_id", "replay_pass"]
     columns = {
         "events": Event._fields,
-        "channels": ("native_name", *ChannelSummary._fields, "exposure_intervals"),
+        "channels": (
+            "native_name", *ChannelSummary._fields, "exposure_intervals", *MAP_COLUMNS,
+            "map_sha256", "joint_channels",
+        ),
         "units": UnitSummary._fields,
         "skips": Skip._fields,
         "gaps": ("start_sample", "end_sample"),
     }
-    if any(e.grouping == "按编号相邻假定" for e in report.epochs):
+    if any(e.grouping != "单通道独立" for e in report.epochs):
         columns.update(single_events=Event._fields, single_units=UnitSummary._fields)
     with ExitStack() as stack:
 
@@ -99,6 +103,10 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
                         *row[:-1],
                         json.dumps(tuple(row.threshold_history)),
                         json.dumps(coverage.get(ch, ())),
+                        *e.layout.fields(ch),
+                        e.layout.version,
+                        json.dumps(e.layout.members(ch, len(e.channels)))
+                        if e.grouping != "单通道独立" else "",
                     )
                 )
             wave, events = _channel_lists(report, e)

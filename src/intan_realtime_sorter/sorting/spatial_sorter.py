@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import numpy as np
 from sklearn.decomposition import PCA
 
+from ..core.channel_map import SPATIAL_RADIUS_UM
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
 from .clustering import select_cluster_labels
@@ -247,7 +248,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
         max_units: int | None = None,
         cluster_method: str = "gmm",
         min_calib_spikes: int = 12,
-        spatial_radius_um: float = 75.0,
+        spatial_radius_um: float = SPATIAL_RADIUS_UM,
         max_group_size: int = 4,
         coincidence_samples: int = 8,
         auto_threshold_mode: str = "manual",

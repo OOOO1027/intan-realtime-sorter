@@ -129,6 +129,11 @@ class TDTSnapsWorkbench(QFrame):
             header.addWidget(btn)
 
         root.addLayout(header)
+        self.identity_label = QLabel()
+        self.identity_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.identity_label.setWordWrap(True)
+        self.identity_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.identity_label)
 
         self._body = QWidget()
         body_layout = QVBoxLayout(self._body)
@@ -756,6 +761,7 @@ class TDTSnapsWorkbench(QFrame):
         """Refresh the independent viewer and keep preview size separate from epoch totals."""
         self._sync_channel_items(state)
         ch = self._channel_index
+        self.identity_label.setText(state.channel_identity(ch))
         snap = state.get_channel_snapshot(ch, detail=True)
         self.zoom_empty_text.setVisible(not snap.raw_waveforms and not snap.templates)
         trace_snap = state.get_channel_trace_snapshot(ch, max_points=2000)

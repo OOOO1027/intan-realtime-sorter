@@ -7,14 +7,54 @@ import hashlib
 import io
 import math
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-_COLUMNS = (
+import numpy as np
+
+from .types import AcquisitionMetadata, ProbeGeometry
+
+SPATIAL_RADIUS_UM = 75.0
+MAP_COLUMNS = (
     "原生通道名", "器件", "版号", "丝号", "触点编号", "x", "y",
     "是否中心绝缘", "点径或环宽", "材料", "共用线编号", "并线关系", "来源",
 )
 _UNKNOWN = "未知"
+
+
+@dataclass(frozen=True)
+class ChannelLayout:
+    """Keep identity and joint membership together across source and epoch changes."""
+
+    version: str = _UNKNOWN
+    rows: tuple[tuple[str, ...], ...] = ()
+    groups: tuple[tuple[int, ...], ...] = ()
+
+    def fields(self, index: int) -> tuple[str, ...]:
+        """Return values in CSV column order without deriving names from indices."""
+        return self.rows[index] if 0 <= index < len(self.rows) else (_UNKNOWN,) * len(MAP_COLUMNS)
+
+    def members(self, index: int, count: int) -> tuple[int, ...]:
+        """Return the same non-overlapping neighbourhood as the spatial model."""
+        if self.groups:
+            return self.groups[index]
+        start = index // 4 * 4
+        return tuple(range(start, min(start + 4, count)))
+
+    def geometry(self) -> ProbeGeometry | None:
+        """Pass explicit group IDs, including singleton rows with unknown positions."""
+        if not self.groups:
+            return None
+        positions = np.full((len(self.rows), 2), np.nan, dtype=np.float32)
+        x, y = MAP_COLUMNS.index("x"), MAP_COLUMNS.index("y")
+        for i, row in enumerate(self.rows):
+            if row[0] != _UNKNOWN:
+                positions[i] = (float(row[x]), float(row[y]))
+        return ProbeGeometry(
+            np.arange(len(self.rows), dtype=np.int32), positions,
+            np.array([group[0] for group in self.groups], dtype=np.int32),
+        )
 
 
 class Neighbors(NamedTuple):
@@ -25,11 +65,11 @@ class Neighbors(NamedTuple):
 
 
 def _check_columns(columns: list[str], line: int) -> None:
-    for field in _COLUMNS:
+    for field in MAP_COLUMNS:
         if field not in columns:
             raise ValueError(f"第 {line} 行缺列：{field}")
     for field in columns:
-        if field not in _COLUMNS:
+        if field not in MAP_COLUMNS:
             raise ValueError(f"第 {line} 行多余列：{field}")
         if columns.count(field) > 1:
             raise ValueError(f"第 {line} 行重复列：{field}")
@@ -106,13 +146,48 @@ class ChannelMap:
         key = native_name.strip().casefold()
         row = self._rows.get(key)
         if row is None:
-            return dict.fromkeys(_COLUMNS, _UNKNOWN)
+            return dict.fromkeys(MAP_COLUMNS, _UNKNOWN)
         result = {field: value or _UNKNOWN for field, value in row.items()}
         if self._links[key]:
             result["并线关系"] = ";".join(
                 self._rows[other]["原生通道名"] for other in self._links[key]
             )
         return result
+
+    def bind(self, metadata: AcquisitionMetadata) -> ChannelLayout:
+        """Resolve only source-supplied names and reserve linked contacts before proximity."""
+        if not self._rows:
+            return ChannelLayout()
+        names = {c.channel_index: c.native_name.strip().casefold() for c in metadata.channels}
+        rows = []
+        groups = [(i,) for i in range(metadata.num_channels)]
+        for i in range(metadata.num_channels):
+            record = self.lookup(names.get(i, ""))
+            rows.append(tuple(record[k] for k in MAP_COLUMNS))
+
+        # 用全阵列固定分组。观察范围改变时，保留同一模型的输入槽位和组号。
+        remaining = {
+            c.channel_index: names[c.channel_index] for c in metadata.channels
+            if c.enabled and names[c.channel_index] in self._rows
+        }
+        available = set(remaining.values())
+        linked = {i for i, key in remaining.items() if available.intersection(self._links[key])}
+        for i in sorted(remaining, key=lambda ch: (ch not in linked, ch)):
+            if i not in remaining:
+                continue
+            key = names[i]
+            links = self._links[key]
+            adjacent = self.neighbors(i, remaining, radius_um=SPATIAL_RADIUS_UM).indices
+            # 先并线，再按到当前道的距离取最近的道。不抢占另一组的并线端点。
+            candidates = (j for j in adjacent if names[j] in links or j not in linked)
+            peers = sorted(candidates, key=lambda j: (
+                names[j] not in links, math.dist(self._positions[key], self._positions[names[j]]), j
+            ))
+            members = tuple(sorted([i, *peers[:3]]))
+            for ch in members:
+                groups[ch] = members
+                del remaining[ch]
+        return ChannelLayout(self.version, tuple(rows), tuple(groups))
 
     def neighbors(
         self, channel_index: int, native_names: Mapping[int, str], *, radius_um: float
@@ -145,7 +220,7 @@ class ChannelMap:
 def write_channel_map(path: str | Path, rows: Iterable[Mapping[str, str]]) -> None:
     """Validate the complete CSV before writing a UTF-8 file with a BOM."""
     buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=_COLUMNS)
+    writer = csv.DictWriter(buffer, fieldnames=MAP_COLUMNS)
     writer.writeheader()
     for line, row in enumerate(rows, start=2):
         _check_columns(list(row), line)

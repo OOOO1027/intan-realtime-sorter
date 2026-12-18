@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..core.channel_map import MAP_COLUMNS, ChannelLayout
 from ..core.statistics import EpochSnapshot, SessionSnapshot, SessionStatisticsEngine
 from ..core.types import (
     AcquisitionMetadata,
@@ -582,6 +583,7 @@ class UIStateStore:
     def new_epoch(
         self, reason: str, algorithm: str | None = None,
         clock_id: int | None = None, replay_pass: int | None = None,
+        layout: ChannelLayout | None = None,
     ) -> None:
         """Seal the current evidence before any detector or display reset."""
         with self._lock:
@@ -591,6 +593,7 @@ class UIStateStore:
                 reason,
                 clock_id,
                 replay_pass,
+                layout,
             )
             if reason not in ("stop", "end", "rewind", "clear"):
                 # 段内峰数与分组预览同步换段，连续波形流和已封存的统计不动。
@@ -650,7 +653,24 @@ class UIStateStore:
             latest = self._statistics.record_events(events)
             self._latest_timestamp = max(self._latest_timestamp, latest)
 
-    def set_metadata(self, metadata: AcquisitionMetadata) -> None:
+    def channel_identity(self, index: int) -> str:
+        """Describe wiring using only the layout associated with this display."""
+        with self._lock:
+            epoch = self._statistics.current
+            layout = epoch.layout
+            values = layout.fields(index)
+            fields = [f"{k} {v}" for k, v in zip(MAP_COLUMNS, values)]
+            if epoch.joint and 0 <= index < self._num_channels:
+                basis = "构型映射表" if layout.groups else "按编号相邻假定"
+                peers = layout.members(index, self._num_channels)
+                names = "、".join(self._channels[i].native_name for i in peers)
+                fields.append(f"{basis} · 同组 {names}")
+            return "  ·  ".join(fields)
+
+    def set_metadata(
+        self, metadata: AcquisitionMetadata, layout: ChannelLayout = ChannelLayout()
+    ) -> None:
+        """Replace the channel table and its matched layout as one state change."""
         with self._lock:
             self._future_arrivals.clear()
             self._display_revision += 1
@@ -674,7 +694,7 @@ class UIStateStore:
             self._status.total_channels = metadata.num_channels
             self._statistics = SessionStatisticsEngine(
                 self._sample_rate_hz, self._channels, self._statistics.session_id + 1,
-                self._status.sorter_name,
+                self._status.sorter_name, layout,
             )
             self._channel_thresholds.clear()
             self._clear_display()
