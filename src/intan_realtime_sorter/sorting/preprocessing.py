@@ -120,6 +120,7 @@ class ProcessedBlock:
     reference: tuple[int, ...]
     harmonics: tuple[float, ...]
     updates: dict[int, float]
+    masked_bad_channels: frozenset[int] = frozenset()
 
 
 class OnlinePreprocessor:
@@ -206,7 +207,8 @@ class OnlinePreprocessor:
     ) -> ProcessedBlock:
         x, channels = block.samples_uv[:, start:end], block.channel_indices
         counts, saturated = _saturation(block, start, end)
-        invalid = saturated | ((self._bad | self._abnormal) & self.mask_bad_channels)
+        masked_bad = (self._bad | self._abnormal) & self.mask_bad_channels
+        invalid = saturated | masked_bad
         excluded = self._bad | self._abnormal | saturated
         reference = (self._classes == "normal") & ~excluded
         ref_ids = ()
@@ -244,6 +246,7 @@ class OnlinePreprocessor:
             ref_ids,
             harmonics,
             updates,
+            frozenset(channels[masked_bad].tolist()),
         )
 
     def _measure(self, channels: np.ndarray) -> dict[int, float]:

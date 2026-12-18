@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import chain, combinations
+from math import ceil
 from typing import NamedTuple, overload
 
 import numpy as np
@@ -257,7 +258,9 @@ class _Trace:
         window = round(2 * fs)
         if end - self.counted >= window:
             self._finish(fs, end - round(fs))
-        while self.chunks[0][0] <= end - window:
+        # 未结算的峰可能在切点前过阈，正回弹也要回看前一个负峰。
+        discard_before = min(end - window, self.counted - ceil(0.005 * fs))
+        while self.chunks[0][0] <= discard_before:
             self.chunks.popleft()
 
     def measure(self, fs: float) -> tuple[float, float | None, float | None]:
@@ -467,9 +470,12 @@ class SessionStatisticsEngine:
             return excluded | {
                 r.channel_index
                 for r in last.channels
-                if r.persistent_waveform_fault or r.status in ("已屏蔽", "已停止计算")
+                if r.persistent_waveform_fault
+                or (r.stopped_sample is not None and not r.rhx_samples)
             }
-        return excluded | e.masked | e.persistent_faults | e.stopped.keys()
+        return excluded | e.persistent_faults | {
+            ch for ch in e.stopped if not self._event_duration(ch)[0]
+        }
 
     def active_group_count(self) -> int:
         """Count observed labels once per model without scanning the event history."""
@@ -523,19 +529,17 @@ class SessionStatisticsEngine:
         if e.start is None:
             if last := self.displayed_result():
                 for row in last.channels:
-                    if row.stopped_sample is None and row.status != "已屏蔽":
-                        result[row.channel_index] = (
-                            row.rhx_rate_hz
-                            if row.rhx_rate_hz is not None
-                            else row.local_rate_hz or 0
-                        )
+                    if row.rhx_rate_hz is not None:
+                        result[row.channel_index] = row.rhx_rate_hz
+                    elif row.stopped_sample is None and row.status != "已屏蔽":
+                        result[row.channel_index] = row.local_rate_hz or 0
             return result
         for ch in e.local.keys() | e.rhx.keys():
-            if ch in e.masked or ch in e.stopped:
-                continue
             samples, _ = self._event_duration(ch)
             if samples:
                 result[ch] = e.rhx[ch] * self.fs / samples
+            elif ch in e.masked or ch in e.stopped:
+                continue
             elif (spans := e.coverage.get(ch)) and spans.samples:
                 result[ch] = e.local[ch] * self.fs / spans.samples
         return result
@@ -623,11 +627,13 @@ class SessionStatisticsEngine:
             return
         _extend(e.spans, start, end)
         e.observed.update(ids)
+        # 本块饱和只扣除对应波形时长。单独保留实际开启的坏道屏蔽状态。
+        invalid = info.masked if info is not None else ()
         e.masked.difference_update(ids)
         if info is not None:
             e.abnormal.update(info.abnormal)
             e.persistent_faults.update(info.persistent_faults)
-            e.masked.update(info.masked)
+            e.masked.update(info.masked_bad_channels)
             e.rail_counts.update(info.saturated)
             if not e.references or e.references[-1][1] != info.reference:
                 e.references.append((start, info.reference))
@@ -641,13 +647,13 @@ class SessionStatisticsEngine:
                 e.stopped.pop(ch, None)
             if ch not in e.coverage:
                 e.coverage[ch] = Exposure(e.start, self.fs)
-            if ch in e.masked:
+            if ch in invalid:
                 continue
             e.coverage[ch].extend(start, end)
             e.traces[ch].append(start, row, (thresholds or {}).get(ch, -50.0), self.fs)
 
         if e.unions:
-            valid = set(ids) - e.masked
+            valid = set(ids).difference(invalid)
             for members, exposure in e.unions.items():
                 if not valid.isdisjoint(members):
                     exposure.extend(start, end)
@@ -800,7 +806,7 @@ class SessionStatisticsEngine:
                 status = "已停止计算"
             elif ch not in e.observed:
                 status = "未观察"
-            elif ch in e.masked:
+            elif ch in e.masked or not samples:
                 status = "已屏蔽"
             else:
                 status = "观察中" if e.local[ch] else "无事件"
