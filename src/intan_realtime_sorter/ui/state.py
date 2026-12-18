@@ -359,7 +359,7 @@ class StatusSnapshot:
     calibrating: bool = False
     calib_progress: int = 0
     calib_message: str = "未校准"
-    as_of_sample: int = 0
+    as_of_sample: int | None = None
     clock_id: int = 0
     last_batch_latency_ms: float = 0.0
     avg_batch_latency_ms: float = 0.0
@@ -1150,7 +1150,7 @@ class UIStateStore:
             last = self._statistics.displayed_result()
             e = self._statistics.current
             return StatusSnapshot(
-                as_of_sample=last.end_sample if last else e.end,
+                as_of_sample=last.end_sample if last else e.as_of_sample,
                 clock_id=last.clock_id if last else e.clock_id,
                 connected=s.connected,
                 running=s.running,

@@ -231,6 +231,8 @@ class RHDReplaySource(_ClockedSource):
         self.loop = loop
         self.ended = False
         self.replay_pass = 1
+        self._received_clock_id = 0
+        self._expected: int | None = None
         self.bandpass = bandpass
 
     def connect(self) -> AcquisitionMetadata:
@@ -296,6 +298,7 @@ class RHDReplaySource(_ClockedSource):
         with self._lock:
             self._pos = max(0, min(round(seconds * self._fs), self._length))
             self.replay_pass = 1
+            self._received_clock_id = 0
             self.ended = False
             self._expected = None
             self._zi = None
@@ -316,6 +319,8 @@ class RHDReplaySource(_ClockedSource):
         with self._lock:
             return dict(
                 super().rx_stats(),
+                received_sample=self._expected,
+                received_clock_id=self._received_clock_id,
                 replay_pass=self.replay_pass,
                 duration_s=self._length / self._fs,
                 ended=self.ended,
@@ -331,6 +336,7 @@ class RHDReplaySource(_ClockedSource):
                     self._pos = 0
                     self._zi = self._expected = None
                     self.replay_pass += 1
+                    self._received_clock_id += 1
             blocks = super().poll_waveform_blocks(max_blocks)
             if self._pos == self._length and (not self._length or not self.loop):
                 self._running = False
@@ -399,6 +405,8 @@ class RHDReplaySource(_ClockedSource):
             x = np.hstack(parts)
             self._zi = x[:, n : n + self._delay].copy()
             uv = signal.fftconvolve(x, self._kernel[None, :], mode="valid", axes=1)
+        if self._expected is not None and start < self._expected:
+            self._received_clock_id += 1
         self._expected = start + n
         self._pos = end
         return _ReplayBlock(

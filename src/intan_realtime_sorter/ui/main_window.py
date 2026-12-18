@@ -125,7 +125,7 @@ class MainWindow(QMainWindow):
         self._calibration_done = False
         self._last_heatmap_t = 0.0
         self._rate_text = ""
-        self._rate_cut = (0, 0)
+        self._rate_cut = (0, None)
         self._manual_threshold_uv = -50.0
         self._listen_mode = False
         self._op_inflight = False
@@ -1182,9 +1182,13 @@ class MainWindow(QMainWindow):
             return
         status = self._state.get_status_snapshot()
         clock, sample = self._rate_cut
+        if sample is None or status.as_of_sample is None:
+            self.heatmap_panel.rate_summary.setText(f"{self._rate_text}等待本段首包")
+            return
         received = stats.get("received_sample")
         if received is None:
-            received = stats.get("samples", status.as_of_sample)
+            # 文件偏移和设备时间戳不一定同起点，中途还可能有缺口。
+            received = status.as_of_sample
         if clock != stats.get("received_clock_id", status.clock_id) or received < sample:
             gap = "时钟已换，等待更新"
         else:

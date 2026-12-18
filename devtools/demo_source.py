@@ -128,6 +128,8 @@ class SyntheticDemoSource(_ClockedSource):
         """Expose independent full-array source coverage, including silent channels."""
         return dict(
             super().rx_stats(),
+            received_sample=self._pos,
+            received_clock_id=0,
             spike_channels=tuple(range(self._n)),
             spike_dropped_events=self.get_dropped_count(),
         )

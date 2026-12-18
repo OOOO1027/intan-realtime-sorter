@@ -411,6 +411,11 @@ class _Epoch:
     losses: Counter = field(default_factory=Counter)
 
     @property
+    def as_of_sample(self) -> int | None:
+        """Return the exclusive cut only once this epoch has received data."""
+        return self.end if self.start is not None else None
+
+    @property
     def joint(self) -> bool:
         """Return the ownership scope for a positive label."""
         return self.algorithm.endswith("_multichannel") or self.algorithm == "spatial_pca_gmm"
@@ -507,7 +512,7 @@ class SessionStatisticsEngine:
                 if ch not in e.stopped
             ]
         return dict(
-            as_of_sample=last.end_sample if last else e.end,
+            as_of_sample=last.end_sample if last else e.as_of_sample,
             clock_id=last.clock_id if last else e.clock_id,
             **_rate_totals(rows, self.fs),
             software_groups=self.active_group_count(),
