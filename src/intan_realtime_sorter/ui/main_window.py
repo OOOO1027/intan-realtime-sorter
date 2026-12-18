@@ -88,7 +88,13 @@ def _default_source_factory(source_key: str) -> BaseDataSource:
 def _summarize(epoch: EpochSnapshot) -> tuple[dict, dict[int, int]]:
     # 分级第一次读明细时才量噪声。只在后台算一遍，不在每帧每行扫描所有组。
     summary = epoch.summary()
-    return summary, {ch: len(units) for ch, units in epoch.units_by_channel.items()}
+    # 行标题和 Snaps 共享联合组，选道只算主道，不能把同组仅有事件的道算进去。
+    counts = {}
+    for ch, units in epoch.units_by_channel.items():
+        count = sum(u.channel_index == ch for u in units)
+        if count:
+            counts[ch] = count
+    return summary, counts
 
 
 class MainWindow(QMainWindow):
@@ -1038,8 +1044,9 @@ class MainWindow(QMainWindow):
         with QSignalBlocker(self.auto_threshold_check), QSignalBlocker(self.multiplier_combo):
             self.auto_threshold_check.setChecked(enabled)
             self.multiplier_combo.setCurrentIndex(self.multiplier_combo.findData(multiplier))
-        self.multiplier_combo.setEnabled(enabled)
-        self.threshold_spin.setEnabled(not enabled)
+        editable = self._can_edit_thresholds()
+        self.multiplier_combo.setEnabled(editable and enabled)
+        self.threshold_spin.setEnabled(editable and not enabled)
         self._manual_threshold_uv = self._worker.global_threshold_uv
         self._refresh_auto_threshold_label()
         self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
@@ -1061,10 +1068,22 @@ class MainWindow(QMainWindow):
                     self._finish_clear_data()
                 warning = self._worker.rx_stats().get("threshold_warning")
                 if warning:
-                    self._show_toast(warning, success=False)
+                    self._show_toast(self._threshold_notice(warning), success=False)
+
+    def _threshold_notice(self, warning: str, prefix: str = "提示") -> str:
+        """Keep long readback lists in the tooltip of the fixed-width status area."""
+        label = self.connection_label
+        if label.fontMetrics().horizontalAdvance(f"{prefix} · {warning}") <= label.maximumWidth():
+            return warning
+        count = warning.count("未确认")
+        message = f"{count} 道阈值未确认" if count else "阈值读回不一致"
+        return f"{message} · 悬停查看各道"
 
     def _on_threshold_changed(self, value: float) -> None:
         if self._op_inflight or self.auto_threshold_check.isChecked():
+            return
+        if not self._can_edit_thresholds():
+            self._sync_threshold_controls()
             return
         if controls := self._worker.controls:
             controls.submit("threshold", partial(self._worker.set_global_threshold, value))
@@ -1085,6 +1104,9 @@ class MainWindow(QMainWindow):
 
     def _on_auto_threshold_toggled(self, checked: bool) -> None:
         if self._op_inflight:
+            return
+        if not self._can_edit_thresholds():
+            self._sync_threshold_controls()
             return
         self.multiplier_combo.setEnabled(checked)
         self.threshold_spin.setEnabled(not checked)
@@ -1174,7 +1196,7 @@ class MainWindow(QMainWindow):
         self._set_override(ch, min(-5, max(-500, value)))
 
     def _set_override(self, channel: int | None, value: float | None = None) -> None:
-        if not self._can_edit_override():
+        if not self._can_edit_thresholds():
             return
         if controls := self._worker.controls:
             controls.submit("override", partial(self._worker.override_threshold, channel, value))
@@ -1189,16 +1211,16 @@ class MainWindow(QMainWindow):
         self._refresh_rate_summary()
         self._refresh_snaps()
 
-    def _can_edit_override(self) -> bool:
+    def _can_edit_thresholds(self) -> bool:
         controls = self._worker.controls
         return (
-            not self._op_inflight and self._worker.can_override
+            not self._op_inflight and self._worker.can_edit_thresholds
             and not (controls and (controls.is_busy("override") or controls.is_busy("clear")))
         )
 
     def _refresh_overrides(self) -> None:
         overrides = self._worker.threshold_overrides
-        self.overrides_btn.setEnabled(bool(overrides) and self._can_edit_override())
+        self.overrides_btn.setEnabled(bool(overrides) and self._can_edit_thresholds())
         short = [self._state.get_channel_name(ch) for ch in sorted(overrides)]
         name = short[0] if len(short) == 1 else f"{len(short)} 道"
         self.overrides_btn.setText(f"独立 {name}" + (" · 全部跟随" if overrides else ""))
@@ -1231,7 +1253,7 @@ class MainWindow(QMainWindow):
         old = self._state.get_channel_name(active[0]) if len(active) >= self._grid_size else ""
         panel.join_btn.setToolTip(f"已满，加入后移出 {old}" if old else "加入当前观察组")
         panel.independent = ch in self._worker.threshold_overrides
-        panel.can_edit = self._can_edit_override()
+        panel.can_edit = self._can_edit_thresholds()
         panel.refresh_from_state(
             self._state, self._rates, self._epoch, self.spike_panel.rate_source,
             self._worker.global_threshold_uv,
@@ -1409,9 +1431,8 @@ class MainWindow(QMainWindow):
         state = stats.get("connection_state")
         if not state:
             state = "正常" if status.running else "命令已连" if connected else "已断开"
-        detail = (
-            stats.get("stream_error") or stats.get("threshold_warning") or self._connection_error
-        )
+        warning = stats.get("threshold_warning")
+        detail = stats.get("stream_error") or warning or self._connection_error
         if "replay_pass" in stats:
             detail = (
                 f"第 {stats['replay_pass']} 圈 · {self._worker.playback_seconds():.2f}"
@@ -1426,8 +1447,15 @@ class MainWindow(QMainWindow):
             self.heatmap_panel.set_filter_hint(str(stats["stream_error"]), is_error=True)
         if self._source_name and not connected and not self._stopped_at:
             self._stopped_at = time.strftime("%H:%M:%S")
+        tooltip = text
+        if warning:
+            if detail == warning:
+                text = f"{state} · {self._threshold_notice(warning, state)}"
+            else:
+                tooltip += f"\n{warning}"
         self.connection_label.setText(text)
-        self.connection_label.setToolTip(text)
+        self.connection_label.setToolTip(tooltip)
+        self.auto_threshold_label.setToolTip(warning or "")
         active = running or self._listen_mode or bool(stats.get("stream_error"))
         self.access_combo.setEnabled(not active and not connected)
         self.source_combo.setEnabled(not active)
@@ -1444,11 +1472,12 @@ class MainWindow(QMainWindow):
         self.max_clusters_spin.setEnabled(not status.calibrating)
         controls = self._worker.controls
         clearing = controls is not None and controls.is_busy("clear")
-        self.auto_threshold_check.setEnabled(not status.calibrating and not clearing)
+        editable = self._can_edit_thresholds()
+        self.auto_threshold_check.setEnabled(editable and not status.calibrating)
         self.clear_btn.setEnabled(not clearing)
-        self.multiplier_combo.setEnabled(not clearing and self.auto_threshold_check.isChecked())
-        self.threshold_spin.setEnabled(not clearing and not self.auto_threshold_check.isChecked())
-        if self.overrides_btn.isEnabled() and not self._can_edit_override():
+        self.multiplier_combo.setEnabled(editable and self.auto_threshold_check.isChecked())
+        self.threshold_spin.setEnabled(editable and not self.auto_threshold_check.isChecked())
+        if self.overrides_btn.isEnabled() and not editable:
             self.overrides_btn.setEnabled(False)
         self._show_reception(state)
 

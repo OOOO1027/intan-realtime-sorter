@@ -66,6 +66,9 @@ class AcquisitionWorker:
         self._auto_threshold_enabled = global_threshold_uv is None
         self._auto_threshold_multiplier = 4.5
         self._auto_threshold_values: dict[int, float] = {}
+        # 当前设备值会被独立编辑、手动模式或换道读回覆盖，恢复跟随只认自动估计的回执。
+        self._auto_receipts: dict[int, float] = {}
+        self._auto_fallback: set[int] = set()
         self._latest_noise: dict[int, float] = {}
         self._needs_initial_estimate = True
         self._needs_calibration_estimate = False
@@ -289,6 +292,8 @@ class AcquisitionWorker:
             self._pending_source = None
             self._overrides.clear()
             self._auto_threshold_values.clear()
+            self._auto_receipts.clear()
+            self._auto_fallback.clear()
             self._state.set_connection_state(connected=False, running=False)
         if source is not None:
             source.disconnect()
@@ -483,8 +488,11 @@ class AcquisitionWorker:
     def _sync_local_thresholds(self, values: dict[int, float]) -> None:
         if self.controls is not None:
             # 重新选中旧道时以新读数为准，避免校准完成后再套用该道上一次的值。
-            for ch in self._auto_threshold_values.keys() & values.keys():
-                self._auto_threshold_values[ch] = values[ch]
+            for ch, value in values.items():
+                if ch in self._overrides:
+                    self._overrides[ch] = value
+                elif ch in self._auto_threshold_values:
+                    self._auto_threshold_values[ch] = value
         for model in self._models():
             for ch, threshold in values.items():
                 model.set_channel_threshold(ch, threshold)
@@ -492,11 +500,15 @@ class AcquisitionWorker:
 
     def set_global_threshold(self, threshold_uv: float) -> None:
         """Apply a manual threshold at a batch boundary after device readback."""
+        if not self.can_edit_thresholds:
+            return
         value = float(threshold_uv)
         requested = None
         if self.controls:
             requested = {ch: value for ch in self.active_channels if ch not in self._overrides}
         with self._write_thresholds(requested) as missing:
+            if not self.can_edit_thresholds:
+                return
             active = self._observed_channels()
             values = self._local_thresholds(list(requested)) if requested is not None else {
                 ch: value for ch in active if ch not in self._overrides
@@ -576,8 +588,21 @@ class AcquisitionWorker:
     def rx_stats(self) -> dict:
         with self._control_lock:
             source = self._source
+            fallback = self._auto_fallback.copy() if (
+                self._auto_fallback and self._auto_threshold_enabled
+            ) else None
         if source is not None and hasattr(source, "rx_stats"):
             stats = dict(source.rx_stats())
+            if fallback:
+                # 全局值即使写入成功，也不能当成该道已确认的自动估计。
+                missing = set(stats["threshold_unconfirmed"])
+                warnings = [stats["threshold_warning"]] if stats["threshold_warning"] else []
+                warnings.extend(
+                    f"{self._state.get_channel_name(ch)} 自动阈值未确认"
+                    for ch in sorted(fallback - missing)
+                )
+                stats["threshold_unconfirmed"] = tuple(sorted(missing | fallback))
+                stats["threshold_warning"] = "、".join(warnings)
             if self._ended:
                 stats["connection_state"] = "已结束"
             return stats
@@ -671,6 +696,12 @@ class AcquisitionWorker:
             return self._overrides.copy()
 
     @property
+    def can_edit_thresholds(self) -> bool:
+        """Allow global presets before the first connection and live edits thereafter."""
+        with self._control_lock:
+            return self._metadata is None or self.can_override
+
+    @property
     def can_override(self) -> bool:
         """Allow initial configuration and live changes, never a change to a closed cut."""
         with self._control_lock:
@@ -692,11 +723,11 @@ class AcquisitionWorker:
             changed = list(self._overrides) if channel is None else [channel]
             if not changed or (channel is not None and self._overrides.get(channel) == value):
                 return
+            writable = self.controls is not None
             requested = {
                 ch: value if value is not None else self._following_threshold(ch)
-                for ch in changed if ch in observed
+                for ch in changed if writable or ch in observed
             }
-        writable = self.controls is not None
         with self._write_thresholds(requested if writable else None):
             if not self.can_override:
                 return
@@ -705,7 +736,10 @@ class AcquisitionWorker:
             for ch in changed:
                 if value is None:
                     self._overrides.pop(ch, None)
+                    if writable and self._auto_threshold_enabled and ch not in self._auto_receipts:
+                        self._auto_fallback.add(ch)
                 else:
+                    self._auto_fallback.discard(ch)
                     self._overrides[ch] = confirmed[ch] if confirmed is not None else value
             if confirmed is None:
                 self._sync_thresholds(changed)
@@ -715,7 +749,8 @@ class AcquisitionWorker:
 
     def _following_threshold(self, ch: int) -> float:
         if self._auto_threshold_enabled:
-            return self._auto_threshold_values.get(ch, self._global_threshold_uv)
+            values = self._auto_receipts if self.controls else self._auto_threshold_values
+            return values.get(ch, self._global_threshold_uv)
         return self._global_threshold_uv
 
     def _sync_thresholds(self, channels: Sequence[int]) -> None:
@@ -756,12 +791,19 @@ class AcquisitionWorker:
         self._needs_initial_estimate = not estimated
         self._needs_calibration_estimate = False
         levels = self._local_thresholds(self._observed_channels())
-        self._auto_threshold_values.update({ch: levels[ch] for ch in estimated - missing})
+        self._remember_auto_receipts({ch: levels[ch] for ch in estimated - missing})
         self._sync_local_thresholds(levels)
+
+    def _remember_auto_receipts(self, confirmed: dict[int, float]) -> None:
+        self._auto_receipts.update(confirmed)
+        self._auto_fallback.difference_update(confirmed)
+        self._auto_threshold_values.update(confirmed)
 
     def set_auto_threshold(self, enabled: bool, multiplier: float | None = None) -> None:
         """Switch detection mode at a batch boundary, keeping the manual value."""
         with self._control_lock, self._sorter_lock:
+            if not self.can_edit_thresholds:
+                return
             k = self._auto_threshold_multiplier if multiplier is None else float(multiplier)
             if not np.isfinite(k) or k <= 0:
                 raise ValueError("噪声倍数必须为正数")
@@ -781,6 +823,8 @@ class AcquisitionWorker:
                     for ch in self.active_channels if ch not in self._overrides
                 }
         with self._write_thresholds(requested) as missing:
+            if not self.can_edit_thresholds:
+                return
             self._threshold_boundary("auto_on" if enabled else "auto_off")
             self._auto_threshold_enabled = bool(enabled)
             self._auto_threshold_multiplier = k
@@ -1061,7 +1105,7 @@ class AcquisitionWorker:
             self._needs_initial_estimate = self._needs_calibration_estimate = False
         with self._write_thresholds(requested) as missing:
             confirmed = self._local_thresholds([ch for ch in requested if ch not in missing])
-            self._auto_threshold_values.update(confirmed)
+            self._remember_auto_receipts(confirmed)
             self._sync_local_thresholds(confirmed)
 
     def _handle_calibration_step(self) -> None:
