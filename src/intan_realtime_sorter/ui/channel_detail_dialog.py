@@ -20,8 +20,10 @@ from .state import UIStateStore
 from .theme import (
     ACCENT_PRIMARY,
     ACCENT_WARNING,
-    BG_INPUT,
+    BG_PLOT,
     BORDER_COLOR,
+    PLOT_FG,
+    PLOT_MUTED,
     TEXT_MUTED,
     get_unit_color_rgba,
 )
@@ -81,13 +83,13 @@ class ChannelDetailDialog(QDialog):
         plots_row.setSpacing(10)
 
         self.scatter_plot = pg.PlotWidget()
-        self.scatter_plot.setBackground(BG_INPUT)
+        self.scatter_plot.setBackground(BG_PLOT)
         self.scatter_plot.setTitle("2D 特征空间聚类分布 (feature_coords)", size="11pt")
         self.scatter_plot.setLabel("bottom", "特征维度 1")
         self.scatter_plot.setLabel("left", "特征维度 2")
         self.scatter_plot.showGrid(x=True, y=True, alpha=0.2)
-        self.scatter_plot.getAxis("bottom").setPen(pg.mkPen(BORDER_COLOR))
-        self.scatter_plot.getAxis("left").setPen(pg.mkPen(BORDER_COLOR))
+        self.scatter_plot.getAxis("bottom").setPen(pg.mkPen(PLOT_FG))
+        self.scatter_plot.getAxis("left").setPen(pg.mkPen(PLOT_FG))
 
         self.scatter_item = pg.ScatterPlotItem(size=7, pxMode=True)
         self.center_item = pg.ScatterPlotItem(size=15, symbol="+", pxMode=True)
@@ -96,7 +98,7 @@ class ChannelDetailDialog(QDialog):
 
         self.no_feature_text = pg.TextItem(
             text="暂无 2D 特征坐标（请先点击「校准分选」或选择带特征投影的分选算法）",
-            color=TEXT_MUTED,
+            color=PLOT_MUTED,
             anchor=(0.5, 0.5),
         )
         self.scatter_plot.addItem(self.no_feature_text)
@@ -104,14 +106,14 @@ class ChannelDetailDialog(QDialog):
         plots_row.addWidget(self.scatter_plot, stretch=1)
 
         self.isi_plot = pg.PlotWidget()
-        self.isi_plot.setBackground(BG_INPUT)
+        self.isi_plot.setBackground(BG_PLOT)
         self.isi_plot.setTitle("实时脉冲间隔 (ISI) 与 1.5 ms 不应期直方图", size="11pt")
         self.isi_plot.setLabel("bottom", "脉冲间隔 ISI (ms)")
         self.isi_plot.setLabel("left", "计数")
         self.isi_plot.setXRange(0.0, 50.0, padding=0.02)
         self.isi_plot.showGrid(x=True, y=True, alpha=0.2)
-        self.isi_plot.getAxis("bottom").setPen(pg.mkPen(BORDER_COLOR))
-        self.isi_plot.getAxis("left").setPen(pg.mkPen(BORDER_COLOR))
+        self.isi_plot.getAxis("bottom").setPen(pg.mkPen(PLOT_FG))
+        self.isi_plot.getAxis("left").setPen(pg.mkPen(PLOT_FG))
 
         self.refractory_region = pg.LinearRegionItem(
             values=(0.0, 1.5),
@@ -248,3 +250,6 @@ class ChannelDetailDialog(QDialog):
             self.close()
             return
         super().keyPressEvent(event)
+
+
+

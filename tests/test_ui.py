@@ -318,7 +318,8 @@ def test_clear_data_keeps_manual_threshold(qapp) -> None:
         assert win.worker.global_threshold_uv == -80.0
         assert win.threshold_spin.value() == -80.0
         assert "保留当前手动阈值" in win.heatmap_panel.filter_hint_label.text()
-        assert "-80" in win.auto_threshold_label.text()
+        # 手动模式下不再显示“手动阈值：-xx µV”说明文字
+        assert win.auto_threshold_label.text() == ""
     finally:
         win.close()
         qapp.processEvents()
@@ -340,6 +341,40 @@ def test_clear_data_resets_auto_threshold(qapp) -> None:
         assert win.threshold_spin.value() == -50.0
         assert "3.5σ" in win.auto_threshold_label.text()
         assert "自动阈值已重置为初始值" in win.heatmap_panel.filter_hint_label.text()
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_calibration_button_shows_done_until_clicked(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", default_grid_size=8, auto_connect=False)
+    try:
+        # 切到需要校准的「模板匹配（校准）」算法
+        idx = win.sorter_combo.findData("template")
+        assert idx >= 0
+        win.sorter_combo.setCurrentIndex(idx)
+        assert win.calibrate_btn.isHidden() is False
+
+        # 校准进行中：按钮显示进度百分比
+        win.state.set_calibration_status(calibrating=True, progress=40, message="收集中")
+        win._on_ui_tick()
+        assert win.calibrate_btn.text() == "校准中 40%"
+
+        # 校准结束：按钮显示「校准完成」
+        win.state.set_calibration_status(
+            calibrating=False,
+            progress=100,
+            message="校准完成：已发现 3 个单元",
+            is_calibrated=True,
+        )
+        win._on_ui_tick()
+        assert win.calibrate_btn.text() == "校准完成"
+
+        # 点击后先恢复为「校准分选」（随后才进入新一轮校准）
+        win._on_calibrate_clicked()
+        assert win.calibrate_btn.text() == "校准分选"
     finally:
         win.close()
         qapp.processEvents()
@@ -404,13 +439,13 @@ def test_recv_buffer_setting_persists_across_windows(qapp) -> None:
 
     first = MainWindow(default_source="rhx", auto_connect=False)
     try:
-        first.recv_buffer_spin.setValue(6.5)
+        first.recv_buffer_spin.setValue(7.0)
         first.close()
         qapp.processEvents()
         second = MainWindow(default_source="rhx", auto_connect=False)
         try:
-            assert second.recv_buffer_spin.value() == 6.5
-            assert second._recv_buffer_bytes == int(6.5 * 1024 * 1024)
+            assert second.recv_buffer_spin.value() == 7.0
+            assert second._recv_buffer_bytes == 7 * 1024 * 1024
         finally:
             second.recv_buffer_spin.setValue(4.0)
             second.close()
@@ -531,10 +566,27 @@ def test_tdt_dynamic_units_and_clear_resets_windows(qapp) -> None:
             lambda: len(win.snaps_panel.snap_plots) > 1,
             timeout_s=5.0,
         )
+        # 新建的 Snaps 小窗必须先 reparent 进网格容器再显示，不能以顶层窗口弹出。
+        boxes = list(win.snaps_panel.snap_boxes.values())
+        assert boxes
+        assert all(
+            box.parent() is win.snaps_panel.snap_container and not box.isWindow()
+            for box in boxes
+        )
         win._on_clear_data_clicked()
         # U0 不再常驻：清空后没有任何单元窗，只显示空状态提示
         assert win.snaps_panel.snap_plots == {}
         assert win.snaps_panel._snap_empty_label.isHidden() is False
+        # 复用槽位后，清除数据也必须清掉叠加波形与特征簇的曲线数据
+        panel = win.snaps_panel
+        xs, _ys = panel.zoom_unsorted_curve.getData()
+        assert xs is None or len(xs) == 0
+        for slot in [*panel._unit_slots.values(), *panel._free_unit_slots]:
+            for key in ("wave_curve", "tpl_curve", "zoom_curve", "zoom_tpl_curve"):
+                cx, _cy = slot[key].getData()
+                assert cx is None or len(cx) == 0
+            assert len(slot["scatter"].data) == 0
+        assert len(panel.pca_centers.data) == 0
     finally:
         win.close()
         qapp.processEvents()

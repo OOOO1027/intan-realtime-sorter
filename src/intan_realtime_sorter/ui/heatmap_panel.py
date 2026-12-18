@@ -120,14 +120,14 @@ class _ChannelBlockCanvas(QWidget):
             if ch in self._active:
                 painter.setPen(QPen(QColor(ACCENT_PRIMARY), 2.0))
             elif ch == self._hover:
-                painter.setPen(QPen(QColor("#F8FAFC"), 1.4))
+                painter.setPen(QPen(QColor("#333333"), 1.4))
             else:
                 painter.setPen(QPen(QColor(BORDER_COLOR), 1.0))
             painter.drawRect(rect)
 
             if draw_numbers:
                 painter.setFont(number_font)
-                painter.setPen(QColor("#0B0F17") if brightness > 140 else QColor("#CBD5E1"))
+                painter.setPen(QColor("#1A1A1A") if brightness > 140 else QColor("#FFFFFF"))
                 number = str(ch)
                 fm = painter.fontMetrics()
                 tw = fm.horizontalAdvance(number)
@@ -140,7 +140,7 @@ class _ChannelBlockCanvas(QWidget):
             units = self._unit_counts.get(ch, 0)
             if units > 0 and draw_badges:
                 painter.setFont(badge_font)
-                painter.setPen(QColor("#0B0F17") if brightness > 140 else QColor("#F8FAFC"))
+                painter.setPen(QColor("#1A1A1A") if brightness > 140 else QColor("#FFFFFF"))
                 badge = f"U{units}"
                 bw = painter.fontMetrics().horizontalAdvance(badge)
                 painter.drawText(
@@ -209,8 +209,10 @@ class HeatmapOverviewPanel(QFrame):
         header_row = QHBoxLayout()
         self._title_label = QLabel("1024 通道总览（32×32）")
         self._title_label.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self._title_label.setWordWrap(True)
         self._summary_label = QLabel("激活: 16 通道")
         self._summary_label.setObjectName("MutedLabel")
+        self._summary_label.setWordWrap(True)
         header_row.addWidget(self._title_label)
         header_row.addStretch(1)
         header_row.addWidget(self._summary_label)
@@ -223,6 +225,7 @@ class HeatmapOverviewPanel(QFrame):
 
         self._hover_label = QLabel("悬停：—（点击方块切换通道，Shift+点击增减）")
         self._hover_label.setObjectName("MutedLabel")
+        self._hover_label.setWordWrap(True)
         layout.addWidget(self._hover_label)
 
         search_row = QHBoxLayout()
@@ -366,3 +369,4 @@ class HeatmapOverviewPanel(QFrame):
         self._hover_label.setText(
             f"悬停：{name} (Ch {channel}) | 发放率 {rate:.1f} Hz | 单元 {units}"
         )
+

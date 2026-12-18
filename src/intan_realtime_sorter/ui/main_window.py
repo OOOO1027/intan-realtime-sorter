@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QSpinBox,
     QSplitter,
@@ -57,7 +56,7 @@ from .theme import (
     ACCENT_WARNING,
     BORDER_COLOR,
     TEXT_MUTED,
-    build_dark_stylesheet,
+    build_light_stylesheet,
 )
 from .worker import AcquisitionWorker
 
@@ -117,6 +116,7 @@ class MainWindow(QMainWindow):
         self._last_tick_t: float | None = None
         self._fps_ema: float = 0.0
         self._last_calibrating = False
+        self._calibration_done = False
         self._last_heatmap_t = 0.0
         self._manual_threshold_uv = -50.0
         self._listen_mode = False
@@ -132,12 +132,12 @@ class MainWindow(QMainWindow):
             recv_mb = float(self._settings.get("recv_buffer_mb", 4.0))
         except (TypeError, ValueError):
             recv_mb = 4.0
-        recv_mb = min(16.0, max(0.25, recv_mb))
+        recv_mb = min(16.0, max(1.0, float(round(recv_mb))))
         self._recv_buffer_bytes = int(round(recv_mb * 1024 * 1024))
 
         self.setWindowTitle("Intan 1024 通道实时 Spike 分选监控系统")
         self.resize(1360, 840)
-        self.setStyleSheet(build_dark_stylesheet())
+        self.setStyleSheet(build_light_stylesheet())
 
         self._setup_ui(default_source)
 
@@ -196,7 +196,8 @@ class MainWindow(QMainWindow):
         row1.setSpacing(8)
         row1.addWidget(QLabel("数据源："))
         self.source_combo = QComboBox()
-        self.source_combo.addItem("RHXClient（Intan RHX TCP）", "rhx")
+        self.source_combo.addItem("RHX", "rhx")
+        self.source_combo.setMinimumWidth(60)
         src_idx = self.source_combo.findData(default_source)
         if src_idx >= 0:
             self.source_combo.setCurrentIndex(src_idx)
@@ -204,9 +205,9 @@ class MainWindow(QMainWindow):
 
         row1.addWidget(QLabel("缓冲区："))
         self.recv_buffer_spin = QDoubleSpinBox()
-        self.recv_buffer_spin.setRange(0.25, 16.0)
-        self.recv_buffer_spin.setSingleStep(0.5)
-        self.recv_buffer_spin.setDecimals(2)
+        self.recv_buffer_spin.setRange(1.0, 16.0)
+        self.recv_buffer_spin.setSingleStep(1.0)
+        self.recv_buffer_spin.setDecimals(0)
         self.recv_buffer_spin.setValue(self._recv_buffer_bytes / (1024 * 1024))
         self.recv_buffer_spin.setSuffix(" MB")
         self.recv_buffer_spin.setMaximumWidth(96)
@@ -230,6 +231,40 @@ class MainWindow(QMainWindow):
 
         row1.addWidget(self._make_vsep())
 
+        row1.addWidget(QLabel("阈值："))
+        self.threshold_spin = QDoubleSpinBox()
+        self.threshold_spin.setRange(-500.0, -5.0)
+        self.threshold_spin.setSingleStep(5.0)
+        self.threshold_spin.setDecimals(1)
+        self.threshold_spin.setValue(-50.0)
+        self.threshold_spin.setSuffix(" µV")
+        self.threshold_spin.valueChanged.connect(self._on_threshold_changed)
+        row1.addWidget(self.threshold_spin)
+
+        self.auto_threshold_check = QCheckBox("自动阈值")
+        self.auto_threshold_check.setChecked(False)
+        self.auto_threshold_check.setToolTip(
+            "按每个通道的噪声（MAD，3.5σ）自动设置检波阈值；关闭后使用上方手动阈值"
+        )
+        self.auto_threshold_check.toggled.connect(self._on_auto_threshold_toggled)
+        row1.addWidget(self.auto_threshold_check)
+
+        self.auto_threshold_label = QLabel("", control_bar)
+        self.auto_threshold_label.setObjectName("MutedLabel")
+        # 不放进布局：自动阈值的范围信息改放到复选框工具提示里，避免它出现时把顶栏撑宽
+        self.auto_threshold_label.hide()
+        self.threshold_spin.setEnabled(not self.auto_threshold_check.isChecked())
+
+        self.artifact_reject_check = QCheckBox("抑制同步伪迹")
+        self.artifact_reject_check.setChecked(False)
+        self.artifact_reject_check.setToolTip(
+            "屏蔽 ±0.3 ms 内跨越 ≥50% 观测通道（至少 8 通道）的同步刺激/共模伪迹"
+        )
+        self.artifact_reject_check.toggled.connect(self._on_artifact_rejection_toggled)
+        row1.addWidget(self.artifact_reject_check)
+
+        row1.addWidget(self._make_vsep())
+
         row1.addWidget(QLabel("分选算法："))
         self.sorter_combo = QComboBox()
         for item in ALGORITHM_CATALOG:
@@ -238,6 +273,7 @@ class MainWindow(QMainWindow):
         if sorter_idx >= 0:
             self.sorter_combo.setCurrentIndex(sorter_idx)
         self.sorter_combo.currentIndexChanged.connect(self._on_sorter_changed)
+        self.sorter_combo.setMinimumWidth(90)
         row1.addWidget(self.sorter_combo)
 
         row1.addWidget(QLabel("模式："))
@@ -248,6 +284,7 @@ class MainWindow(QMainWindow):
         if mode_idx >= 0:
             self.mode_combo.setCurrentIndex(mode_idx)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self.mode_combo.setMinimumWidth(80)
         row1.addWidget(self.mode_combo)
 
         self.max_clusters_label = QLabel("最大聚类数：")
@@ -263,54 +300,16 @@ class MainWindow(QMainWindow):
 
         self.calibrate_btn = QPushButton("校准分选")
         self.calibrate_btn.setObjectName("CalibrateButton")
+        self.calibrate_btn.setFixedWidth(112)
+        self.calibrate_btn.setToolTip("校准进度会直接显示在该按钮上")
         self.calibrate_btn.clicked.connect(self._on_calibrate_clicked)
         row1.addWidget(self.calibrate_btn)
-
-        self.calib_progress = QProgressBar()
-        self.calib_progress.setRange(0, 100)
-        self.calib_progress.setValue(0)
-        self.calib_progress.setMinimumWidth(140)
-        self.calib_progress.setMaximumWidth(220)
-        self.calib_progress.setFormat("%p%")
-        self.calib_progress.setVisible(False)
-        row1.addWidget(self.calib_progress)
         row1.addStretch(1)
+
         ctrl_vbox.addLayout(row1)
+        root_layout.addWidget(control_bar)
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        row2.addWidget(QLabel("阈值："))
-        self.threshold_spin = QDoubleSpinBox()
-        self.threshold_spin.setRange(-500.0, -5.0)
-        self.threshold_spin.setSingleStep(5.0)
-        self.threshold_spin.setDecimals(1)
-        self.threshold_spin.setValue(-50.0)
-        self.threshold_spin.setSuffix(" µV")
-        self.threshold_spin.valueChanged.connect(self._on_threshold_changed)
-        row2.addWidget(self.threshold_spin)
-
-        self.auto_threshold_check = QCheckBox("自动阈值")
-        self.auto_threshold_check.setChecked(False)
-        self.auto_threshold_check.setToolTip(
-            "按每个通道的噪声（MAD，3.5σ）自动设置检波阈值；关闭后使用上方手动阈值"
-        )
-        self.auto_threshold_check.toggled.connect(self._on_auto_threshold_toggled)
-        row2.addWidget(self.auto_threshold_check)
-
-        self.auto_threshold_label = QLabel("手动阈值：-50 µV")
-        self.auto_threshold_label.setObjectName("MutedLabel")
-        row2.addWidget(self.auto_threshold_label)
-        self.threshold_spin.setEnabled(not self.auto_threshold_check.isChecked())
-
-        self.artifact_reject_check = QCheckBox("抑制同步伪迹")
-        self.artifact_reject_check.setChecked(False)
-        self.artifact_reject_check.setToolTip(
-            "屏蔽 ±0.3 ms 内跨越 ≥50% 观测通道（至少 8 通道）的同步刺激/共模伪迹"
-        )
-        self.artifact_reject_check.toggled.connect(self._on_artifact_rejection_toggled)
-        row2.addWidget(self.artifact_reject_check)
-
-        row2.addWidget(QLabel("网格通道："))
+        # 2. 主体：右侧三个标签页；每个标签标题右侧的勾选框控制该页是否参与渲染
         self.grid_size_combo = QComboBox()
         self.grid_size_combo.addItem("16 通道", 16)
         self.grid_size_combo.addItem("32 通道", 32)
@@ -318,36 +317,32 @@ class MainWindow(QMainWindow):
         if grid_idx >= 0:
             self.grid_size_combo.setCurrentIndex(grid_idx)
         self.grid_size_combo.currentIndexChanged.connect(self._on_grid_size_changed)
-        row2.addWidget(self.grid_size_combo)
-
-        row2.addWidget(self._make_vsep())
-        legend_label = QLabel(
-            "图例：灰白=原始波形  彩色=分选单元  白线=均值模板  双击行左侧波形=2D聚类与ISI详情"
-        )
-        legend_label.setObjectName("MutedLabel")
-        row2.addWidget(legend_label)
-        row2.addStretch(1)
-        ctrl_vbox.addLayout(row2)
-        root_layout.addWidget(control_bar)
-
-        # 2. 主体两级联动分割区
-        main_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         self.heatmap_panel = HeatmapOverviewPanel()
         self.heatmap_panel.setMinimumWidth(200)
-        self.heatmap_panel.setMaximumWidth(280)
+        self.heatmap_panel.setMaximumWidth(320)
         self.heatmap_panel.set_channels_metadata(self._state.channels)
         self.heatmap_panel.set_grid_size(self._grid_size)
         self.heatmap_panel.channelsSelected.connect(self._apply_active_channels)
         self.heatmap_panel.topNRequested.connect(self._on_top_n_requested)
         self.heatmap_panel.sortedOnlyRequested.connect(self._on_sorted_only_requested)
         self.heatmap_panel.resetChannelsRequested.connect(self._on_reset_channels_requested)
-        main_splitter.addWidget(self.heatmap_panel)
 
         self.spike_panel = ChannelSpikePanel()
         self.spike_panel.set_channels_metadata(self._state.channels)
         self.spike_panel.set_channels(self._state.get_active_channels())
         self.spike_panel.channelDoubleClicked.connect(self._open_channel_detail)
+        # 「网格通道」下拉框放入「逐通道 Spike 视图」标题栏
+        grid_label = QLabel("网格通道：")
+        self.spike_panel.add_header_widgets(grid_label, self.grid_size_combo)
+
+        self.row_view_page = QSplitter(Qt.Orientation.Horizontal)
+        self.row_view_page.setObjectName("RowViewPage")
+        self.row_view_page.addWidget(self.heatmap_panel)
+        self.row_view_page.addWidget(self.spike_panel)
+        self.row_view_page.setStretchFactor(0, 1)
+        self.row_view_page.setStretchFactor(1, 4)
+        self.row_view_page.setSizes([200, 920])
 
         self.snaps_panel = TDTSnapsWorkbench()
         active = self._state.get_active_channels()
@@ -355,14 +350,11 @@ class MainWindow(QMainWindow):
         self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
         self.snaps_panel.set_show_unsorted(True)
         self.right_tabs = QTabWidget()
-        self.right_tabs.addTab(self.spike_panel, "逐通道行视图")
+        self.right_tabs.setObjectName("RightTabs")
+        self.right_tabs.addTab(self.row_view_page, "逐通道行视图")
         self.right_tabs.addTab(self.snaps_panel, "TDT Snaps")
         self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
-        main_splitter.addWidget(self.right_tabs)
-        main_splitter.setStretchFactor(0, 1)
-        main_splitter.setStretchFactor(1, 3)
-        main_splitter.setSizes([220, 1120])
-        root_layout.addWidget(main_splitter, stretch=1)
+        root_layout.addWidget(self.right_tabs, stretch=1)
 
         # 3. 底部状态栏
         status_bar = QStatusBar()
@@ -656,11 +648,10 @@ class MainWindow(QMainWindow):
 
     def _update_calibration_controls(self) -> None:
         requires = self._current_requires_calibration()
-        self.calibrate_btn.setVisible(requires)
+        # 先处理「最大聚类数」控件的显隐，再显示/隐藏「校准分选」按钮：
+        # 避免切换算法的一瞬间两组控件同时可见，把顶栏最小宽度撑大导致窗口被拉宽。
         self._update_algorithm_controls()
-        self.calib_progress.setVisible(
-            requires and self._state.get_status_snapshot().calibrating
-        )
+        self.calibrate_btn.setVisible(requires)
 
     def _apply_sorter_selection(self) -> None:
         plugin = self._current_plugin_name()
@@ -698,6 +689,9 @@ class MainWindow(QMainWindow):
     def _on_calibrate_clicked(self) -> None:
         if not self._current_requires_calibration():
             return
+        # 点击「校准完成」或「校准分选」后按钮先恢复为「校准分选」，再开始新一轮校准
+        self._calibration_done = False
+        self.calibrate_btn.setText("校准分选")
         try:
             self._worker.request_calibration(duration_s=self._calib_duration_s, min_blocks=12)
         except Exception as exc:
@@ -760,9 +754,10 @@ class MainWindow(QMainWindow):
 
     def _show_toast(self, text: str, success: bool = True, duration_ms: int = 1800) -> None:
         """在主窗口顶部居中显示无按钮、自动消失的提示。"""
-        bg = "#1f6f4a" if success else "#8a4b1f"
+        bg = "#DFF6DD" if success else "#FDE7E9"
+        fg = "#123B12" if success else "#7A1A1A"
         self._toast.setStyleSheet(
-            f"background-color: {bg}; color: #ffffff; border-radius: 6px;"
+            f"background-color: {bg}; color: {fg}; border-radius: 6px;"
             " padding: 6px 14px; font-weight: 600;"
         )
         self._toast.setText(text)
@@ -780,7 +775,7 @@ class MainWindow(QMainWindow):
             return
         self._manual_threshold_uv = float(value)
         self._worker.set_global_threshold(value)
-        self.auto_threshold_label.setText(f"手动阈值：{value:.0f} µV")
+        self.auto_threshold_label.setText("")
         self._show_toast(f"阈值修改成功：{value:.0f} µV")
         self.snaps_panel.set_threshold_uv(value)
 
@@ -797,20 +792,19 @@ class MainWindow(QMainWindow):
             self._refresh_auto_threshold_label()
         else:
             self._set_threshold_display(self._manual_threshold_uv)
-            self.auto_threshold_label.setText(
-                f"手动阈值：{self._manual_threshold_uv:.0f} µV"
-            )
+            self.auto_threshold_label.setText("")
 
     def _refresh_auto_threshold_label(self) -> None:
+        base_tip = "按每个通道的噪声（MAD，3.5σ）自动设置检波阈值；关闭后使用上方手动阈值"
         if not self.auto_threshold_check.isChecked():
             self._set_threshold_display(self._manual_threshold_uv)
-            self.auto_threshold_label.setText(
-                f"手动阈值：{self._manual_threshold_uv:.0f} µV"
-            )
+            self.auto_threshold_label.setText("")
+            self.auto_threshold_check.setToolTip(base_tip)
             return
         values = self._worker.auto_threshold_values
         if not values:
             self.auto_threshold_label.setText("自动阈值：校准后按 3.5σ 计算")
+            self.auto_threshold_check.setToolTip(base_tip)
             return
         vals = sorted(values.values())
         lo, hi = vals[0], vals[-1]
@@ -818,6 +812,9 @@ class MainWindow(QMainWindow):
         median = vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
         self._set_threshold_display(median)
         self.auto_threshold_label.setText(f"自动阈值：{lo:.0f} ~ {hi:.0f} µV（3.5σ）")
+        self.auto_threshold_check.setToolTip(
+            f"自动阈值：{lo:.0f} ~ {hi:.0f} µV（逐通道 MAD × 3.5σ）；关闭后使用上方手动阈值"
+        )
 
     def _on_right_tab_changed(self, _index: int) -> None:
         if self.right_tabs.currentWidget() is self.snaps_panel:
@@ -972,13 +969,14 @@ class MainWindow(QMainWindow):
         active = self._state.get_active_channels()
         unit_counts = self._state.get_channel_unit_counts()
 
-        if now - self._last_heatmap_t >= 0.10:
-            self.heatmap_panel.update_heatmap(rates, active, unit_counts)
-            self._last_heatmap_t = now
-        if self.right_tabs.currentWidget() is self.snaps_panel:
+        current_tab = self.right_tabs.currentWidget()
+        if current_tab is self.row_view_page:
+            if now - self._last_heatmap_t >= 0.10:
+                self.heatmap_panel.update_heatmap(rates, active, unit_counts)
+                self._last_heatmap_t = now
+            self.spike_panel.refresh_from_state(self._state, rates, paced=True)
+        elif current_tab is self.snaps_panel:
             self.snaps_panel.refresh_from_state(self._state, rates)
-        else:
-            self.spike_panel.refresh_from_state(self._state, rates)
         self._refresh_open_dialogs()
 
         status = self._state.get_status_snapshot()
@@ -986,6 +984,8 @@ class MainWindow(QMainWindow):
             # 校准（自动或手动）刚结束：把提示从“收集中”更新为最终结果
             self.heatmap_panel.set_filter_hint(status.calib_message)
             self._refresh_auto_threshold_label()
+            if "校准完成" in status.calib_message:
+                self._calibration_done = True
         self._last_calibrating = status.calibrating
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
         self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms")
@@ -996,10 +996,14 @@ class MainWindow(QMainWindow):
         )
 
         requires_calibration = self._current_requires_calibration()
-        self.calib_progress.setVisible(requires_calibration and status.calibrating)
         if status.calibrating:
-            self.calib_progress.setValue(status.calib_progress)
-            self.calib_progress.setFormat(f"{status.calib_progress}%")
+            self._calibration_done = False
+            self.calibrate_btn.setText(f"校准中 {status.calib_progress}%")
+        elif self._calibration_done and status.is_calibrated:
+            self.calibrate_btn.setText("校准完成")
+        else:
+            self._calibration_done = False
+            self.calibrate_btn.setText("校准分选")
         if (
             not self._op_inflight
             and self.auto_threshold_check.isChecked()
@@ -1114,7 +1118,12 @@ def launch_gui(
     """配置 pyqtgraph 与 PySide6 应用并启动主监控窗口。"""
     # 更细的 GIL 切换粒度，降低接收线程被长任务饿死的概率。
     sys.setswitchinterval(0.001)
-    pg.setConfigOptions(antialias=False, useOpenGL=False)
+    pg.setConfigOptions(
+        antialias=False,
+        useOpenGL=False,
+        background="#000000",
+        foreground="#D0D0D0",
+    )
     app = QApplication.instance()
     owns_app = app is None
     if app is None:
@@ -1133,3 +1142,4 @@ def launch_gui(
     if owns_app:
         return int(app.exec())
     return 0
+

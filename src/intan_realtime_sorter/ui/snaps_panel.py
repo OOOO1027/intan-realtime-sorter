@@ -21,10 +21,12 @@ from PySide6.QtWidgets import (
 
 from .state import UIStateStore, build_nan_joined_curves
 from .theme import (
-    ACCENT_PRIMARY,
     BG_PLOT,
     BORDER_COLOR,
-    TEXT_MUTED,
+    PLOT_BORDER,
+    PLOT_FG,
+    PLOT_MUTED,
+    combo_style_rules,
     get_unit_color_hex,
     get_unit_color_rgba,
 )
@@ -64,6 +66,16 @@ class TDTSnapsWorkbench(QFrame):
         return self._channel_index
 
     def _setup_ui(self) -> None:
+        # 整个标签页内容区统一为纯黑底 + 浅色文字（控件仍保持白底黑字）
+        self.setStyleSheet(
+            f"""
+            QFrame#PanelCard {{ background-color: {BG_PLOT}; border: none; border-radius: 0px; }}
+            QWidget {{ background-color: {BG_PLOT}; color: {PLOT_FG}; }}
+            QLabel {{ background: transparent; color: {PLOT_FG}; }}
+            {combo_style_rules()}
+            QScrollArea {{ background-color: {BG_PLOT}; }}
+            """
+        )
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(6)
@@ -87,7 +99,7 @@ class TDTSnapsWorkbench(QFrame):
         header.addWidget(self.channel_combo)
 
         self._info_label = QLabel("当前通道：Ch 0 | 发放率 0.0 Hz | 已分选 0 单元")
-        self._info_label.setStyleSheet(f"color: {ACCENT_PRIMARY}; font-size: 12px;")
+        self._info_label.setStyleSheet("color: #64B5F6; font-size: 12px;")
         header.addWidget(self._info_label)
         header.addStretch(1)
         root.addLayout(header)
@@ -111,10 +123,10 @@ class TDTSnapsWorkbench(QFrame):
         t_left = self.trace_plot.getAxis("left")
         t_left.setWidth(46)
         t_left.setTickFont(axis_font)
-        t_left.setPen(pg.mkPen(BORDER_COLOR))
+        t_left.setPen(pg.mkPen(PLOT_FG))
         self.trace_plot.setYRange(-120.0, 120.0, padding=0.05)
 
-        self.trace_curve = self.trace_plot.plot(pen=pg.mkPen("#F8FAFC", width=1.0))
+        self.trace_curve = self.trace_plot.plot(pen=pg.mkPen("#E5E5E5", width=1.0))
         self.trace_thr_line = pg.InfiniteLine(
             pos=self._threshold_uv,
             angle=0,
@@ -131,7 +143,7 @@ class TDTSnapsWorkbench(QFrame):
         self.zoom_plot = pg.PlotWidget()
         self.zoom_plot.setBackground(BG_PLOT)
         self.zoom_plot.setMinimumHeight(175)
-        self.zoom_plot.setTitle("叠加波形", color=TEXT_MUTED, size="9pt")
+        self.zoom_plot.setTitle("叠加波形", color=PLOT_MUTED, size="9pt")
         self.zoom_plot.setMouseEnabled(x=False, y=False)
         self.zoom_plot.hideButtons()
         self.zoom_plot.setMenuEnabled(False)
@@ -140,8 +152,8 @@ class TDTSnapsWorkbench(QFrame):
         z_left.setWidth(46)
         z_left.setTickFont(axis_font)
         z_bot.setTickFont(axis_font)
-        z_left.setPen(pg.mkPen(BORDER_COLOR))
-        z_bot.setPen(pg.mkPen(BORDER_COLOR))
+        z_left.setPen(pg.mkPen(PLOT_FG))
+        z_bot.setPen(pg.mkPen(PLOT_FG))
 
         self.zoom_unsorted_curve = self.zoom_plot.plot(
             pen=pg.mkPen(get_unit_color_rgba(0, 95), width=0.9),
@@ -156,7 +168,7 @@ class TDTSnapsWorkbench(QFrame):
         )
         self.zoom_plot.addItem(self.zoom_thr_line)
         self.zoom_empty_text = pg.TextItem(
-            text="暂无波形", color=TEXT_MUTED, anchor=(0.0, 0.5)
+            text="暂无波形", color=PLOT_MUTED, anchor=(0.0, 0.5)
         )
         self.zoom_plot.addItem(self.zoom_empty_text)
         self.zoom_empty_text.setPos(0.02, 0.0)
@@ -165,8 +177,11 @@ class TDTSnapsWorkbench(QFrame):
         # 2B. 3D PCA 特征空间散点图（取前两维展示）
         self.pca_plot = pg.PlotWidget()
         self.pca_plot.setBackground(BG_PLOT)
+        self.pca_plot.setStyleSheet(
+            f"QGraphicsView {{ border: 1px solid {PLOT_BORDER}; border-radius: 2px; }}"
+        )
         self.pca_plot.setMinimumHeight(175)
-        self.pca_plot.setTitle("3D 特征簇（2 维展示）", color=TEXT_MUTED, size="9pt")
+        self.pca_plot.setTitle("3D 特征簇（2 维展示）", color=PLOT_MUTED, size="9pt")
         self.pca_plot.setMouseEnabled(x=False, y=False)
         self.pca_plot.hideButtons()
         self.pca_plot.setMenuEnabled(False)
@@ -182,7 +197,7 @@ class TDTSnapsWorkbench(QFrame):
 
         self.pca_empty_text = pg.TextItem(
             text="暂无特征点",
-            color=TEXT_MUTED,
+            color=PLOT_MUTED,
             anchor=(0.5, 0.5),
         )
         self.pca_plot.addItem(self.pca_empty_text)
@@ -214,13 +229,16 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_headers: dict[int, QLabel] = {}
         self.snap_boxes: dict[int, QFrame] = {}
         self.snap_thr_lines: dict[int, pg.InfiniteLine] = {}
+        self._unit_set: frozenset[int] = frozenset()
+        self._unit_slots: dict[int, dict] = {}
+        self._free_unit_slots: list[dict] = []
 
         # 没有任何单元/波形时的占位提示（U0 不再常驻）
         self._snap_empty_label = QLabel("暂无数据")
         self._snap_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._snap_empty_label.setWordWrap(True)
         self._snap_empty_label.setStyleSheet(
-            f"color: {TEXT_MUTED}; font-size: 11px; border: none; background: transparent;"
+            f"color: {PLOT_MUTED}; font-size: 11px; border: none; background: transparent;"
         )
         self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
 
@@ -230,81 +248,129 @@ class TDTSnapsWorkbench(QFrame):
 
         self._apply_y_range(-100.0, 80.0)
 
-    def _ensure_zoom_unit(self, uid: int) -> None:
-        if uid <= 0 or uid in self.zoom_unit_curves:
-            return
-        wc = self.zoom_plot.plot(
+    def _create_unit_slot(self, uid: int) -> dict:
+        """创建一套单元展示控件（放大曲线、PCA 散点、Snaps 小窗），供槽位复用。"""
+        box = QFrame()
+        box.setStyleSheet(f"border: 1px solid #555555; background-color: {BG_PLOT};")
+        box_layout = QVBoxLayout(box)
+        box_layout.setContentsMargins(2, 2, 2, 2)
+        box_layout.setSpacing(1)
+
+        hdr_color = PLOT_MUTED if uid == 0 else get_unit_color_hex(uid)
+        hdr_title = "U0 离群" if uid == 0 else f"Unit {uid}"
+        header = QLabel(f"{hdr_title} (0)")
+        header.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.setStyleSheet(
+            f"color: {hdr_color}; font-size: 10px; font-weight: 600; border: none;"
+        )
+        box_layout.addWidget(header)
+
+        plot = pg.PlotWidget()
+        plot.setBackground(BG_PLOT)
+        plot.hideAxis("left")
+        plot.hideAxis("bottom")
+        plot.setMouseEnabled(x=False, y=False)
+        plot.hideButtons()
+        plot.setMenuEnabled(False)
+        plot.setXRange(0.0, 2.0, padding=0.02)
+        w_alpha = 115 if uid == 0 else 185
+        wave_curve = plot.plot(
+            pen=pg.mkPen(get_unit_color_rgba(uid, w_alpha), width=1.0),
+            connect="finite",
+        )
+        wave_curve.setZValue(2)
+        tpl_curve = plot.plot(pen=pg.mkPen("#FFFFFF", width=1.8))
+        tpl_curve.setZValue(10)
+        thr_line = pg.InfiniteLine(
+            pos=self._threshold_uv,
+            angle=0,
+            pen=pg.mkPen("#94A3B8", width=0.9, style=Qt.PenStyle.DashLine),
+        )
+        plot.addItem(thr_line)
+        box_layout.addWidget(plot, stretch=1)
+
+        zoom_curve = self.zoom_plot.plot(
             pen=pg.mkPen(get_unit_color_rgba(uid, 150), width=1.0),
             connect="finite",
         )
-        wc.setZValue(2 + uid)
-        self.zoom_unit_curves[uid] = wc
-        tc = self.zoom_plot.plot(pen=pg.mkPen("#FFFFFF", width=2.0))
-        tc.setZValue(10 + uid)
-        self.zoom_tpl_curves[uid] = tc
+        zoom_curve.setZValue(2 + uid)
+        zoom_tpl_curve = self.zoom_plot.plot(pen=pg.mkPen("#FFFFFF", width=2.0))
+        zoom_tpl_curve.setZValue(10 + uid)
 
-    def _ensure_scatter(self, uid: int) -> None:
-        if uid in self.pca_scatters:
-            return
         alpha = 110 if uid == 0 else 220
-        sc = pg.ScatterPlotItem(
+        scatter = pg.ScatterPlotItem(
             size=5 if uid == 0 else 6,
             pxMode=True,
             brush=pg.mkBrush(*get_unit_color_rgba(uid, alpha)),
             pen=pg.mkPen(None),
         )
-        sc.setZValue(1 if uid == 0 else (2 + uid))
-        self.pca_plot.addItem(sc)
-        self.pca_scatters[uid] = sc
+        scatter.setZValue(1 if uid == 0 else (2 + uid))
+        self.pca_plot.addItem(scatter)
 
-    def _ensure_snap_unit(self, uid: int) -> None:
-        if uid in self.snap_plots:
-            return
-        box = QFrame()
-        box.setStyleSheet(f"border: 1px solid #1F2937; background-color: {BG_PLOT};")
-        box_layout = QVBoxLayout(box)
-        box_layout.setContentsMargins(2, 2, 2, 2)
-        box_layout.setSpacing(1)
+        return {
+            "uid": int(uid),
+            "box": box,
+            "plot": plot,
+            "header": header,
+            "wave_curve": wave_curve,
+            "tpl_curve": tpl_curve,
+            "thr_line": thr_line,
+            "zoom_curve": zoom_curve,
+            "zoom_tpl_curve": zoom_tpl_curve,
+            "scatter": scatter,
+        }
 
-        hdr_color = TEXT_MUTED if uid == 0 else get_unit_color_hex(uid)
+    def _bind_unit_slot(self, slot: dict, uid: int) -> None:
+        """把回收的槽位换绑到新 unit：更新标题/颜色并清掉旧数据。"""
+        slot["uid"] = int(uid)
+        hdr_color = PLOT_MUTED if uid == 0 else get_unit_color_hex(uid)
         hdr_title = "U0 离群" if uid == 0 else f"Unit {uid}"
-        hdr = QLabel(f"{hdr_title} (0)")
-        hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hdr.setStyleSheet(
+        slot["header"].setText(f"{hdr_title} (0)")
+        slot["header"].setStyleSheet(
             f"color: {hdr_color}; font-size: 10px; font-weight: 600; border: none;"
         )
-        box_layout.addWidget(hdr)
-        self.snap_headers[uid] = hdr
-
-        p = pg.PlotWidget()
-        p.setBackground(BG_PLOT)
-        p.hideAxis("left")
-        p.hideAxis("bottom")
-        p.setMouseEnabled(x=False, y=False)
-        p.hideButtons()
-        p.setMenuEnabled(False)
-        p.setXRange(0.0, 2.0, padding=0.02)
         w_alpha = 115 if uid == 0 else 185
-        w_curve = p.plot(
-            pen=pg.mkPen(get_unit_color_rgba(uid, w_alpha), width=1.0),
-            connect="finite",
-        )
-        w_curve.setZValue(2)
-        t_curve = p.plot(pen=pg.mkPen("#FFFFFF", width=1.8))
-        t_curve.setZValue(10)
-        thr_line = pg.InfiniteLine(
-            pos=self._threshold_uv,
-            angle=0,
-            pen=pg.mkPen("#475569", width=0.9, style=Qt.PenStyle.DashLine),
-        )
-        p.addItem(thr_line)
-        box_layout.addWidget(p, stretch=1)
+        slot["wave_curve"].setPen(pg.mkPen(get_unit_color_rgba(uid, w_alpha), width=1.0))
+        slot["zoom_curve"].setPen(pg.mkPen(get_unit_color_rgba(uid, 150), width=1.0))
+        slot["zoom_curve"].setZValue(2 + uid)
+        slot["zoom_tpl_curve"].setZValue(10 + uid)
+        alpha = 110 if uid == 0 else 220
+        scatter = slot["scatter"]
+        scatter.setBrush(pg.mkBrush(*get_unit_color_rgba(uid, alpha)))
+        scatter.setSize(5 if uid == 0 else 6)
+        scatter.setZValue(1 if uid == 0 else (2 + uid))
+        for key in ("wave_curve", "tpl_curve", "zoom_curve", "zoom_tpl_curve", "scatter"):
+            slot[key].setData([], [])
+        slot["thr_line"].setValue(self._threshold_uv)
+        for prefix in ("zoom_u", "zoom_t", "snap_u", "snap_t"):
+            self._curve_nonempty[f"{prefix}{uid}"] = False
 
-        self.snap_plots[uid] = p
-        self.snap_wave_curves[uid] = w_curve
-        self.snap_tpl_curves[uid] = t_curve
-        self.snap_thr_lines[uid] = thr_line
-        self.snap_boxes[uid] = box
+    def _attach_unit_slot(self, slot: dict, uid: int) -> None:
+        self.snap_boxes[uid] = slot["box"]
+        self.snap_plots[uid] = slot["plot"]
+        self.snap_wave_curves[uid] = slot["wave_curve"]
+        self.snap_tpl_curves[uid] = slot["tpl_curve"]
+        self.snap_headers[uid] = slot["header"]
+        self.snap_thr_lines[uid] = slot["thr_line"]
+        self.zoom_unit_curves[uid] = slot["zoom_curve"]
+        self.zoom_tpl_curves[uid] = slot["zoom_tpl_curve"]
+        self.pca_scatters[uid] = slot["scatter"]
+
+    def _detach_unit_slot(self, uid: int) -> dict | None:
+        slot = self._unit_slots.pop(uid, None)
+        self.zoom_unit_curves.pop(uid, None)
+        self.zoom_tpl_curves.pop(uid, None)
+        self.pca_scatters.pop(uid, None)
+        box = self.snap_boxes.pop(uid, None)
+        self.snap_plots.pop(uid, None)
+        self.snap_wave_curves.pop(uid, None)
+        self.snap_tpl_curves.pop(uid, None)
+        self.snap_headers.pop(uid, None)
+        self.snap_thr_lines.pop(uid, None)
+        if box is not None:
+            self._snap_layout.removeWidget(box)
+            box.hide()
+        return slot
 
     def _reflow_snap_units(self) -> None:
         ordered = sorted(self.snap_plots)
@@ -317,44 +383,53 @@ class TDTSnapsWorkbench(QFrame):
         self._snap_layout.setRowStretch(0, 1)
         self._snap_layout.setRowStretch(1, 1)
 
-    def _remove_unit(self, uid: int) -> None:
-        if uid < 0:
-            return
-        curve = self.zoom_unit_curves.pop(uid, None)
-        if curve is not None:
-            self.zoom_plot.removeItem(curve)
-        tpl = self.zoom_tpl_curves.pop(uid, None)
-        if tpl is not None:
-            self.zoom_plot.removeItem(tpl)
-        scatter = self.pca_scatters.pop(uid, None)
-        if scatter is not None:
-            self.pca_plot.removeItem(scatter)
-        box = self.snap_boxes.pop(uid, None)
-        if box is not None:
-            self._snap_layout.removeWidget(box)
-            box.setParent(None)
-            box.deleteLater()
-        self.snap_plots.pop(uid, None)
-        self.snap_wave_curves.pop(uid, None)
-        self.snap_tpl_curves.pop(uid, None)
-        self.snap_headers.pop(uid, None)
-        self.snap_thr_lines.pop(uid, None)
-
     def _ensure_units(self, wanted: set[int]) -> None:
-        """只保留真实存在的单元窗（U0 也只在有未分选片段时才出现）。"""
+        """只保留真实存在的单元窗（U0 也只在有未分选片段时才出现）。
+
+        在线重聚类会让 unit 编号频繁变化。单元窗、放大曲线和特征散点的控件按槽位
+        复用：换绑到新 unit 而不是销毁后重建 pg.PlotWidget（与逐通道行视图同样的修复）。
+        """
         wanted_set = {int(uid) for uid in wanted if int(uid) >= 0}
-        for uid in [uid for uid in self.snap_plots if uid not in wanted_set]:
-            self._remove_unit(uid)
+        if wanted_set == self._unit_set:
+            return
+        self._unit_set = frozenset(wanted_set)
+        for uid in [uid for uid in self._unit_slots if uid not in wanted_set]:
+            slot = self._detach_unit_slot(uid)
+            if slot is not None:
+                self._free_unit_slots.append(slot)
         for uid in sorted(wanted_set):
-            self._ensure_zoom_unit(uid)
-            self._ensure_snap_unit(uid)
-            self._ensure_scatter(uid)
+            if uid in self._unit_slots:
+                continue
+            if self._free_unit_slots:
+                slot = self._free_unit_slots.pop()
+                self._bind_unit_slot(slot, uid)
+            else:
+                slot = self._create_unit_slot(uid)
+            self._unit_slots[uid] = slot
+            self._attach_unit_slot(slot, uid)
         self._snap_empty_label.setVisible(not wanted_set)
         self._reflow_snap_units()
+        # 新建的盒子在 addWidget/reparent 之前不能 show()：无父控件的 QFrame.show()
+        # 会弹出一个独立的顶层窗口。必须先放进网格布局（reparent）再显示。
+        for slot in self._unit_slots.values():
+            slot["box"].show()
 
     def _clear_dynamic_units(self) -> None:
-        for uid in list(self.snap_plots):
-            self._remove_unit(uid)
+        self._unit_set = frozenset()
+        for uid in list(self._unit_slots):
+            slot = self._detach_unit_slot(uid)
+            if slot is not None:
+                self._free_unit_slots.append(slot)
+        # 槽位只是从网格布局里摘下来、控件仍挂在 zoom_plot / pca_plot 上。
+        # 清除数据时要把曲线和散点的数据也清空，否则旧的叠加波形和特征簇
+        # 还会画在图里（复用槽位后不能靠删除控件来清画面）。
+        for slot in self._free_unit_slots:
+            for key in ("wave_curve", "tpl_curve", "zoom_curve", "zoom_tpl_curve", "scatter"):
+                slot[key].setData([], [])
+        self._set_curve_data("zoom_unsorted", self.zoom_unsorted_curve, [], [])
+        self.pca_centers.setData([])
+        self.zoom_empty_text.setVisible(True)
+        self.pca_empty_text.setVisible(True)
         self._snap_empty_label.setVisible(True)
         self._reflow_snap_units()
         self._last_channel_version = -1
@@ -666,3 +741,7 @@ class TDTSnapsWorkbench(QFrame):
                 has_pts = True
         self.pca_centers.setData(center_spots)
         self.pca_empty_text.setVisible(not has_pts)
+
+
+
+

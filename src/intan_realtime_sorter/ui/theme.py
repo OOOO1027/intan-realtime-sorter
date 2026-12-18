@@ -1,49 +1,56 @@
-"""深色高对比度电生理界面配色方案、颜色表与 Qt 样式表。"""
+﻿"""浅色（白底黑字）电生理界面配色方案、颜色表与 Qt 样式表。
+
+颜色参考 Intan RHX：窗口浅灰 #F0F0F0、输入/列表纯白、黑色文字、Windows 蓝 #0078D7。
+"""
 
 from __future__ import annotations
 
 import numpy as np
 
-BG_DARK = "#0D1117"
-BG_PANEL = "#151B23"
-BG_CARD = "#1B232E"
-BG_INPUT = "#0F141C"
+BG_DARK = "#F0F0F0"
+BG_PANEL = "#E3E3E3"
+BG_CARD = "#EBEBEB"
+BG_INPUT = "#F5F5F5"
 BG_PLOT = "#000000"
-BORDER_COLOR = "#2A3444"
-TEXT_PRIMARY = "#E6EDF3"
-TEXT_MUTED = "#8B949E"
-ACCENT_PRIMARY = "#00E5FF"
-ACCENT_SUCCESS = "#22C55E"
-ACCENT_WARNING = "#F59E0B"
-ACCENT_DANGER = "#EF4444"
+BORDER_COLOR = "#C8C8C8"
+PLOT_BORDER = "#8A8A8A"
+TEXT_PRIMARY = "#000000"
+TEXT_MUTED = "#555555"
+ACCENT_PRIMARY = "#0067C0"
+ACCENT_SUCCESS = "#107C10"
+ACCENT_WARNING = "#B35A00"
+ACCENT_DANGER = "#C42B1C"
+# 黑底绘图区里的前景（坐标轴/刻度文字）与次要文字颜色
+PLOT_FG = "#D0D0D0"
+PLOT_MUTED = "#9A9A9A"
 
-RAW_SPIKE_RGBA: tuple[int, int, int, int] = (226, 232, 240, 120)
-UNSORTED_NOISE_RGBA: tuple[int, int, int, int] = (148, 163, 184, 95)
+RAW_SPIKE_RGBA: tuple[int, int, int, int] = (60, 60, 60, 110)
+UNSORTED_NOISE_RGBA: tuple[int, int, int, int] = (110, 110, 110, 120)
 
-# TDT Synapse 风格高饱和霓虹配色：黄 / 红 / 青 / 绿 / 粉 / 橙 / 紫 / 青绿
+# 黑底绘图区上可读的单元配色：黄 / 红 / 青 / 绿 / 粉 / 橙 / 紫 / 青绿
 UNIT_COLORS: tuple[str, ...] = (
-    "#FACC15",
-    "#FF3B30",
-    "#00E5FF",
-    "#4ADE80",
-    "#F472B6",
-    "#FB923C",
-    "#C084FC",
-    "#2DD4BF",
+    "#E8B000",
+    "#E53935",
+    "#00ACC1",
+    "#43A047",
+    "#EC407A",
+    "#FB8C00",
+    "#9C27B0",
+    "#26A69A",
 )
 
 
 def get_unit_color_hex(unit_id: int) -> str:
-    """根据神经元编号返回高对比度十六进制颜色字符串。"""
+    """根据神经元编号返回十六进制颜色字符串。"""
     if unit_id <= 0:
-        return "#94A3B8"
+        return "#9E9E9E"
     return UNIT_COLORS[(unit_id - 1) % len(UNIT_COLORS)]
 
 
 def get_unit_color_rgba(unit_id: int, alpha: int = 255) -> tuple[int, int, int, int]:
     """根据神经元编号返回 RGBA 元组（0-255）。"""
     if unit_id <= 0:
-        return (148, 163, 184, alpha)
+        return (158, 158, 158, alpha)
     hex_str = get_unit_color_hex(unit_id).lstrip("#")
     r = int(hex_str[0:2], 16)
     g = int(hex_str[2:4], 16)
@@ -52,15 +59,15 @@ def get_unit_color_rgba(unit_id: int, alpha: int = 255) -> tuple[int, int, int, 
 
 
 def build_heatmap_lut() -> np.ndarray:
-    """构建 256×4 uint8 电生理热图色带：深蓝黑 -> 青 -> 翠绿 -> 琥珀 -> 珊瑚 -> 暖白。"""
+    """构建 256×4 uint8 电生理热图色带：白 -> 浅黄 -> 橙 -> 红 -> 深红。"""
     stops = np.array(
         [
-            [0.00, 11, 15, 23, 255],
-            [0.20, 16, 62, 92, 255],
-            [0.45, 20, 148, 136, 255],
-            [0.70, 245, 158, 11, 255],
-            [0.88, 244, 63, 94, 255],
-            [1.00, 255, 247, 237, 255],
+            [0.00, 255, 255, 255, 255],
+            [0.20, 255, 247, 204, 255],
+            [0.45, 254, 217, 118, 255],
+            [0.70, 253, 141, 60, 255],
+            [0.88, 227, 26, 28, 255],
+            [1.00, 153, 0, 13, 255],
         ],
         dtype=np.float32,
     )
@@ -72,8 +79,32 @@ def build_heatmap_lut() -> np.ndarray:
     return lut
 
 
-def build_dark_stylesheet() -> str:
-    """生成全局深色 Qt 样式表。"""
+def combo_style_rules() -> str:
+    """顶部下拉框、TDT 通道选择、逐通道网格通道共用的 QComboBox 样式规则。"""
+    return "\n".join(
+        [
+            "QComboBox {",
+            f"    background-color: {BG_INPUT};",
+            f"    color: {TEXT_PRIMARY};",
+            "    border: 1px solid #ADADAD;",
+            "    border-radius: 4px;",
+            "    padding: 3px 8px;",
+            "    min-height: 22px;",
+            "}",
+            "QComboBox:focus { border-color: #0078D7; }",
+            "QComboBox QAbstractItemView {",
+            f"    background-color: {BG_INPUT};",
+            f"    color: {TEXT_PRIMARY};",
+            "    selection-background-color: #CCE8FF;",
+            f"    selection-color: {TEXT_PRIMARY};",
+            f"    border: 1px solid {BORDER_COLOR};",
+            "}",
+        ]
+    )
+
+
+def build_light_stylesheet() -> str:
+    """生成全局浅色（白底黑字）Qt 样式表。"""
     return f"""
     QMainWindow, QDialog, QWidget {{
         background-color: {BG_DARK};
@@ -94,16 +125,21 @@ def build_dark_stylesheet() -> str:
     }}
     QFrame#ChannelTile[selected="true"] {{
         border: 2px solid {ACCENT_PRIMARY};
-        background-color: #162B38;
+        background-color: #E5F1FB;
     }}
     QTabWidget::pane {{
         border: 1px solid {BORDER_COLOR};
         border-radius: 6px;
         background-color: {BG_PANEL};
     }}
+    QTabWidget#RightTabs::pane {{
+        border: 1px solid {BORDER_COLOR};
+        border-radius: 6px;
+        background-color: {BG_PLOT};
+    }}
     QTabBar::tab {{
-        background-color: {BG_INPUT};
-        color: {TEXT_MUTED};
+        background-color: #E9E9E9;
+        color: #333333;
         border: 1px solid {BORDER_COLOR};
         border-bottom: none;
         border-top-left-radius: 5px;
@@ -124,59 +160,58 @@ def build_dark_stylesheet() -> str:
     QLabel#MutedLabel {{
         color: {TEXT_MUTED};
     }}
-    QPushButton {{
-        background-color: {BG_CARD};
+    QCheckBox {{
+        background-color: {BG_PANEL};
         color: {TEXT_PRIMARY};
-        border: 1px solid {BORDER_COLOR};
+    }}
+    QPushButton {{
+        background-color: #F5F5F5;
+        color: {TEXT_PRIMARY};
+        border: 1px solid #ADADAD;
         border-radius: 4px;
         padding: 4px 10px;
         min-height: 22px;
     }}
     QPushButton:hover {{
-        border-color: {ACCENT_PRIMARY};
-        background-color: #222C3A;
+        border-color: #0078D7;
+        background-color: #E5F1FB;
     }}
     QPushButton:pressed {{
-        background-color: #16202C;
+        background-color: #CCE8FF;
     }}
     QPushButton:disabled {{
-        color: {TEXT_MUTED};
-        background-color: #11161E;
-        border-color: #1F2733;
+        color: #888888;
+        background-color: #F0F0F0;
+        border-color: #DDDDDD;
     }}
     QPushButton#PrimaryButton {{
-        background-color: #134E6F;
-        border-color: {ACCENT_PRIMARY};
+        background-color: #F5F5F5;
+        border-color: #0078D7;
         font-weight: 600;
     }}
     QPushButton#PrimaryButton:hover {{
-        background-color: #19648F;
+        background-color: #CCE8FF;
     }}
     QPushButton#CalibrateButton {{
-        background-color: #6B440C;
+        background-color: #F5F5F5;
         border-color: {ACCENT_WARNING};
         font-weight: 600;
     }}
     QPushButton#CalibrateButton:hover {{
-        background-color: #875610;
+        background-color: #FFE8A3;
     }}
-    QComboBox, QLineEdit, QDoubleSpinBox, QSpinBox {{
+    QLineEdit, QDoubleSpinBox, QSpinBox {{
         background-color: {BG_INPUT};
         color: {TEXT_PRIMARY};
-        border: 1px solid {BORDER_COLOR};
+        border: 1px solid #ADADAD;
         border-radius: 4px;
         padding: 3px 8px;
         min-height: 22px;
     }}
-    QComboBox:focus, QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus {{
-        border-color: {ACCENT_PRIMARY};
+    QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus {{
+        border-color: #0078D7;
     }}
-    QComboBox QAbstractItemView {{
-        background-color: {BG_PANEL};
-        color: {TEXT_PRIMARY};
-        selection-background-color: #1D4E73;
-        border: 1px solid {BORDER_COLOR};
-    }}
+    {combo_style_rules()}
     QProgressBar {{
         background-color: {BG_INPUT};
         border: 1px solid {BORDER_COLOR};
@@ -186,7 +221,7 @@ def build_dark_stylesheet() -> str:
         min-height: 18px;
     }}
     QProgressBar::chunk {{
-        background-color: {ACCENT_PRIMARY};
+        background-color: #0078D7;
         border-radius: 3px;
     }}
     QScrollArea {{
@@ -200,16 +235,16 @@ def build_dark_stylesheet() -> str:
         border: none;
     }}
     QScrollBar::handle:vertical {{
-        background: #334155;
+        background: #C6C6C6;
         min-height: 32px;
         border-radius: 5px;
         margin: 2px 2px;
     }}
     QScrollBar::handle:vertical:hover {{
-        background: {ACCENT_PRIMARY};
+        background: #A0A0A0;
     }}
     QScrollBar::handle:vertical:pressed {{
-        background: #7DD3FC;
+        background: #808080;
     }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
         height: 0px;
@@ -226,16 +261,16 @@ def build_dark_stylesheet() -> str:
         border: none;
     }}
     QScrollBar::handle:horizontal {{
-        background: #334155;
+        background: #C6C6C6;
         min-width: 32px;
         border-radius: 5px;
         margin: 2px 2px;
     }}
     QScrollBar::handle:horizontal:hover {{
-        background: {ACCENT_PRIMARY};
+        background: #A0A0A0;
     }}
     QScrollBar::handle:horizontal:pressed {{
-        background: #7DD3FC;
+        background: #808080;
     }}
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
         width: 0px;
@@ -250,7 +285,7 @@ def build_dark_stylesheet() -> str:
         border: none;
     }}
     QStatusBar {{
-        background-color: {BG_PANEL};
+        background-color: {BG_DARK};
         color: {TEXT_PRIMARY};
         border-top: 1px solid {BORDER_COLOR};
     }}
@@ -260,8 +295,12 @@ def build_dark_stylesheet() -> str:
     QSplitter::handle {{
         background-color: {BORDER_COLOR};
     }}
+    QSplitter#RowViewPage {{
+        background-color: {BG_PLOT};
+    }}
     """
 
 
 # 兼容旧调用名
-build_light_stylesheet = build_dark_stylesheet
+build_dark_stylesheet = build_light_stylesheet
+
