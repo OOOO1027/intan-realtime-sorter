@@ -43,6 +43,7 @@ from ..sorting import list_sorters
 from ..sorting.catalog import (
     ALGORITHM_CATALOG,
     MODE_CATALOG,
+    algorithm_label,
     algorithm_requires_calibration,
     describe_plugin,
     plugin_name_for,
@@ -103,13 +104,9 @@ class MainWindow(QMainWindow):
 
         available_sorters = list_sorters()
         registered_names = {item["name"] for item in available_sorters}
-        if default_sorter in registered_names:
-            initial_algorithm, initial_mode = describe_plugin(default_sorter)
-        else:
-            initial_algorithm, initial_mode = (
-                ALGORITHM_CATALOG[0]["key"],
-                MODE_CATALOG[0][0],
-            )
+        if default_sorter not in registered_names:
+            raise KeyError(f"未知或不可在窗口使用的分选插件：{default_sorter!r}")
+        initial_algorithm, initial_mode = describe_plugin(default_sorter)
         self._algorithm_key = initial_algorithm
         self._mode = initial_mode
         initial_sorter = plugin_name_for(initial_algorithm, initial_mode)
@@ -291,8 +288,10 @@ class MainWindow(QMainWindow):
         for item in ALGORITHM_CATALOG:
             self.sorter_combo.addItem(item["label"], item["key"])
         sorter_idx = self.sorter_combo.findData(self._algorithm_key)
-        if sorter_idx >= 0:
-            self.sorter_combo.setCurrentIndex(sorter_idx)
+        if sorter_idx < 0:
+            self.sorter_combo.addItem(algorithm_label(self._algorithm_key), self._algorithm_key)
+            sorter_idx = self.sorter_combo.count() - 1
+        self.sorter_combo.setCurrentIndex(sorter_idx)
         self.sorter_combo.currentIndexChanged.connect(self._on_sorter_changed)
         self.sorter_combo.setMinimumWidth(90)
         row1.addWidget(self.sorter_combo)
@@ -720,7 +719,7 @@ class MainWindow(QMainWindow):
 
     def _update_algorithm_controls(self) -> None:
         """最大聚类数只对 K-means 有意义（K 的上限），其余算法自动选簇。"""
-        show_max_clusters = self._algorithm_key == "pca_kmeans"
+        show_max_clusters = self._algorithm_key in ("pca_kmeans", "calibrated_kmeans")
         self.max_clusters_label.setVisible(show_max_clusters)
         self.max_clusters_spin.setVisible(show_max_clusters)
 

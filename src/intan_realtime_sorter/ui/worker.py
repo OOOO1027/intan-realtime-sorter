@@ -86,9 +86,9 @@ class AcquisitionWorker:
         self._calib_single: BaseSpikeSorter | None = None
 
     def _companion(self, sorter: BaseSpikeSorter) -> BaseSpikeSorter | None:
-        if not sorter.supports_multichannel:
+        key, mode = describe_plugin(sorter.name)
+        if mode == "single":
             return None
-        key, _ = describe_plugin(sorter.name)
         return self._make_sorter(plugin_name_for(key, "single"), self._max_clusters)
 
     def _models(self) -> tuple[BaseSpikeSorter, ...]:
