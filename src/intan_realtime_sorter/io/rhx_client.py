@@ -1363,6 +1363,7 @@ class RHXClient(BaseDataSource):
         with self._publish_lock:
             connection = self.connection_state
             pending_dropped = self._pending_dropped_blocks
+            received_clock_id, received_sample = self._clock_id, self._next_sample
             confirmed_dropped = self._waveform_buffer.dropped_count - self._waveform_baseline
             gap_samples = self._gap_samples
             layout_gap_samples = self._layout_gap_samples
@@ -1382,6 +1383,8 @@ class RHXClient(BaseDataSource):
         ]
         return {
             "connection_state": connection,
+            "received_clock_id": received_clock_id,
+            "received_sample": received_sample,
             "threshold_warning": "、".join(mismatches),
             "stream_error": error,
             "waveform_port": self.config.waveform_port,
