@@ -73,7 +73,9 @@ class _FakeRHX:
         thresholds: dict[int, float] | None = None,
         data_port_status: str = "Pending",
         split_command_replies: bool = False,
+        alternating_counts: int = 0,
     ) -> None:
+        self.alternating_counts = alternating_counts
         self.channels_per_port = list(channels_per_port)
         self.controller_type = controller_type
         self.sample_rate = sample_rate
@@ -331,6 +333,8 @@ class _FakeRHX:
                         frames["words"][:, position] = (
                             32768 + channel * 8 + BAND_ORDER.index(band)
                         )
+                        if self.alternating_counts:
+                            frames["words"][::2, position] += self.alternating_counts
                     conn.sendall(np.uint32(_WAVE_MAGIC).tobytes() + frames.tobytes())
                     timestamp += _FRAMES
                     time.sleep(period)

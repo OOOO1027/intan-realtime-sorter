@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import csv
 import json
-from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 
-from .statistics import EpochSnapshot, Event, PendingEvent, SessionSnapshot, Skip, UnitSummary
+from .statistics import (
+    ChannelSummary,
+    EpochSnapshot,
+    Event,
+    PendingEvent,
+    SessionSnapshot,
+    Skip,
+    UnitSummary,
+)
 
 
 def _channel_lists(report: SessionSnapshot, epoch: EpochSnapshot) -> tuple[list[str], list[str]]:
     waveform = [report.channel_names[ch] for ch, _ in epoch.coverage]
-    events = sorted({r.channel_index for r in epoch.events if r.source == "rhx"})
+    events = [r.channel_index for r in epoch.channels if r.rhx_events or r.rhx_samples]
     return waveform, [report.channel_names[ch] for ch in events]
 
 
@@ -47,19 +54,13 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
     ids = ["session_id", "epoch_id", "clock_id", "replay_pass"]
     columns = {
         "events": Event._fields,
-        "channels": (
-            "channel_index",
-            "native_name",
-            "local_candidates",
-            "unassigned",
-            "rhx_events",
-            "effective_samples",
-            "exposure_intervals",
-        ),
+        "channels": ("native_name", *ChannelSummary._fields, "exposure_intervals"),
         "units": UnitSummary._fields,
         "skips": Skip._fields,
         "gaps": ("start_sample", "end_sample"),
     }
+    if any(e.grouping == "按编号相邻假定" for e in report.epochs):
+        columns.update(single_events=Event._fields, single_units=UnitSummary._fields)
     with ExitStack() as stack:
 
         def writer(name: str, header: list[str]) -> csv.writer:
@@ -75,6 +76,9 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
         pending.writerows((report.session_id, "待确认", *row) for row in report.pending)
         for e in report.epochs:
             prefix = (report.session_id, e.epoch_id, e.clock_id, e.replay_pass)
+            if "single_events" in writers:
+                writers["single_events"].writerows((*prefix, *row) for row in e.single_events)
+                writers["single_units"].writerows((*prefix, *row) for row in e.single_units)
             writers["events"].writerows((*prefix, *row) for row in e.events)
             writers["units"].writerows((*prefix, *row) for row in e.units)
             writers["skips"].writerows((*prefix, *row) for row in e.skips)
@@ -82,28 +86,19 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
             writers["gaps"].writerows(
                 (*prefix, a[1], b[0]) for a, b in zip(spans, spans[1:]) if a[1] < b[0]
             )
-            local, unassigned, rhx = Counter(), Counter(), Counter()
-            for row in e.events:
-                if row.source == "rhx":
-                    rhx[row.channel_index] += 1
-                else:
-                    local[row.channel_index] += 1
-                    if row.unit_or_spike_id == 0:
-                        unassigned[row.channel_index] += 1
             coverage = dict(e.coverage)
-            channels = sorted(set(coverage) | set(local) | set(rhx))
-            for ch in channels:
-                intervals = coverage.get(ch, ())
+            channels = []
+            for row in e.channels:
+                ch = row.channel_index
+                if ch in coverage or row.local_candidates or row.rhx_events or row.rhx_samples:
+                    channels.append(ch)
                 writers["channels"].writerow(
                     (
                         *prefix,
-                        ch,
                         report.channel_names[ch],
-                        local[ch],
-                        unassigned[ch],
-                        rhx[ch],
-                        sum(b - a for a, b in intervals),
-                        json.dumps(intervals),
+                        *row[:-1],
+                        json.dumps(row.threshold_history),
+                        json.dumps(coverage.get(ch, ())),
                     )
                 )
             wave, events = _channel_lists(report, e)
@@ -126,10 +121,15 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
                     skipped_batches=e.skipped_batches,
                     input_peaks=e.input_peaks,
                     discarded_peaks=e.discarded_peaks,
-                    local_candidates=sum(local.values()),
-                    unassigned=sum(unassigned.values()),
+                    local_candidates=sum(c.local_candidates for c in e.channels),
+                    unassigned=sum(c.unassigned for c in e.channels),
                     software_groups=len(e.units),
-                    rhx_events=sum(rhx.values()),
+                    rhx_events=sum(c.rhx_events for c in e.channels),
+                    grouping=e.grouping,
+                    single_channel_candidates=len(e.single_events),
+                    reference_changes=list(e.reference_changes),
+                    harmonic_changes=list(e.harmonic_changes),
+                    **e.summary(),
                     losses=dict(e.losses),
                 )
             )
@@ -153,9 +153,27 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
             "local_candidates",
             "unassigned",
             "rhx_events",
+            "software_groups",
+            "all_candidates",
+            "good_candidates",
+            "all_channel_seconds",
+            "good_channel_seconds",
+            *(key for key in (summaries[0] if summaries else {}) if key.startswith("groups_")),
         )
     }
+    for scope in ("all", "good"):
+        seconds = totals[f"{scope}_channel_seconds"]
+        totals[f"{scope}_rate_hz"] = totals[f"{scope}_candidates"] / seconds if seconds else None
     manifest = dict(
+        rate_definition="按样点。全部候选含未屏蔽坏道，好道限阻抗正常且无持续波形异常。临时饱和只扣对应区间。各除以相应通道秒。",
+        rhx_definition="独立事件按段内事件输出时长。事件丢失、输出变动或未确认覆盖时留空。",
+        quality_definition=(
+            "开路短路优先排除，少于50峰为样本不足。全段正负对称比>0.5为噪声，"
+            "排除负峰前0.3到后1.5毫秒的正峰。pos_neg_symmetry_ratio为最近两秒，"
+            "分级使用epoch_symmetry_ratio。均值波形峰峰值/(2×噪声)≥4且"
+            "组内<2ms间隔比例/(1-exp(-0.002×组发放率))≤0.5为良好分离。"
+            "U0仅计入检出，独立单道副表不重复计入联合结果。"
+        ),
         session_id=report.session_id,
         sample_rate_hz=report.fs,
         epochs=summaries,

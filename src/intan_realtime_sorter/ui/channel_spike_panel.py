@@ -116,8 +116,8 @@ class _UnitPane(QFrame):
 
         n = len(wfs)
         rate = float(template.firing_rate_hz) if template is not None else 0.0
-        suffix = f" {rate:.1f} Hz" if rate > 0 else ""
-        self.title.setText(f"U{self.unit_id} · {n} 条{suffix}")
+        suffix = f" · 校准 {rate:.1f} Hz" if rate > 0 else ""
+        self.title.setText(f"U{self.unit_id} · 显示 {n} 条{suffix}")
 
 
 class ChannelSpikeRow(QWidget):
@@ -242,7 +242,7 @@ class ChannelSpikeRow(QWidget):
             name = self._channels[self.channel_index].native_name
         else:
             name = f"Ch-{self.channel_index:03d}"
-        return f"Ch {self.channel_index:02d} · {name} | {rate_hz:.1f} Hz | {unit_count} 单元"
+        return f"Ch {self.channel_index:02d} · {name} | {rate_hz:.1f} Hz | {unit_count} 单元组"
 
     def _on_overlay_clicked(self, event) -> None:
         if event.double():
@@ -318,11 +318,14 @@ class ChannelSpikeRow(QWidget):
         self._threshold_line.setValue(threshold_uv)
         for pane in self._panes.values():
             pane.set_threshold(threshold_uv)
+        title = self._header_text(rate_hz, snapshot.unit_count)
+        if snapshot.result_label:
+            title += "  |  " + snapshot.result_label
+        self.header.setText(title)
         if snapshot.version == self._version:
             return
         self._version = snapshot.version
 
-        self.header.setText(self._header_text(rate_hz, snapshot.unit_count))
         n_samples = (
             int(snapshot.raw_waveforms[0].size)
             if snapshot.raw_waveforms

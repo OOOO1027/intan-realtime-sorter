@@ -124,6 +124,14 @@ class SyntheticDemoSource(_ClockedSource):
         self._pos += n
         return WaveformBlock(self._pos - n, self._fs, ids.copy(), x)
 
+    def rx_stats(self) -> dict:
+        """Expose independent full-array source coverage, including silent channels."""
+        return dict(
+            super().rx_stats(),
+            spike_channels=tuple(range(self._n)),
+            spike_dropped_events=self.get_dropped_count(),
+        )
+
     def poll_spike_events(self, max_events: int = 4096) -> list[SpikeEvent]:
         """Read simulated event packets for all enabled electrodes."""
         return self._events.pop_all(max_events)

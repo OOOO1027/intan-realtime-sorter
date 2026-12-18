@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -115,7 +116,6 @@ class MainWindow(QMainWindow):
         self._worker = AcquisitionWorker(
             state=self._state,
             sorter_name=initial_sorter,
-            global_threshold_uv=-50.0,
             max_clusters=self._max_clusters,
         )
 
@@ -195,15 +195,15 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(8, 8, 8, 6)
         root_layout.setSpacing(8)
 
-        # 1. 顶部双行控制栏（避免单行过宽导致右侧裁剪）
+        # 1. 顶部单行控制栏
         control_bar = QFrame()
         control_bar.setObjectName("ControlBar")
         ctrl_vbox = QVBoxLayout(control_bar)
-        ctrl_vbox.setContentsMargins(8, 6, 8, 6)
+        ctrl_vbox.setContentsMargins(5, 6, 5, 6)
         ctrl_vbox.setSpacing(6)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(8)
+        row1.setSpacing(3)
         row1.addWidget(QLabel("数据源："))
         self.source_combo = QComboBox()
         self.source_combo.addItem("RHX", "rhx")
@@ -242,10 +242,6 @@ class MainWindow(QMainWindow):
         )
         self.clear_btn.clicked.connect(self._on_clear_data_clicked)
         row1.addWidget(self.clear_btn)
-        self.export_btn = QPushButton("导出")
-        self.export_btn.setToolTip("导出整个会话，含清除前的分段。保存前可查看各段范围。")
-        self.export_btn.clicked.connect(self._on_export_clicked)
-        row1.addWidget(self.export_btn)
 
         row1.addWidget(self._make_vsep())
 
@@ -260,14 +256,21 @@ class MainWindow(QMainWindow):
         row1.addWidget(self.threshold_spin)
 
         self.auto_threshold_check = QCheckBox("自动阈值")
-        self.auto_threshold_check.setChecked(False)
+        self.auto_threshold_check.setChecked(True)
         self.auto_threshold_check.setToolTip(
-            "按每个通道的噪声（MAD，3.5σ）自动设置检波阈值；关闭后使用上方手动阈值"
+            "用每道连续一秒的中位绝对偏差估计噪声，关闭后使用手动阈值"
         )
         self.auto_threshold_check.toggled.connect(self._on_auto_threshold_toggled)
         row1.addWidget(self.auto_threshold_check)
 
-        self.auto_threshold_label = QLabel("", control_bar)
+        self.multiplier_combo = QComboBox()
+        self.multiplier_combo.addItem("−4.5σ", 4.5)
+        self.multiplier_combo.addItem("−3.5σ", 3.5)
+        self.multiplier_combo.currentIndexChanged.connect(
+            lambda _: self._on_auto_threshold_toggled(self.auto_threshold_check.isChecked())
+        )
+        row1.addWidget(self.multiplier_combo)
+        self.auto_threshold_label = QLabel("滚动 4.5σ · 等待电压", control_bar)
         self.auto_threshold_label.setObjectName("MutedLabel")
         # 不放进布局：自动阈值的范围信息改放到复选框工具提示里，避免它出现时把顶栏撑宽
         self.auto_threshold_label.hide()
@@ -327,7 +330,7 @@ class MainWindow(QMainWindow):
         ctrl_vbox.addLayout(row1)
         root_layout.addWidget(control_bar)
 
-        # 2. 主体：右侧三个标签页；每个标签标题右侧的勾选框控制该页是否参与渲染
+        # 2. 逐通道行视图与 TDT 共用页签右侧的操作按钮。
         self.grid_size_combo = QComboBox()
         self.grid_size_combo.addItem("16 通道", 16)
         self.grid_size_combo.addItem("32 通道", 32)
@@ -352,6 +355,7 @@ class MainWindow(QMainWindow):
         self.spike_panel.channelDoubleClicked.connect(self._open_channel_detail)
         # 「网格通道」下拉框放入「逐通道 Spike 视图」标题栏
         grid_label = QLabel("网格通道：")
+        self.spike_panel.setToolTip("灰白为原始波形，彩色为分组。双击波形看详情")
         self.spike_panel.add_header_widgets(grid_label, self.grid_size_combo)
 
         self.row_view_page = QSplitter(Qt.Orientation.Horizontal)
@@ -372,6 +376,29 @@ class MainWindow(QMainWindow):
         self.right_tabs.addTab(self.row_view_page, "逐通道行视图")
         self.right_tabs.addTab(self.snaps_panel, "TDT Snaps")
         self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
+        actions = QWidget()
+        buttons = QHBoxLayout(actions)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        prep = QPushButton("预处理")
+        menu = QMenu(prep)
+        for label, key in (
+            ("屏蔽坏道", "mask_bad_channels"),
+            ("50 Hz 奇次谐波陷波", "harmonic_notch"),
+            ("好道中位数参考", "car"),
+        ):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(True)
+            action.toggled.connect(
+                lambda checked, k=key: self._worker.set_preprocessing(**{k: checked})
+            )
+        prep.setMenu(menu)
+        self.export_btn = QPushButton("导出")
+        self.export_btn.setToolTip("导出整个会话，含清除前的分段。保存前可查看各段范围。")
+        self.export_btn.clicked.connect(self._on_export_clicked)
+        buttons.addWidget(prep)
+        buttons.addWidget(self.export_btn)
+        self.right_tabs.setCornerWidget(actions)
         root_layout.addWidget(self.right_tabs, stretch=1)
 
         # 3. 底部状态栏
@@ -533,7 +560,6 @@ class MainWindow(QMainWindow):
         self._listen_mode = False
         self._listen_timer.stop()
         self._worker.disconnect()
-        self._worker.auto_threshold_values.clear()
         self._refresh_auto_threshold_label()
         self._connection_error = self._worker.disconnect_notice
         message = self._connection_error or "已断开数据源连接"
@@ -674,7 +700,6 @@ class MainWindow(QMainWindow):
         self.acquire_btn.setEnabled(True)
         self._listen_mode = False
         self._listen_timer.stop()
-        self._worker.auto_threshold_values.clear()
         self._refresh_auto_threshold_label()
         self._connection_error = message
         self.heatmap_panel.set_filter_hint(message or "已断开数据源连接", is_error=not ok)
@@ -881,17 +906,13 @@ class MainWindow(QMainWindow):
         self.threshold_spin.blockSignals(False)
 
     def _on_auto_threshold_toggled(self, checked: bool) -> None:
-        self._worker.set_auto_threshold(bool(checked))
+        self._worker.set_auto_threshold(bool(checked), self.multiplier_combo.currentData())
+        self.multiplier_combo.setEnabled(checked)
         self.threshold_spin.setEnabled(not checked)
-        if checked:
-            self.auto_threshold_label.setText("自动阈值：校准后按 3.5σ 计算")
-            self._refresh_auto_threshold_label()
-        else:
-            self._set_threshold_display(self._manual_threshold_uv)
-            self.auto_threshold_label.setText("")
+        self._refresh_auto_threshold_label()
 
     def _refresh_auto_threshold_label(self) -> None:
-        base_tip = "按每个通道的噪声（MAD，3.5σ）自动设置检波阈值；关闭后使用上方手动阈值"
+        base_tip = "用每道连续一秒的中位绝对偏差估计噪声，关闭后使用手动阈值"
         if not self.auto_threshold_check.isChecked():
             self._set_threshold_display(self._manual_threshold_uv)
             self.auto_threshold_label.setText("")
@@ -899,18 +920,20 @@ class MainWindow(QMainWindow):
             return
         values = self._worker.auto_threshold_values
         if not values:
-            self.auto_threshold_label.setText("自动阈值：校准后按 3.5σ 计算")
-            self.auto_threshold_check.setToolTip(base_tip)
+            self.auto_threshold_label.setText(
+                f"滚动 {self.multiplier_combo.currentData()}σ · 等待电压"
+            )
+            self.auto_threshold_check.setToolTip(f"{self.auto_threshold_label.text()}\n{base_tip}")
             return
         vals = sorted(values.values())
         lo, hi = vals[0], vals[-1]
         n = len(vals)
         median = vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
         self._set_threshold_display(median)
-        self.auto_threshold_label.setText(f"自动阈值：{lo:.0f} ~ {hi:.0f} µV（3.5σ）")
-        self.auto_threshold_check.setToolTip(
-            f"自动阈值：{lo:.0f} ~ {hi:.0f} µV（逐通道 MAD × 3.5σ）；关闭后使用上方手动阈值"
+        self.auto_threshold_label.setText(
+            f"滚动 {self.multiplier_combo.currentData()}σ · {lo:.0f} ~ {hi:.0f} µV"
         )
+        self.auto_threshold_check.setToolTip(f"{self.auto_threshold_label.text()}\n{base_tip}")
 
     def _on_right_tab_changed(self, _index: int) -> None:
         if self.right_tabs.currentWidget() is self.snaps_panel:
@@ -971,7 +994,10 @@ class MainWindow(QMainWindow):
             self.heatmap_panel.set_grid_size(target_size)
 
         rates = self._state.get_firing_rates()
-        top_channels = select_top_active_channels(rates, top_n=target_size)
+        excluded = self._state.excluded_channels()
+        top_channels = [
+            ch for ch in select_top_active_channels(rates, top_n=len(rates)) if ch not in excluded
+        ][:target_size]
         if not top_channels:
             self.heatmap_panel.set_filter_hint("当前暂无可用通道数据", is_error=True)
             return
@@ -984,8 +1010,11 @@ class MainWindow(QMainWindow):
     def _on_sorted_only_requested(self) -> None:
         templates_map = self._state.get_templates_map()
         observed_map = self._state.get_observed_units_map()
+        excluded = self._state.excluded_channels()
         sorted_channels = select_sorted_channels(
-            templates_map, observed_map, max_count=self._grid_size
+            {k: v for k, v in templates_map.items() if k not in excluded},
+            {k: v for k, v in observed_map.items() if k not in excluded},
+            max_count=self._grid_size,
         )
         if not sorted_channels:
             self.heatmap_panel.set_filter_hint(
@@ -1068,6 +1097,22 @@ class MainWindow(QMainWindow):
         self.max_clusters_spin.setEnabled(not status.calibrating)
         self.auto_threshold_check.setEnabled(not status.calibrating)
 
+    def _refresh_rate_summary(self) -> None:
+        s = self._state.active_summary()
+        columns = []
+        for title, scope in (("全部道", "all"), ("仅好道", "good")):
+            rate = s[f"{scope}_rate_hz"]
+            label = "—" if rate is None else f"{rate:.2f} Hz"
+            n = s[f"{scope}_candidates"]
+            seconds = s[f"{scope}_channel_seconds"]
+            columns.append(
+                f"<td width='50%'><b>{title} {label}</b><br>{n} 峰<br>÷ {seconds:.2f} 通道秒</td>"
+            )
+        self.heatmap_panel.rate_summary.setText(
+            f"本地检出 · 阻抗已查 {s['checked']} 道，开短路 {s['bad']} 道"
+            f"<table width='100%'><tr>{''.join(columns)}</tr></table>"
+        )
+
     def _on_ui_tick(self) -> None:
         now = time.perf_counter()
         if self._last_tick_t is not None:
@@ -1088,8 +1133,11 @@ class MainWindow(QMainWindow):
         current_tab = self.right_tabs.currentWidget()
         if current_tab is self.row_view_page:
             if now - self._last_heatmap_t >= 0.10:
-                self.heatmap_panel.update_heatmap(rates, active, unit_counts)
+                self.heatmap_panel.update_heatmap(
+                    rates, active, unit_counts, self._state.excluded_channels()
+                )
                 self._last_heatmap_t = now
+                self._refresh_rate_summary()
             self.spike_panel.refresh_from_state(self._state, rates, paced=True)
         elif current_tab is self.snaps_panel:
             self.snaps_panel.refresh_from_state(self._state, rates)
@@ -1128,8 +1176,7 @@ class MainWindow(QMainWindow):
             and self.auto_threshold_check.isChecked()
             and self._worker.auto_threshold_values
         ):
-            if "~" not in self.auto_threshold_label.text():
-                self._refresh_auto_threshold_label()
+            self._refresh_auto_threshold_label()
         if not requires_calibration:
             self.calib_status_label.setText("校准状态: 在线学习（无需校准）")
         else:

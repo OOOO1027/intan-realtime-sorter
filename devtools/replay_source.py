@@ -6,6 +6,7 @@ import struct
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -210,6 +211,13 @@ def _map_samples(path: Path, dtype: str) -> np.ndarray:
     return np.memmap(path, mode="r", dtype=dtype)
 
 
+@dataclass(slots=True)
+class _ReplayBlock(WaveformBlock):
+    """Retain ADC clipping positions that disappear in the replay bandpass."""
+
+    raw_rails: np.ndarray | None
+
+
 class RHDReplaySource(_ClockedSource):
     """Stream traditional or directory recordings through read-only memory maps."""
 
@@ -260,17 +268,22 @@ class RHDReplaySource(_ClockedSource):
             self._time = _map_samples(clock, "<i4") if clock.exists() else None
             if self._time is not None and len(self._time) != self._length:
                 raise ValueError("Inconsistent clock length")
-        self._sos = (
-            signal.butter(4, [300, 3000], fs=self._fs, btype="bandpass", output="sos")
-            if self.bandpass
-            else None
-        )
+        # 单向线性相位带通。匹配离线通带的幅频曲线，避免大负峰后相移产生第二个谷。
+        self._delay = round(0.005 * self._fs) if self.bandpass else 0
+        if self.bandpass:
+            band = signal.butter(4, [300, 3000], fs=self._fs, btype="bandpass", output="sos")
+            f, h = signal.sosfreqz(band, worN=np.linspace(0, self._fs / 2, 4097), fs=self._fs)
+            size = 2 * self._delay + 1
+            kernel = signal.firwin2(size, f, abs(h) ** 2, fs=self._fs, window="hann")
+            window = np.hanning(size)
+            self._kernel = kernel - kernel.sum() * window / window.sum()
         self._meta = AcquisitionMetadata(
             self._fs,
             c,
             [ChannelConfig(i, name, name[0]) for i, name in enumerate(names)],
             "RHD replay",
         )
+        self.analyze_all = c <= 64
         self._active = np.arange(c, dtype=np.int32)
         self._connected = True
         self.seek_seconds(0)
@@ -333,13 +346,11 @@ class RHDReplaySource(_ClockedSource):
             duration_s=self._length / self._fs,
             loop=self.loop,
             bandpass=self.bandpass,
+            bandpass_delay_samples=self._delay,
             total_samples=self._length,
         )
 
-    def _read_block(self) -> WaveformBlock | None:
-        if self._pos == self._length:
-            return None
-        i = self._pos
+    def _packet(self, i: int) -> tuple[int, np.ndarray]:
         block, col = divmod(i, self._size)
         end = min(self._length, i + self._size - col)
         if self._traditional:
@@ -350,9 +361,6 @@ class RHDReplaySource(_ClockedSource):
         if gaps.size:
             end = i + int(gaps[0]) + 1
         start = int(ticks[0])
-        if self._expected != start:
-            self._zi = None
-        self._expected = start + end - i
         ids = self._active
         if self._traditional:
             x = self._amp[block, ids, col : col + end - i].astype(np.float32) - 32768
@@ -362,5 +370,39 @@ class RHDReplaySource(_ClockedSource):
             )
         else:
             x = self._amp[ids, i:end].astype(np.float32)
+        return start, x * 0.195
+
+    def _read_block(self) -> WaveformBlock | None:
+        if self._pos == self._length:
+            return None
+        start, uv = self._packet(self._pos)
+        n = uv.shape[1]
+        end = self._pos + n
+        rails = np.abs(uv) >= 6000
+        if self._delay and len(uv):
+            # 等够固定延迟的输入才交回原时间戳。缺口、换道、文件首尾只用本段边值。
+            if self._zi is None or self._expected != start:
+                self._zi = np.repeat(uv[:, :1], self._delay, axis=1)
+            parts = [self._zi, uv]
+            cursor = end
+            while cursor < min(end + self._delay, self._length):
+                tick, tail = self._packet(cursor)
+                if tick != start + cursor - self._pos:
+                    break
+                tail = tail[:, : end + self._delay - cursor]
+                parts.append(tail)
+                cursor += tail.shape[1]
+            if cursor < end + self._delay:
+                parts.append(np.repeat(parts[-1][:, -1:], end + self._delay - cursor, axis=1))
+            x = np.hstack(parts)
+            self._zi = x[:, n : n + self._delay].copy()
+            uv = signal.fftconvolve(x, self._kernel[None, :], mode="valid", axes=1)
+        self._expected = start + n
         self._pos = end
-        return WaveformBlock(start, self._fs, ids.copy(), self._filter(x * 0.195))
+        return _ReplayBlock(
+            start,
+            self._fs,
+            self._active.copy(),
+            uv.astype(np.float32, copy=False),
+            rails if rails.any() else None,
+        )

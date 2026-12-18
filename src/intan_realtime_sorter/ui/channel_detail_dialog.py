@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..sorting import compute_isi_violation_rate
 from .state import UIStateStore
 from .theme import (
     ACCENT_PRIMARY,
@@ -74,7 +73,7 @@ class ChannelDetailDialog(QDialog):
         top_bar.addWidget(close_btn)
         root.addLayout(top_bar)
 
-        self.isi_stats_label = QLabel("校准期违规率：— | 实时违规率（< 1.5 ms）：0.00%")
+        self.isi_stats_label = QLabel("校准期违规率：— | 实时违规率（< 2 ms）：0.00%")
         self.isi_stats_label.setObjectName("MutedLabel")
         root.addWidget(self.isi_stats_label)
 
@@ -107,7 +106,7 @@ class ChannelDetailDialog(QDialog):
 
         self.isi_plot = pg.PlotWidget()
         self.isi_plot.setBackground(BG_PLOT)
-        self.isi_plot.setTitle("实时脉冲间隔 (ISI) 与 1.5 ms 不应期直方图", size="11pt")
+        self.isi_plot.setTitle("实时脉冲间隔 (ISI) 与 2 ms 不应期直方图", size="11pt")
         self.isi_plot.setLabel("bottom", "脉冲间隔 ISI (ms)")
         self.isi_plot.setLabel("left", "计数")
         self.isi_plot.setXRange(0.0, 50.0, padding=0.02)
@@ -116,7 +115,7 @@ class ChannelDetailDialog(QDialog):
         self.isi_plot.getAxis("left").setPen(pg.mkPen(PLOT_FG))
 
         self.refractory_region = pg.LinearRegionItem(
-            values=(0.0, 1.5),
+            values=(0.0, 2.0),
             movable=False,
             brush=pg.mkBrush(239, 68, 68, 45),
             pen=pg.mkPen(239, 68, 68, 120),
@@ -160,13 +159,6 @@ class ChannelDetailDialog(QDialog):
         snap = self._state.get_channel_detail_snapshot(self._channel_index)
         self.setWindowTitle(f"通道详情分析 — {snap.channel_name} (Ch {snap.channel_index})")
 
-        calib_parts: list[str] = []
-        for tpl in snap.templates:
-            viol = tpl.extra.get("isi_violation_rate")
-            if isinstance(viol, (int, float)):
-                calib_parts.append(f"U{tpl.unit_id}: {viol * 100:.2f}%")
-        calib_text = "、".join(calib_parts) if calib_parts else "—"
-
         sorted_units = sorted(
             set(snap.timestamps_by_unit.keys()) | {t.unit_id for t in snap.templates}
         )
@@ -204,30 +196,28 @@ class ChannelDetailDialog(QDialog):
         self.no_feature_text.setVisible(len(spots) == 0 and len(center_spots) == 0)
 
         # 2. 更新实时 ISI 直方图与违规率
-        if self._selected_unit_id is not None:
-            ts_arr = snap.timestamps_by_unit.get(
-                self._selected_unit_id, np.empty(0, dtype=np.int64)
-            )
-            bar_color = get_unit_color_rgba(self._selected_unit_id, 220)
-        else:
-            unit_arrays = [
-                arr for uid, arr in snap.timestamps_by_unit.items() if uid > 0 and arr.size > 0
-            ]
-            if not unit_arrays:
-                unit_arrays = [arr for arr in snap.timestamps_by_unit.values() if arr.size > 0]
-            ts_arr = np.concatenate(unit_arrays) if unit_arrays else np.empty(0, dtype=np.int64)
-            bar_color = (56, 189, 248, 220)
-
-        live_viol = compute_isi_violation_rate(
-            ts_arr, sample_rate_hz=snap.sample_rate_hz, refractory_ms=1.5
+        # 先在每组、每个连续区间求相邻差，再合并间隔；U0 不属于任意单元。
+        selected = self._selected_unit_id
+        parts = []
+        for uid, ts in snap.timestamps_by_unit.items():
+            if (selected is None and uid == 0) or (selected is not None and uid != selected):
+                continue
+            ts = np.sort(ts)
+            for start, end in snap.spans:
+                left, right = np.searchsorted(ts, [start, end])
+                parts.append(np.diff(ts[left:right]))
+        intervals = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+        bar_color = (
+            get_unit_color_rgba(selected, 220) if selected is not None else (56, 189, 248, 220)
         )
+        live_viol = float(np.mean(intervals * 500 < snap.sample_rate_hz)) if intervals.size else 0.0
+        fraction = f"{live_viol:.2%}" if intervals.size else "—"
         self.isi_stats_label.setText(
-            f"校准期违规率：{calib_text} | 实时违规率（< 1.5 ms）：{live_viol * 100:.2f}%"
+            f"实时违规率（< 2 ms）：{fraction}  ·  当前显示范围内 {len(intervals)} 对间隔"
         )
 
-        if ts_arr.size >= 2:
-            sorted_ts = np.sort(ts_arr)
-            isis_ms = np.diff(sorted_ts) * (1000.0 / snap.sample_rate_hz)
+        if intervals.size:
+            isis_ms = intervals * (1000.0 / snap.sample_rate_hz)
             isis_ms = isis_ms[(isis_ms >= 0.0) & (isis_ms <= 50.0)]
             counts, _ = np.histogram(isis_ms, bins=np.linspace(0.0, 50.0, 51))
             max_h = max(5, int(np.max(counts)))

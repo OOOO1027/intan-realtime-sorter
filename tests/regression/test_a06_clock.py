@@ -63,13 +63,13 @@ def test_rewind_does_not_overlay_previous_waveform_or_rate() -> None:
     try:
         worker.connect(source)
         worker.start_acquisition()
-        assert _wait_until(lambda: state.get_firing_rates()[0] > 0, timeout=1)
+        assert _wait_until(lambda: state.get_arrival_rates()[0] > 0, timeout=1)
         source.blocks = [_block(0)]
         assert hasattr(state, "statistics_copy"), "no retained clock history"
         assert _wait_until(lambda: len(state.statistics_copy().epochs) == 2, timeout=1)
         worker.stop_acquisition()
         assert state.get_channel_trace_snapshot(0).samples_uv.size == 128
-        assert state.get_firing_rates()[0] == 0
+        assert state.get_arrival_rates()[0] == 0
         first, second = state.statistics_copy().epochs
         assert [s.source for s in first.events] == ["local", "rhx"]
         assert [s.source for s in second.events] == ["local"]
@@ -99,7 +99,8 @@ def test_packet_clocks_route_same_ticks_and_quarantine_late_events() -> None:
             [s.unit_or_spike_id for s in e.events if s.source == "rhx"] for e in report.epochs
         ] == [[4], [7]]
         assert [p.spike_id for p in report.pending] == [2, 6]
-        assert state.get_firing_rates()[0] == 0.5
+        assert state.get_arrival_rates()[0] == 0.5
+        assert state.get_firing_rates()[0] == 30000 / 128
     finally:
         worker.disconnect()
 
@@ -149,7 +150,8 @@ def test_late_event_in_first_poll_of_new_clock_reaches_open_epoch() -> None:
             for epoch in report.epochs
         ] == [[4], [7]]
         assert [p.spike_id for p in report.pending] == [2]
-        assert state.get_firing_rates()[0] == 0.5
+        assert state.get_arrival_rates()[0] == 0.5
+        assert state.get_firing_rates()[0] == 30000 / 128
         worker._ingest([], [(0, SpikeEvent(50, 0, 5))], source, False)
         after = state.statistics_copy()
         assert after.epochs[0] == report.epochs[0]

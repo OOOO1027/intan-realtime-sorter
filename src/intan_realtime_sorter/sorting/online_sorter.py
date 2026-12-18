@@ -275,6 +275,7 @@ class _StreamingBlockDetector:
 
         self._tail_len = self.pre_samples + self.post_samples + self.peak_search_window + 1
         self._tail: np.ndarray | None = None
+        self._tail_thresholds: np.ndarray | None = None
         self._tail_ts_start: int = 0
         self._tail_end_ts: int = 0
         self._next_cross_ts: int = 0
@@ -291,6 +292,7 @@ class _StreamingBlockDetector:
 
     def reset(self) -> None:
         self._tail = None
+        self._tail_thresholds = None
         self._tail_ts_start = 0
         self._tail_end_ts = 0
         self._next_cross_ts = 0
@@ -425,8 +427,13 @@ class _StreamingBlockDetector:
         # 搜索窗不长于峰后窗。先找真实谷底，仅把峰后样点仍不足的越线留到下块。
         next_cross = safe_cross_end
         snippets: list[SpikeSnippet] = []
+        # 尾部未凑齐峰后窗的样点沿用它们当时的阈值，不追溯应用下一秒的噪声估计。
+        current = _build_threshold_array(block.channel_indices, thresholds_uv)
+        limits = np.broadcast_to(current, (num_channels, data_len))
+        if is_contiguous and self._tail_thresholds is not None:
+            limits = np.hstack((self._tail_thresholds, limits[:, -block_len:]))
         if safe_cross_end > min_cross_idx and comb_len >= self.pre_samples + self.post_samples:
-            thr_arr = _build_threshold_array(block.channel_indices, thresholds_uv)
+            thr_arr = limits[:, min_cross_idx:safe_cross_end]
             crossings = (combined[:, min_cross_idx:safe_cross_end] <= thr_arr) & (
                 combined[:, min_cross_idx - 1 : safe_cross_end - 1] > thr_arr
             )
@@ -472,6 +479,7 @@ class _StreamingBlockDetector:
 
         keep_len = min(data_len, self._tail_len)
         self._tail = combined[:, data_len - keep_len : data_len].copy()
+        self._tail_thresholds = limits[:, -keep_len:].copy()
         self._tail_ts_start = combined_ts_start + (data_len - keep_len)
         self._tail_end_ts = combined_ts_start + data_len
         self._next_cross_ts = combined_ts_start + next_cross

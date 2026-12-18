@@ -64,6 +64,7 @@ class _ChannelBlockCanvas(QWidget):
         self._lut = build_heatmap_lut()
         self._hover = -1
         self._max_rate = 10.0
+        self.excluded: set[int] = set()
 
     def configure_grid(self, num_channels: int, cols: int, rows: int) -> None:
         self._num_channels = max(1, int(num_channels))
@@ -138,10 +139,10 @@ class _ChannelBlockCanvas(QWidget):
                 )
 
             units = self._unit_counts.get(ch, 0)
-            if units > 0 and draw_badges:
+            if (units > 0 or ch in self.excluded) and draw_badges:
                 painter.setFont(badge_font)
                 painter.setPen(QColor("#1A1A1A") if brightness > 140 else QColor("#FFFFFF"))
-                badge = f"U{units}"
+                badge = "×" if ch in self.excluded else f"U{units}"
                 bw = painter.fontMetrics().horizontalAdvance(badge)
                 painter.drawText(
                     int(rect.right() - bw - 3),
@@ -227,6 +228,15 @@ class HeatmapOverviewPanel(QFrame):
         self._hover_label.setObjectName("MutedLabel")
         self._hover_label.setWordWrap(True)
         layout.addWidget(self._hover_label)
+
+        self.rate_summary = QLabel()
+        self.rate_summary.setWordWrap(True)
+        self.rate_summary.setToolTip(
+            "全部道包含解除屏蔽后的坏道候选。仅好道只计阻抗正常且无持续波形异常的通道。"
+            "每列用本地检出峰数除以该列有效通道秒。× 表示不参加活跃榜。"
+        )
+        self.rate_summary.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px;")
+        layout.addWidget(self.rate_summary)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(6)
@@ -320,7 +330,9 @@ class HeatmapOverviewPanel(QFrame):
         rates_hz: np.ndarray,
         active_channels: Sequence[int],
         unit_counts: Mapping[int, int] | None = None,
+        excluded: set[int] | None = None,
     ) -> None:
+        self._canvas.excluded = excluded or set()
         self._last_rates = rates_hz
         self._active_channels = [int(ch) for ch in active_channels]
         if unit_counts is not None:
@@ -364,6 +376,9 @@ class HeatmapOverviewPanel(QFrame):
             if 0 <= channel < len(self._channels)
             else f"Ch-{channel:03d}"
         )
+        if channel in self._canvas.excluded:
+            self._hover_label.setText(f"{name} (Ch {channel}) · × 不参加活跃榜")
+            return
         rate = float(self._last_rates[channel]) if 0 <= channel < self._last_rates.size else 0.0
         units = self._last_unit_counts.get(channel, 0)
         self._hover_label.setText(

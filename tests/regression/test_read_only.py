@@ -18,6 +18,7 @@ def test_default_session_only_sends_get_including_reconnect() -> None:
             channels_per_port=(64,),
             pre_enable=((0, "high"), (5, "high"), (54, "high"), (1, "spike")),
             thresholds={5: -70},
+            alternating_counts=40,
         ) as (server, _):
             handle = server._handle_command
 
@@ -36,6 +37,7 @@ def test_default_session_only_sends_get_including_reconnect() -> None:
                 worker.set_global_threshold(-41.6)
                 worker.set_auto_threshold(True)
                 assert _wait_until(lambda: bool(worker.auto_threshold_values), timeout=4)
+                assert worker.auto_threshold_values[5] == pytest.approx(-4.5 * 3.9 / 0.6745)
                 worker.set_auto_threshold(False)
                 worker.stop_acquisition()
                 worker.start_acquisition()

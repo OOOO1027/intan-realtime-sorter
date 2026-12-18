@@ -36,7 +36,8 @@ def test_other_channels_do_not_shorten_noise_window(before: list[int], after: li
     (unit,) = epoch.units
     assert unit.pos_neg_symmetry_ratio == 1
     assert unit.noise_sigma_uv == pytest.approx(6 / 0.67448975)
-    assert unit.grade_code == "NOISE"
+    assert unit.n_spikes == 1 and unit.epoch_symmetry_ratio == 0.5
+    assert unit.grade_code == "INSUFFICIENT"
 
 
 def test_departed_channel_keeps_last_measurement_in_sealed_export(tmp_path: Path) -> None:
@@ -45,7 +46,7 @@ def test_departed_channel_keeps_last_measurement_in_sealed_export(tmp_path: Path
     _record(state, 0, [0], 60000)
     _record(state, 60000, [0], 128)
     before = state.statistics_copy().epochs[0].units[0]
-    assert before.grade_code == "NOISE" and before.pos_neg_symmetry_ratio == 1
+    assert before.grade_code == "INSUFFICIENT" and before.pos_neg_symmetry_ratio == 1
     _record(state, 60128, [1], 60000)
     _record(state, 120128, [1], 128)
     state.new_epoch("stop")
@@ -54,7 +55,7 @@ def test_departed_channel_keeps_last_measurement_in_sealed_export(tmp_path: Path
     path = export_session_bundle(tmp_path, report)
     with (path / "units.csv").open(encoding="utf-8-sig") as f:
         (row,) = csv.DictReader(f)
-    assert row["channel_index"] == "0" and row["grade_code"] == "NOISE"
+    assert row["channel_index"] == "0" and row["grade_code"] == "INSUFFICIENT"
     assert float(row["pos_neg_symmetry_ratio"]) == 1
     assert float(row["noise_sigma_uv"]) == before.noise_sigma_uv
     assert report.epochs[0].units == (before,)
@@ -70,4 +71,4 @@ def test_reselected_channel_does_not_bridge_missing_voltage() -> None:
     assert dict(epoch.coverage)[0] == ((0, 60000), (60128, 60256))
     assert epoch.units[0].noise_sigma_uv == pytest.approx(2 / 0.67448975)
     assert epoch.units[0].pos_neg_symmetry_ratio is None
-    assert epoch.units[0].grade_code == "PENDING"
+    assert epoch.units[0].grade_code == "INSUFFICIENT"

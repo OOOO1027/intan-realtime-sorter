@@ -1,0 +1,260 @@
+"""Causal preprocessing in microvolts. Channel masks are True for exclusions."""
+
+from __future__ import annotations
+
+from copy import copy
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import signal
+
+from ..core.types import WaveformBlock
+
+
+def classify_channel_impedance(mag_ohm: float, phase_deg: float) -> str:
+    """Classify a 1 kHz measurement using both magnitude and phase."""
+    if not np.isfinite(mag_ohm) or not np.isfinite(phase_deg) or mag_ohm <= 0:
+        return "untested"
+    if mag_ohm > 1.5e6 and phase_deg < -60:
+        return "open"
+    if mag_ohm < 10000 and abs(phase_deg) < 20:
+        return "short"
+    return "normal"
+
+
+def _saturation(block: WaveformBlock, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+    rails = np.abs(block.samples_uv[:, start:end]) >= 6000
+    raw_rails = getattr(block, "raw_rails", None)
+    if raw_rails is not None:
+        rails |= raw_rails[:, start:end]
+    counts = np.count_nonzero(rails, axis=1)
+    return counts, counts > 0.01 * (end - start)
+
+
+class CommonAverageReference:
+    @staticmethod
+    def process(data_uv: np.ndarray, bad_mask: np.ndarray) -> np.ndarray:
+        """Subtract the good-channel median when at least three rows are available."""
+        good = data_uv[~bad_mask]
+        return np.asarray(data_uv - (np.median(good, axis=0) if len(good) >= 3 else 0), np.float32)
+
+
+class HarmonicNotchFilter:
+    def __init__(self, sample_rate: float) -> None:
+        self.fs = sample_rate
+        self.harmonics = []
+        self._zi = None
+        self._channels = None
+        self._sos = None
+
+    def detect(self, data_uv: np.ndarray) -> list[float]:
+        """Find narrow odd peaks above neighboring and half-grid power."""
+        if data_uv.shape[-1] < round(self.fs):
+            return []
+        f, p = signal.welch(data_uv, fs=self.fs, nperseg=round(self.fs))
+        p = np.median(np.atleast_2d(p), axis=0)
+        hits = []
+        tested = half_hot = 0
+        for center in range(50, min(3000, int(self.fs / 2) - 30), 100):
+            distance = abs(f - center)
+            peaks = np.flatnonzero(distance <= 4.0)
+            sideband = (distance >= 6.0) & (distance <= 20.0)
+            midway = (distance >= 21.0) & (distance <= 29.0)
+            if not (peaks.size and sideband.any() and midway.any()):
+                continue
+            peak = peaks[p[peaks].argmax()]
+            side = np.median(p[sideband])
+            half = p[midway].max()
+            tested += 1
+            half_hot += int(half > max(12 * side, 1e-12))
+            if p[peak] > max(12 * side, 3 * half, 1e-12):
+                hits.append((p[peak] / max(side, 1e-12), float(f[peak])))
+        # 宽带脉冲在两个谐波中间也有大量谱线，不能给每条都下陷波。
+        if tested and half_hot * 2 >= tested:
+            return []
+        return sorted(hz for _, hz in sorted(hits, reverse=True)[:20])
+
+    def set_harmonics(self, frequencies: list[float]) -> None:
+        """Rebuild SOS state only when the measured line list changes."""
+        if self.harmonics == frequencies:
+            return
+        # 只给新增谱线置零，保留上一个输入块已经建立的滤波状态。
+        if self._zi is not None:
+            states = dict(zip(self.harmonics, self._zi))
+            self._zi = np.zeros((len(frequencies), *self._zi.shape[1:]))
+            for i, hz in enumerate(frequencies):
+                if hz in states:
+                    self._zi[i] = states[hz]
+        self.harmonics = list(frequencies)
+        self._sos = (
+            np.vstack([signal.tf2sos(*signal.iirnotch(f, f / 4, self.fs)) for f in frequencies])
+            if frequencies
+            else None
+        )
+
+    def process(self, data_uv: np.ndarray, channel_indices: np.ndarray | None = None) -> np.ndarray:
+        """Advance independent causal states across adjacent blocks."""
+        channels = (
+            tuple(channel_indices) if channel_indices is not None else tuple(range(len(data_uv)))
+        )
+        if channels != self._channels:
+            self._channels = channels
+            self._zi = None
+        if self._sos is None:
+            return data_uv.astype(np.float32, copy=False)
+        if self._zi is None:
+            self._zi = np.zeros((len(self._sos), len(data_uv), 2))
+        out, self._zi = signal.sosfilt(self._sos, data_uv, zi=self._zi)
+        return out.astype(np.float32)
+
+
+@dataclass(frozen=True)
+class ProcessedBlock:
+    """One interval with a constant reference set and channel validity."""
+
+    block: WaveformBlock
+    masked: frozenset[int]
+    saturated: dict[int, int]
+    abnormal: frozenset[int]
+    persistent_faults: frozenset[int]
+    reference: tuple[int, ...]
+    harmonics: tuple[float, ...]
+    updates: dict[int, float]
+
+
+class OnlinePreprocessor:
+    """Learn the next second's filter and MAD from consecutive past samples only."""
+
+    def __init__(
+        self,
+        sample_rate: float,
+        classes: dict[int, str],
+        *,
+        harmonic_notch: bool = True,
+        car: bool = True,
+        mask_bad_channels: bool = True,
+    ) -> None:
+        self.fs = sample_rate
+        self.classes = classes
+        self.harmonic_notch = harmonic_notch
+        self.car = car
+        self.mask_bad_channels = mask_bad_channels
+        self.window = max(1, round(sample_rate))
+        self._ids: tuple[int, ...] = ()
+        self._next: int | None = None
+        self.notch = HarmonicNotchFilter(sample_rate)
+        self._used = 0
+        self._parts: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def _reset(self, ids: tuple[int, ...]) -> None:
+        self._ids = ids
+        self._classes = np.array([self.classes.get(i, "untested") for i in ids])
+        self._bad = np.isin(self._classes, ("short", "open"))
+        self._abnormal = np.zeros(len(ids), bool)
+        self._artifact = np.zeros(len(ids), bool)
+        self.notch = HarmonicNotchFilter(self.fs)
+        self._used = 0
+        self._parts = []
+
+    def preview(self, block: WaveformBlock) -> WaveformBlock | None:
+        """Filter a borrowed tail without committing any sample twice."""
+        if self._next != block.timestamp_start or self._ids != tuple(
+            block.channel_indices.tolist()
+        ):
+            return None
+        n = block.samples_uv.shape[1]
+        if n <= self.window - self._used:
+            return self._part(block, 0, n, preview=True).block
+        # 跨越换谱时刻时在副本上推进，借用真实的下一段，主处理器的状态保持不变。
+        trial = copy(self)
+        trial._parts = self._parts.copy()
+        trial._artifact = self._artifact.copy()
+        trial._abnormal = self._abnormal.copy()
+        trial.notch = copy(self.notch)
+        x = np.hstack([part.block.samples_uv for part in trial.process(block)])
+        return WaveformBlock(block.timestamp_start, self.fs, block.channel_indices, x)
+
+    def process(self, block: WaveformBlock) -> list[ProcessedBlock]:
+        """Return each validity interval separately, including splits inside a packet."""
+        ids = tuple(block.channel_indices.tolist())
+        if self._ids != ids or self._next != block.timestamp_start:
+            self._reset(ids)
+        out = []
+        start = 0
+        while start < block.samples_uv.shape[1]:
+            end = min(block.samples_uv.shape[1], start + self.window - self._used)
+            out.append(self._part(block, start, end))
+            start = end
+        self._next = block.timestamp_start + start
+        return out
+
+    def _part(
+        self,
+        block: WaveformBlock,
+        start: int,
+        end: int,
+        preview: bool = False,
+    ) -> ProcessedBlock:
+        x, channels = block.samples_uv[:, start:end], block.channel_indices
+        counts, saturated = _saturation(block, start, end)
+        invalid = saturated | ((self._bad | self._abnormal) & self.mask_bad_channels)
+        excluded = self._bad | self._abnormal | saturated
+        reference = (self._classes == "normal") & ~excluded
+        ref_ids = ()
+        # scipy.sosfilt 返回新的末态。预读使用独立对象，不改下一块的起点。
+        notch = copy(self.notch) if preview else self.notch
+        harmonics = tuple(notch.harmonics)
+        clean = notch.process(
+            np.where(saturated[:, None], 0, x) if saturated.any() else x, channels
+        )
+        if self.car and reference.sum() >= 3:
+            ref_ids = tuple(sorted(channels[reference].tolist()))
+            clean = CommonAverageReference.process(clean, ~reference)
+        faults = self._abnormal.copy()
+        updates = {}
+        if not preview:
+            magnitude = np.abs(x)
+            self._artifact |= (np.max(magnitude, axis=1) >= 500) | saturated
+            # 多道同步大脉冲即使被中位数参考抵消，也不用于重估噪声。
+            if len(x) >= 8:
+                hits = np.count_nonzero((magnitude >= 100) & ~excluded[:, None], axis=0)
+                if np.any(hits >= max(6, 0.5 * np.count_nonzero(~excluded))):
+                    self._artifact[:] = True
+            self._parts.append((x, clean))
+            self._used += end - start
+            if self._used == self.window:
+                updates = self._measure(channels)
+                faults |= self._abnormal
+        if invalid.any():
+            clean = clean.copy()
+            clean[invalid] = 0
+        return ProcessedBlock(
+            WaveformBlock(block.timestamp_start + start, self.fs, channels, clean),
+            frozenset(channels[invalid].tolist()),
+            {self._ids[i]: int(counts[i]) for i in np.flatnonzero(counts)},
+            frozenset(channels[faults | saturated].tolist()),
+            frozenset(channels[faults].tolist()),
+            ref_ids,
+            harmonics,
+            updates,
+        )
+
+    def _measure(self, channels: np.ndarray) -> dict[int, float]:
+        raw, clean = zip(*self._parts)
+        usable = ~self._artifact
+        if self.harmonic_notch:
+            probe = usable & ~self._bad & ~self._abnormal
+            if probe.any():
+                x = np.hstack(raw)[probe]
+                self.notch.set_harmonics(self.notch.detect(x))
+        y = np.hstack(clean)
+        center = np.median(y, axis=1, keepdims=True)
+        sigma = np.median(np.abs(y - center), axis=1) / 0.6745
+        # 没有有效电压或有伪迹时沿用上一条判定线，不能学成零。
+        self._abnormal[usable] = (sigma[usable] < 0.5) | (sigma[usable] > 100)
+        valid = usable & ~(self._abnormal | (self._bad & self.mask_bad_channels))
+        updates = dict(zip(channels[valid].tolist(), sigma[valid].tolist()))
+        self._used = 0
+        self._parts = []
+        self._artifact.fill(False)
+        return updates

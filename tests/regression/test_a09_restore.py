@@ -100,6 +100,7 @@ def test_threshold_refusal_is_visible_in_window(qapp) -> None:
                     apply(param, value)
 
             server._apply_set = refuse
+            win.auto_threshold_check.setChecked(False)
             win.threshold_spin.setValue(-91)
             win._on_ui_tick()
             assert "成功" not in win._toast.text()

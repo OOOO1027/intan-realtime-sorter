@@ -47,6 +47,7 @@ def test_control_cannot_split_inflight_batch(action: str) -> None:
     """A control request after peak 50 must still commit 50 and 178 together."""
     worker = AcquisitionWorker(UIStateStore(1))
     source = _ManualSource()
+    worker.set_auto_threshold(False)
     source.blocks = [_block(0), _block(128)]
     source.events = [SpikeEvent(50, 0), SpikeEvent(178, 0)]
     worker.connect(source)
@@ -162,14 +163,15 @@ def test_threshold_transfer_and_manual_reset() -> None:
         worker.set_global_threshold(-63)
         worker.set_auto_threshold(True)
         worker.start_acquisition()
-        worker._auto_threshold_start_t -= 2
-        source.blocks = [_block(128 * i) for i in range(12)]
+        # 一秒实测 MAD 为 2.698 µV，噪声为 4 µV，自动判定线为 −18 µV。
+        voltage = np.tile(np.array([-2.698, 2.698], np.float32), (1, 15000))
+        source.blocks = [WaveformBlock(0, 30000, np.array([0], np.int32), voltage)]
         assert _wait_until(lambda: bool(worker.auto_threshold_values), timeout=3)
-        assert worker.auto_threshold_values[0] == -18
+        assert worker.auto_threshold_values[0] == pytest.approx(-18)
         model = worker.switch_sorter("online_kmeans")
-        x = _block(1536)
+        x = _block(30000)
         x.samples_uv[0, 50] = -28
-        assert [s.timestamp for s in model.process_block(x)] == [1586]
+        assert [s.timestamp for s in model.process_block(x)] == [30050]
         worker.reset_data()
         assert worker.state.get_channel_threshold(0) == -63
         assert worker.auto_threshold_values == {}
@@ -181,7 +183,7 @@ def test_threshold_transfer_and_manual_reset() -> None:
 def test_new_segment_can_use_real_pretrigger_samples(action: str) -> None:
     """A trough at new sample 5 has a full waveform across an adjacent cut."""
     source = _ManualSource()
-    worker = AcquisitionWorker(UIStateStore(1), "threshold_only")
+    worker = AcquisitionWorker(UIStateStore(1), "threshold_only", global_threshold_uv=-50)
     first, second = _block(0), _block(128)
     first.samples_uv[0, 127] = 3
     second.samples_uv[0, 50] = 0
@@ -269,7 +271,7 @@ def test_reset_does_not_drain_unread_source_data() -> None:
 def test_switch_matches_continuous_troughs_across_cut(action: str) -> None:
     """Use the next real packet for a complete trough, never expose its samples twice."""
     source = _ManualSource()
-    worker = AcquisitionWorker(UIStateStore(1), "threshold_only")
+    worker = AcquisitionWorker(UIStateStore(1), "threshold_only", global_threshold_uv=-50)
     a, b = _block(0), _block(128)
     a.samples_uv[0, 105] = -100
     b.samples_uv[0, 4] = -120
