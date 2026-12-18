@@ -326,7 +326,7 @@ class AcquisitionWorker:
                 self._apply_threshold_to_source_locked(channels, preset.manual_uv)
             if not new_source:
                 for model in self._models():
-                    model.configure(self._state.sample_rate_hz, preset.manual_uv)
+                    model.configure(self._state.sample_rate_hz, preset.manual_uv, self._geometry)
                 self._sync_local_thresholds(self._local_thresholds(channels))
 
     def _publish_source(self, meta: AcquisitionMetadata, valid: list[int]) -> None:
@@ -986,7 +986,7 @@ class AcquisitionWorker:
         if self._ended or self._stop_event.is_set() or self._state.display_finished:
             if default_uv is not None:
                 for model in self._models():
-                    model.configure(self._state.sample_rate_hz, default_uv)
+                    model.configure(self._state.sample_rate_hz, default_uv, self._geometry)
             return
         self._state.new_epoch(reason)
         for model in self._models():
