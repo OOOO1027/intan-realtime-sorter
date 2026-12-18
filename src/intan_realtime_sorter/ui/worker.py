@@ -12,10 +12,13 @@ import numpy as np
 
 from ..core.types import AcquisitionMetadata, SpikeEvent, UnitTemplate, WaveformBlock
 from ..io.base import BaseDataSource
+from ..io.rhx_client import RHXClient
 from ..sorting import BaseSpikeSorter, create_sorter
 from ..sorting.catalog import algorithm_requires_calibration, describe_plugin, plugin_name_for
+from ..sorting.online_models import FitProgress
 from ..sorting.online_sorter import begin_segment, detection_context, set_lookahead
 from ..sorting.preprocessing import OnlinePreprocessor
+from .control import ControlQueue
 from .state import UIStateStore
 
 
@@ -47,6 +50,7 @@ class AcquisitionWorker:
         self._thread: threading.Thread | None = None
 
         self._source: BaseDataSource | None = None
+        self.controls: ControlQueue | None = None
         self._metadata: AcquisitionMetadata | None = None
         self.disconnect_notice = ""
         self._active_channels: list[int] = list(state.get_active_channels())
@@ -129,7 +133,7 @@ class AcquisitionWorker:
                 return
             self._state.new_epoch("preprocessing")
             self._cancel_calibration()
-            self._finish_fits()
+            self._finish_fits(cancel=True)
             for name, value in changes.items():
                 setattr(self._pre, name, value)
             self._restart_preprocessing()
@@ -243,12 +247,18 @@ class AcquisitionWorker:
                 model.reset()
                 self._configure_model(model)
 
+            if isinstance(source, RHXClient) and not source.config.read_only:
+                self.controls = ControlQueue()
             self._state.set_connection_state(connected=True, running=False)
             self._state.set_error("")
             return meta
 
     def disconnect(self) -> None:
         """Stop dispatch and disconnect without overwriting operator changes."""
+        # 命令结束后才允许断开并恢复 RHX。等待期间不能持控制锁。
+        if self.controls is not None:
+            self.controls.close()
+            self.controls = None
         # 工作线程退出前还需要控制锁，不能在持锁时等待它。
         self.stop_acquisition()
         with self._control_lock:
@@ -263,8 +273,15 @@ class AcquisitionWorker:
                     self.disconnect_notice = source.last_error or "请核对 RHX 设置"
                     self._state.set_error(self.disconnect_notice)
 
-    def _finish_fits(self) -> None:
+    def fit_progress(self) -> FitProgress | None:
+        """Report current online model work without waiting on the command socket."""
+        progress = getattr(self._sorter, "fit_progress", None)
+        return progress() if progress else None
+
+    def _finish_fits(self, *, cancel: bool = False) -> None:
         for model in self._models():
+            if cancel and hasattr(model, "cancel_fits"):
+                model.cancel_fits()
             close = getattr(model, "close", None)
             if callable(close):
                 close()
@@ -317,7 +334,7 @@ class AcquisitionWorker:
             self._calib_pool = None
         with self._control_lock:
             self._cancel_calibration()
-            self._finish_fits()
+            self._finish_fits(cancel=True)
             if hasattr(source, "poll_clocked_events"):
                 # 停止后不再派发新工作，逐项记明解码队列中剩余的已确认数据。
                 stats = self.rx_stats()
@@ -351,58 +368,90 @@ class AcquisitionWorker:
             )
             self._state.set_connection_state(connected=source.is_connected(), running=False)
 
-    def set_active_channels(self, channel_indices: Sequence[int]) -> None:
-        """动态切换高通波形流激活通道列表（支持跨 Port 离散通道）。"""
-        with self._control_lock, self._sorter_lock:
-            total = self._metadata.num_channels if self._metadata is not None else 1024
-            cleaned: list[int] = []
-            seen: set[int] = set()
-            for raw_ch in channel_indices:
-                ch = int(raw_ch)
-                if ch < 0 or ch >= total:
-                    raise ValueError(f"通道索引 {ch} 超出范围 [0, {total - 1}]")
-                if ch not in seen:
-                    seen.add(ch)
-                    cleaned.append(ch)
-            if not cleaned:
-                raise ValueError("激活通道列表不能为空")
+    def _write_thresholds(self, requested: dict[int, float]) -> dict[int, float]:
+        # 可写模式在控制线程等待返回值，不占用整批分选和界面读状态所需的锁。
+        source = self._source
+        assert isinstance(source, RHXClient)
+        for ch, value in requested.items():
+            source.set_channel_threshold(ch, value)
+        reads = source.rx_stats()["threshold_readbacks"]
+        return {
+            ch: reads[ch][2] if reads[ch][2] is not None else self._state.get_channel_threshold(ch)
+            for ch in requested
+        }
 
+    def set_active_channels(self, channel_indices: Sequence[int]) -> None:
+        """Publish only channels confirmed by the active source."""
+        total = self._metadata.num_channels if self._metadata is not None else 1024
+        cleaned = list(dict.fromkeys(int(ch) for ch in channel_indices))
+        for ch in cleaned:
+            if not 0 <= ch < total:
+                raise ValueError(f"通道索引 {ch} 超出范围 [0, {total - 1}]")
+        if not cleaned:
+            raise ValueError("激活通道列表不能为空")
+
+        confirmed = {}
+        source = self._source
+        if self.controls is not None and source is not None:
+            previous = set(self.active_channels)
+            source.set_active_waveform_channels(cleaned)
+            cleaned = list(source.active_waveform_channels)
+            confirmed = self._write_thresholds({
+                ch: self._effective_threshold(ch, self._global_threshold_uv)
+                for ch in cleaned if ch not in previous
+            })
+        with self._control_lock, self._sorter_lock:
             if self._all_waveforms:
                 self._active_channels = cleaned
                 self._state.set_active_channels(cleaned)
                 return
             previous = set(self._active_channels)
-            if self._source is not None and self._source.is_connected():
-                self._source.set_active_waveform_channels(cleaned)
-                cleaned = list(getattr(self._source, "active_waveform_channels", cleaned))
-                # 只给新增通道补下阈值；已有通道的阈值不必每次点击都重发。
+            if self.controls is None and source is not None and source.is_connected():
+                source.set_active_waveform_channels(cleaned)
+                cleaned = list(getattr(source, "active_waveform_channels", cleaned))
                 added = [ch for ch in cleaned if ch not in previous]
                 if added:
                     self._apply_threshold_to_source_locked(added, self._global_threshold_uv)
-
+            values = {
+                ch: self._effective_threshold(ch, self._global_threshold_uv) for ch in cleaned
+            }
+            if self.controls is not None:
+                for ch in previous.intersection(cleaned):
+                    values[ch] = self._state.get_channel_threshold(ch)
+                values.update(confirmed)
             self._active_channels = cleaned
             self._state.set_active_channels(cleaned)
-            self._sync_local_thresholds(cleaned)
+            self._sync_local_thresholds(values)
 
-    def _sync_local_thresholds(self, channels: Sequence[int]) -> None:
-        values = {ch: self._effective_threshold(ch, self._global_threshold_uv) for ch in channels}
+    def _sync_local_thresholds(self, values: dict[int, float]) -> None:
         for model in self._models():
             for ch, threshold in values.items():
                 model.set_channel_threshold(ch, threshold)
         self._state.set_channel_thresholds(values)
 
     def set_global_threshold(self, threshold_uv: float) -> None:
-        """同步调整当前分选器与数据源的全局检波阈值（µV）。"""
-        thr = float(threshold_uv)
+        """Apply a manual threshold at a batch boundary after device readback."""
+        value = float(threshold_uv)
+        confirmed = None
+        if self.controls is not None:
+            confirmed = self._write_thresholds(dict.fromkeys(self.active_channels, value))
         with self._control_lock, self._sorter_lock:
-            if self._auto_threshold_enabled or thr != self._global_threshold_uv:
-                self._threshold_boundary("manual_threshold", thr)
+            active = self._observed_channels()
+            values = confirmed if confirmed is not None else dict.fromkeys(active, value)
+            # 设备读回不一致时保留原默认值，各道仍按各自的回执检峰。
+            default = value if confirmed is None else self._global_threshold_uv
+            if len(set(values.values())) == 1:
+                default = next(iter(values.values()))
+            if self._auto_threshold_enabled or default != self._global_threshold_uv or any(
+                self._state.get_channel_threshold(ch) != thr for ch, thr in values.items()
+            ):
+                self._threshold_boundary("manual_threshold", default)
             self._auto_threshold_enabled = False
             self._auto_threshold_values.clear()
-            self._global_threshold_uv = thr
-            active = self._observed_channels()
-            self._apply_threshold_to_source_locked(active, thr)
-            self._sync_local_thresholds(active)
+            self._global_threshold_uv = default
+            if confirmed is None:
+                self._apply_threshold_to_source_locked(active, value)
+            self._sync_local_thresholds(values)
 
     def switch_sorter(self, sorter_name: str, max_units: int | None = None) -> BaseSpikeSorter:
         """运行中热切换 BaseSpikeSorter 插件并清空旧分选状态。"""
@@ -416,7 +465,7 @@ class AcquisitionWorker:
                 self._configure_model(companion)
             self._cancel_calibration()
             self._state.new_epoch("algorithm", new_sorter.name)
-            self._finish_fits()
+            self._finish_fits(cancel=True)
             begin_segment(new_sorter, detection_context(self._sorter))
             if companion:
                 begin_segment(companion, detection_context(self._single or self._sorter))
@@ -498,7 +547,7 @@ class AcquisitionWorker:
         with self._control_lock:
             self._state.clear_data()
             self._cancel_calibration()
-            self._finish_fits()
+            self._finish_fits(cancel=True)
             self._restart_preprocessing()
             self._auto_threshold_values.clear()
             for model in self._models():
@@ -562,16 +611,24 @@ class AcquisitionWorker:
                 and k == self._auto_threshold_multiplier
             ):
                 return
+        confirmed = None
+        if self.controls is not None:
+            confirmed = self._write_thresholds(
+                dict.fromkeys(self.active_channels, self._global_threshold_uv)
+            )
+        with self._control_lock, self._sorter_lock:
             self._threshold_boundary("auto_on" if enabled else "auto_off")
             self._auto_threshold_enabled = bool(enabled)
             self._auto_threshold_multiplier = k
             self._auto_threshold_values.clear()
             active = self._observed_channels()
-            self._state.set_channel_thresholds(dict.fromkeys(active, self._global_threshold_uv))
+            values = confirmed or dict.fromkeys(active, self._global_threshold_uv)
+            self._state.set_channel_thresholds(values)
             for model in self._models():
-                for ch in active:
-                    model.set_channel_threshold(ch, self._global_threshold_uv)
-            self._apply_threshold_to_source_locked(active, self._global_threshold_uv)
+                for ch, value in values.items():
+                    model.set_channel_threshold(ch, value)
+            if confirmed is None:
+                self._apply_threshold_to_source_locked(active, self._global_threshold_uv)
 
     def _sync_source_channels(self, source: BaseDataSource) -> None:
         # 只读连接只能选 RHX 实际在送的通道；上游改变后也以生效表为准。
@@ -580,10 +637,16 @@ class AcquisitionWorker:
             previous = set(self._active_channels)
             self._active_channels = list(channels)
             self._state.set_active_channels(channels)
-            self._sync_local_thresholds([ch for ch in channels if ch not in previous])
+            self._sync_local_thresholds({
+                ch: self._effective_threshold(ch, self._global_threshold_uv)
+                for ch in channels if ch not in previous
+            })
 
     def _threshold_boundary(self, reason: str, default_uv: float | None = None) -> None:
         self._state.new_epoch(reason)
+        for model in self._models():
+            if hasattr(model, "cancel_fits"):
+                model.cancel_fits()
         # 阈值改变后，不能再把上段尾部尚不完整的波形按新阈值记入下一段。
         for model in self._models():
             context = detection_context(model)
@@ -610,8 +673,9 @@ class AcquisitionWorker:
                 connection = getattr(source, "connection_state", None)
                 if connection is not None:
                     self._state.set_connection_state(connected=True, running=connection == "正常")
-                    with self._control_lock:
-                        self._sync_source_channels(source)
+                    if self.controls is None:
+                        with self._control_lock:
+                            self._sync_source_channels(source)
                 packet, upcoming = upcoming or read(max_blocks=32), []
                 blocks = packet if clocked else self._tag_waveforms(packet, source)
                 try:
@@ -665,7 +729,12 @@ class AcquisitionWorker:
         except Exception as exc:
             self._state.set_error(f"采集异常：{exc}")
         finally:
-            self._finish_acquisition(source, ended)
+            try:
+                self._finish_acquisition(source, ended)
+            except OSError as exc:
+                # 临时文件写入失败不能显示采集中，或把不完整的历史标成成功。
+                self._state.set_error(f"采集收尾失败：{exc}")
+                self._state.set_connection_state(connected=source.is_connected(), running=False)
 
     def _tag_waveforms(
         self,
@@ -722,7 +791,7 @@ class AcquisitionWorker:
                 self._cancel_calibration()
                 self._restart_preprocessing()
                 self._auto_threshold_values.clear()
-                self._finish_fits()
+                self._finish_fits(cancel=True)
                 for model in self._models():
                     model.reset()
                     self._configure_model(model)
@@ -860,7 +929,7 @@ class AcquisitionWorker:
             self._state.set_error(f"校准失败：{exc}")
             return
         self._state.new_epoch("calibration")
-        self._finish_fits()
+        self._finish_fits(cancel=True)
         begin_segment(model, detection_context(self._sorter))
         if companion:
             begin_segment(companion, detection_context(self._single or self._sorter))

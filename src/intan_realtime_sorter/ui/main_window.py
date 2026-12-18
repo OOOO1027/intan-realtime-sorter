@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -79,6 +80,7 @@ def _default_source_factory(source_key: str) -> BaseDataSource:
 class MainWindow(QMainWindow):
     connect_finished = Signal(int, bool, object, str)
     disconnect_finished = Signal(int, bool, str)
+    export_finished = Signal(str, str)
 
     """Intan 1024 通道两级联动实时分选监控主窗口。"""
 
@@ -122,11 +124,14 @@ class MainWindow(QMainWindow):
         self._last_calibrating = False
         self._calibration_done = False
         self._last_heatmap_t = 0.0
+        self._rate_text = ""
+        self._rate_cut = (0, 0)
         self._manual_threshold_uv = -50.0
         self._listen_mode = False
         self._op_inflight = False
         self._op_generation = 0
         self._op_thread: threading.Thread | None = None
+        self._export_thread: threading.Thread | None = None
         self._closing = threading.Event()
         self._op_label = ""
         self._connection_error = ""
@@ -161,6 +166,7 @@ class MainWindow(QMainWindow):
         self._listen_timer.timeout.connect(self._try_listen_and_start)
         self.connect_finished.connect(self._on_connect_finished)
         self.disconnect_finished.connect(self._on_disconnect_finished)
+        self.export_finished.connect(self._on_export_finished)
 
         self._sync_controls_state()
 
@@ -257,6 +263,7 @@ class MainWindow(QMainWindow):
         self.auto_threshold_check.setToolTip(
             "用每道连续一秒的中位绝对偏差估计噪声，关闭后使用手动阈值"
         )
+        self._threshold_help = self.auto_threshold_check.toolTip()
         self.auto_threshold_check.toggled.connect(self._on_auto_threshold_toggled)
         row1.addWidget(self.auto_threshold_check)
 
@@ -407,7 +414,7 @@ class MainWindow(QMainWindow):
         self.connection_label.setMaximumWidth(360)
         status_bar.addWidget(self.connection_label, 1)
         self.fps_label = QLabel("UI 刷新: 0.0 FPS")
-        self.latency_label = QLabel("分选延迟: 0.00 ms")
+        self.latency_label = QLabel("批计算耗时: 0.00 ms")
         self.dropped_label = QLabel("丢帧数: 0")
         self.artifact_label = QLabel("伪迹抑制: 0")
         self.active_ch_label = QLabel(f"激活通道: {self._grid_size} / 1024")
@@ -802,22 +809,41 @@ class MainWindow(QMainWindow):
         return accepted
 
     def _on_export_clicked(self) -> None:
-        report = self._state.statistics_copy()
-        if not report.epochs and not report.pending:
-            self._show_toast("暂无可导出的数据", success=False)
-            return
-        if not self._confirm_export(describe_export(report)):
+        try:
+            report = self._state.statistics_copy()
+            if not report.epochs and not report.pending:
+                self._show_toast("暂无可导出的数据", success=False)
+                return
+            if not self._confirm_export(describe_export(report)):
+                return
+        except (OSError, ValueError) as exc:
+            self._report_error("导出失败", str(exc))
             return
         folder = QFileDialog.getExistingDirectory(self, "选择导出目录")
         if not folder:
             return
-        try:
-            path = Path(mkdtemp(dir=folder, prefix=f"session_{report.session_id}_"))
-            export_session_bundle(path, report)
-        except (OSError, ValueError) as exc:
-            self._report_error("导出失败", str(exc))
-            return
-        self._show_toast(f"已导出 {len(report.epochs)} 段至 {path}", duration_ms=5000)
+        self.export_btn.setEnabled(False)
+        self.export_btn.setText("导出中")
+
+        def write() -> None:
+            try:
+                path = Path(mkdtemp(dir=folder, prefix=f"session_{report.session_id}_"))
+                export_session_bundle(path, report)
+            except Exception as exc:
+                self.export_finished.emit("", str(exc))
+            else:
+                self.export_finished.emit(f"已导出 {len(report.epochs)} 段至 {path}", "")
+
+        self._export_thread = threading.Thread(target=write, name="SessionExport")
+        self._export_thread.start()
+
+    def _on_export_finished(self, text: str, error: str) -> None:
+        self.export_btn.setEnabled(True)
+        self.export_btn.setText("导出")
+        if error:
+            self._report_error("导出失败", error)
+        else:
+            self._show_toast(text, duration_ms=5000)
 
     def _on_clear_data_clicked(self) -> None:
         for dlg in list(self._detail_dialogs.values()):
@@ -889,12 +915,33 @@ class MainWindow(QMainWindow):
         self._toast.raise_()
         self._toast_timer.start(int(duration_ms))
 
+    def _receive_controls(self) -> None:
+        controls = self._worker.controls
+        if controls is None:
+            return
+        for action, error in controls.results().items():
+            if error:
+                self._report_error("控制失败", error, show_popup=False)
+            if action == "channels":
+                self.spike_panel.set_channels(self._worker.active_channels)
+            else:
+                self._manual_threshold_uv = self._worker.global_threshold_uv
+                self._refresh_auto_threshold_label()
+                self.snaps_panel.set_threshold_uv(self._manual_threshold_uv)
+                warning = self._worker.rx_stats().get("threshold_warning")
+                if warning:
+                    self._show_toast(warning, success=False)
+
     def _on_threshold_changed(self, value: float) -> None:
         if self.auto_threshold_check.isChecked():
             return
+        if controls := self._worker.controls:
+            controls.submit("threshold", partial(self._worker.set_global_threshold, value))
+            self._show_threshold_status("阈值等待读回")
+            return
         self._manual_threshold_uv = float(value)
         self._worker.set_global_threshold(value)
-        self.auto_threshold_label.setText("")
+        self._show_threshold_status("")
         warning = self._worker.rx_stats().get("threshold_warning")
         self._show_toast(warning or f"本地阈值：{value:.0f} µV", success=not warning)
         self.snaps_panel.set_threshold_uv(value)
@@ -905,34 +952,43 @@ class MainWindow(QMainWindow):
         self.threshold_spin.blockSignals(False)
 
     def _on_auto_threshold_toggled(self, checked: bool) -> None:
-        self._worker.set_auto_threshold(bool(checked), self.multiplier_combo.currentData())
         self.multiplier_combo.setEnabled(checked)
         self.threshold_spin.setEnabled(not checked)
+        multiplier = self.multiplier_combo.currentData()
+        if controls := self._worker.controls:
+            controls.submit(
+                "threshold", partial(self._worker.set_auto_threshold, checked, multiplier)
+            )
+            self._show_threshold_status("阈值等待读回")
+            return
+        self._worker.set_auto_threshold(bool(checked), multiplier)
         self._refresh_auto_threshold_label()
 
+    def _show_threshold_status(self, text: str) -> None:
+        self.auto_threshold_label.setText(text)
+        self.threshold_spin.setToolTip(text)
+        tip = f"{text}\n{self._threshold_help}" if text else self._threshold_help
+        self.auto_threshold_check.setToolTip(tip)
+
     def _refresh_auto_threshold_label(self) -> None:
-        base_tip = "用每道连续一秒的中位绝对偏差估计噪声，关闭后使用手动阈值"
         if not self.auto_threshold_check.isChecked():
             self._set_threshold_display(self._manual_threshold_uv)
-            self.auto_threshold_label.setText("")
-            self.auto_threshold_check.setToolTip(base_tip)
+            self._show_threshold_status("")
             return
         values = self._worker.auto_threshold_values
         if not values:
-            self.auto_threshold_label.setText(
+            self._show_threshold_status(
                 f"滚动 {self.multiplier_combo.currentData()}σ · 等待电压"
             )
-            self.auto_threshold_check.setToolTip(f"{self.auto_threshold_label.text()}\n{base_tip}")
             return
         vals = sorted(values.values())
         lo, hi = vals[0], vals[-1]
         n = len(vals)
         median = vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
         self._set_threshold_display(median)
-        self.auto_threshold_label.setText(
+        self._show_threshold_status(
             f"滚动 {self.multiplier_combo.currentData()}σ · {lo:.0f} ~ {hi:.0f} µV"
         )
-        self.auto_threshold_check.setToolTip(f"{self.auto_threshold_label.text()}\n{base_tip}")
 
     def _on_right_tab_changed(self, _index: int) -> None:
         if self.right_tabs.currentWidget() is self.snaps_panel:
@@ -972,6 +1028,9 @@ class MainWindow(QMainWindow):
         """应用激活通道集合；TDT 面板是独立查看器，不跟随这里的任何选择。"""
         selected = [int(ch) for ch in channel_indices][: self._grid_size]
         if not selected:
+            return
+        if controls := self._worker.controls:
+            controls.submit("channels", partial(self._worker.set_active_channels, selected))
             return
         try:
             self._worker.set_active_channels(selected)
@@ -1064,6 +1123,7 @@ class MainWindow(QMainWindow):
         status = self._state.get_status_snapshot()
 
         stats = self._worker.rx_stats()
+        self._show_rate_cut(stats)
         state = stats.get("connection_state")
         if not state:
             state = "正常" if status.running else "命令已连" if connected else "已断开"
@@ -1077,6 +1137,8 @@ class MainWindow(QMainWindow):
             )
         if state == "等首包":
             detail = f"{stats['waveform_port']} 波形"
+        if not running and status.last_error:
+            detail = status.last_error
         text = f"{state} · {detail}" if detail else state
         self.connection_label.setText(text)
         self.connection_label.setToolTip(text)
@@ -1107,12 +1169,33 @@ class MainWindow(QMainWindow):
             columns.append(
                 f"<td width='50%'><b>{title} {label}</b><br>{n} 峰<br>÷ {seconds:.2f} 通道秒</td>"
             )
-        self.heatmap_panel.rate_summary.setText(
+        self._rate_cut = (s["clock_id"], s["as_of_sample"])
+        self._rate_text = (
             f"本地检出 · 阻抗已查 {s['checked']} 道，开短路 {s['bad']} 道"
             f"<table width='100%'><tr>{''.join(columns)}</tr></table>"
         )
 
+        self._show_rate_cut(self._worker.rx_stats())
+
+    def _show_rate_cut(self, stats: dict) -> None:
+        if not self._rate_text:
+            return
+        status = self._state.get_status_snapshot()
+        clock, sample = self._rate_cut
+        received = stats.get("received_sample")
+        if received is None:
+            received = stats.get("samples", status.as_of_sample)
+        if clock != stats.get("received_clock_id", status.clock_id) or received < sample:
+            gap = "时钟已换，等待更新"
+        else:
+            ms = (received - sample) * 1000 / self._state.sample_rate_hz
+            gap = f"距已收数据 {ms:.1f} ms"
+        self.heatmap_panel.rate_summary.setText(
+            f"{self._rate_text}统计截至样点 {sample}<br>{gap}"
+        )
+
     def _on_ui_tick(self) -> None:
+        self._receive_controls()
         now = time.perf_counter()
         if self._last_tick_t is not None:
             dt = now - self._last_tick_t
@@ -1151,7 +1234,7 @@ class MainWindow(QMainWindow):
                 self._calibration_done = True
         self._last_calibrating = status.calibrating
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
-        self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms")
+        self.latency_label.setText(f"批计算耗时: {status.avg_batch_latency_ms:.2f} ms")
         losses = f"丢帧数: {status.dropped_count} 块"
         if status.pending_event_count:
             losses += f" · 待确认 {status.pending_event_count} 条事件"
@@ -1177,7 +1260,15 @@ class MainWindow(QMainWindow):
         ):
             self._refresh_auto_threshold_label()
         if not requires_calibration:
-            self.calib_status_label.setText("校准状态: 在线学习（无需校准）")
+            fits = self._worker.fit_progress()
+            label = "在线学习（无需校准）"
+            if fits is not None:
+                label = (f"初拟合 {fits.initial_done}/{fits.initial_total} · "
+                         f"重拟合 {fits.refit_done}/{fits.refit_total}")
+                if fits.failed:
+                    label += f" · 失败 {fits.failed}"
+            self.calib_status_label.setText(label)
+            self.calib_status_label.setToolTip("在线学习无需校准。已完成 / 已请求，含排队任务。")
         else:
             self.calib_status_label.setText(f"校准状态: {status.calib_message}")
         if status.calibrating:
@@ -1275,6 +1366,8 @@ class MainWindow(QMainWindow):
             dlg.close()
         self._detail_dialogs.clear()
         self._worker.disconnect()
+        if self._export_thread is not None:
+            self._export_thread.join()
         super().closeEvent(event)
 
 

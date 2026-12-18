@@ -5,30 +5,25 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from functools import cached_property
+from itertools import chain, combinations
+from typing import NamedTuple, overload
 
 import numpy as np
 
 from ..sorting.online_sorter import estimate_noise_std_uv
 from ..sorting.preprocessing import ProcessedBlock, classify_channel_impedance
-from ..sorting.quality import GRADES, Span, grade_unit, polarity_counts, timing
+from ..sorting.quality import (
+    GRADES,
+    Exposure,
+    PeakCounts,
+    PeakTally,
+    Span,
+    grade_unit,
+    polarity_counts,
+)
+from .history import Event, History, HistoryWriter, PendingEvent
 from .types import ChannelConfig, SpikeEvent, SpikeSnippet, WaveformBlock
-
-
-class Event(NamedTuple):
-    source: str
-    timestamp_sample: int
-    channel_index: int
-    unit_or_spike_id: int
-    template_channel_index: int | None
-
-
-class PendingEvent(NamedTuple):
-    clock_id: int | None
-    timestamp_sample: int
-    channel_index: int
-    spike_id: int
-    reason: str
 
 
 class Skip(NamedTuple):
@@ -104,8 +99,8 @@ class EpochSnapshot:
     end_sample: int
     spans: tuple[Span, ...]
     coverage: tuple[tuple[int, tuple[Span, ...]], ...]
-    events: tuple[Event, ...]
-    units: tuple[UnitSummary, ...]
+    events: Sequence[Event]
+    units: Sequence[UnitSummary]
     skips: tuple[Skip, ...]
     skipped_batches: int
     input_peaks: int
@@ -115,8 +110,8 @@ class EpochSnapshot:
     reference_changes: tuple[tuple[int, tuple[int, ...]], ...]
     harmonic_changes: tuple[tuple[int, tuple[float, ...]], ...]
     grouping: str
-    single_events: tuple[Event, ...]
-    single_units: tuple[UnitSummary, ...]
+    single_events: Sequence[Event]
+    single_units: Sequence[UnitSummary]
     sample_rate_hz: float
     active_groups: int
 
@@ -191,7 +186,8 @@ class SessionSnapshot:
     fs: float
     channel_names: tuple[str, ...]
     epochs: tuple[EpochSnapshot, ...]
-    pending: tuple[PendingEvent, ...]
+    pending: Sequence[PendingEvent]
+    pending_channels: tuple[int, ...]
 
 
 def _rate_totals(values: list[tuple[int, int, bool]], fs: float) -> dict:
@@ -275,19 +271,125 @@ class _Trace:
 
 
 @dataclass
+class _Group:
+    template: int | None
+    # 四道联合模型的主道可能改变。先保留含首道的至多 8 种覆盖，
+    # 后来出现别的主道时只要排除不可能的组合，不回扫历史峰。
+    times: dict[tuple[int, ...], PeakCounts]
+    counts: Counter = field(default_factory=Counter)
+
+    def add_channel(self, ch: int) -> None:
+        if self.counts and not self.counts[ch]:
+            self.times = {ids: t for ids, t in self.times.items() if ch in ids}
+        self.counts[ch] += 1
+
+
+class _Evidence(NamedTuple):
+    ch: int
+    members: tuple[int, ...]
+    n: int
+    waveform_count: int
+    ptp: float
+    tally: PeakTally
+
+
+@dataclass(frozen=True, eq=False)
+class _UnitRows(Sequence[UnitSummary]):
+    """Detached group evidence. Only a reader of individual rows needs all grades."""
+
+    facts: dict[tuple[int, int], _Evidence]
+    coverage: dict[tuple[int, ...], tuple[int, int]]
+    measurements: dict[int, tuple[float, float | None, float | None]]
+    thresholds: dict[int, float]
+    bad: set[int]
+    fs: float
+
+    def __len__(self) -> int:
+        return len(self.facts)
+
+    @cached_property
+    def _rows(self) -> tuple[UnitSummary, ...]:
+        rows = []
+        for (_, uid), fact in sorted(self.facts.items()):
+            ch, members, n, waveforms, ptp, tally = fact
+            sigma, recent, symmetry = self.measurements.get(ch, (None, None, None))
+            snr = ptp / (2 * sigma) if sigma and sigma > 0 else None
+            t = tally.result(self.fs, *self.coverage[members])
+            grade, reason = grade_unit(
+                not self.bad.isdisjoint(members), n, symmetry, snr, t.isi_violation_ratio
+            )
+            rows.append(UnitSummary(
+                ch, uid, n, self.thresholds.get(ch, -50.0), sigma, ptp, snr, recent,
+                grade, reason, *t, symmetry, waveforms,
+            ))
+        return tuple(rows)
+
+    @overload
+    def __getitem__(self, index: int) -> UnitSummary: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[UnitSummary, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> UnitSummary | tuple[UnitSummary, ...]:
+        return self._rows[index]
+
+    def __eq__(self, other: object) -> bool:
+        return self._rows == other
+
+
+@dataclass
+class _Groups:
+    """Retain evidence per label and update channel interval counts by difference."""
+
+    groups: dict[tuple[int, int], _Group] = field(default_factory=dict)
+    sums: dict[tuple[int, int], np.ndarray] = field(default_factory=dict)
+    changed: set[tuple[int, int]] = field(default_factory=set)
+    facts: dict[tuple[int, int], _Evidence] = field(default_factory=dict)
+    pairs: Counter = field(default_factory=Counter)
+    violations: Counter = field(default_factory=Counter)
+
+    def refresh(self, ahead: set[PeakCounts]) -> None:
+        """Only revisit changed groups and the last unfinished 2 ms windows."""
+        unfinished = set()
+        for key in self.changed:
+            group = self.groups[key]
+            counts, template = group.counts, group.template
+            ch = template if template in counts else counts.most_common(1)[0][0]
+            members = tuple(sorted(counts))
+            peaks = group.times[members]
+            if peaks.open_window or peaks in ahead:
+                unfinished.add(key)
+            tally = peaks.tally()
+            if old := self.facts.get(key):
+                self.pairs[old.ch] -= old.tally.pairs
+                self.violations[old.ch] -= old.tally.violations
+            self.pairs[ch] += tally.pairs
+            self.violations[ch] += tally.violations
+            ptp = float(np.ptp(self.sums[ch, key[1]] / counts[ch]))
+            self.facts[key] = _Evidence(ch, members, sum(counts.values()), counts[ch], ptp, tally)
+        self.changed = unfinished
+
+
+@dataclass
 class _Epoch:
     algorithm: str
     reason: str
+    events: History[Event]
+    single_events: History[Event]
     clock_id: int = 0
     replay_pass: int = 1
     start: int | None = None
     end: int = 0
     spans: list[Span] = field(default_factory=list)
-    coverage: dict[int, list[Span]] = field(default_factory=lambda: defaultdict(list))
-    events: list[Event] = field(default_factory=list)
+    coverage: dict[int, Exposure] = field(default_factory=dict)
+    unions: dict[tuple[int, ...], Exposure] = field(default_factory=dict)
+    channel_times: dict[int, PeakCounts] = field(default_factory=dict)
+    main: _Groups = field(default_factory=_Groups)
+    single: _Groups = field(default_factory=_Groups)
+    unassigned: Counter = field(default_factory=Counter)
+    ahead: list[tuple[int, PeakCounts]] = field(default_factory=list)
     skips: list[Skip] = field(default_factory=list)
     skipped_batches: int = 0
-    sums: dict[tuple[int, int], np.ndarray] = field(default_factory=dict)
     traces: dict[int, _Trace] = field(default_factory=lambda: defaultdict(_Trace))
     local: Counter = field(default_factory=Counter)
     rhx: Counter = field(default_factory=Counter)
@@ -302,8 +404,6 @@ class _Epoch:
     rail_counts: Counter = field(default_factory=Counter)
     references: list[tuple[int, tuple[int, ...]]] = field(default_factory=list)
     harmonics: list[tuple[int, tuple[float, ...]]] = field(default_factory=list)
-    single_events: list[Event] = field(default_factory=list)
-    single_sums: dict[tuple[int, int], np.ndarray] = field(default_factory=dict)
     input_peaks: int = 0
     losses: Counter = field(default_factory=Counter)
 
@@ -326,10 +426,15 @@ class SessionStatisticsEngine:
         self.fs = float(sample_rate)
         self.names = tuple(c.native_name for c in channels)
         self.session_id = session_id
-        self.current = _Epoch(algorithm, "start")
+        self._writer = HistoryWriter()
+        self.current = _Epoch(algorithm, "start", History(self._writer), History(self._writer))
         self._sealed: list[EpochSnapshot] = []
-        self._pending: list[PendingEvent] = []
+        self._pending = History[PendingEvent](self._writer)
         self._waiting: list[PendingEvent] = []
+        self._unmatched: Counter[int] = Counter()
+        self._latest_match = 0
+        self._overflow = History[PendingEvent](self._writer)
+        self._deferred: list[tuple[tuple[int, int], Sequence[PendingEvent]]] = []
         self._loss_totals: Counter = Counter()
         self._selection: set[int] | None = None
         self.classes: dict[int, str] = {}
@@ -371,8 +476,10 @@ class SessionStatisticsEngine:
         if last := self.displayed_result():
             return last.active_groups
         e = self.current
+        if not e.stopped:
+            return len(e.main.groups)
         joint = e.joint
-        return len({_group_key(ch, uid, joint) for ch, uid in e.sums if ch not in e.stopped})
+        return len({_group_key(ch, uid, joint) for ch, uid in e.main.sums if ch not in e.stopped})
 
     def active_summary(self) -> dict:
         """Return current channel-seconds without re-grading waveforms on the UI thread."""
@@ -387,14 +494,16 @@ class SessionStatisticsEngine:
             rows = [
                 (
                     e.local[ch],
-                    sum(b - a for a, b in spans),
+                    spans.samples,
                     self.classes[ch] == "normal" and ch not in e.persistent_faults,
                 )
                 for ch, spans in e.coverage.items()
                 if ch not in e.stopped
             ]
         return dict(
-            _rate_totals(rows, self.fs),
+            as_of_sample=last.end_sample if last else e.end,
+            clock_id=last.clock_id if last else e.clock_id,
+            **_rate_totals(rows, self.fs),
             software_groups=self.active_group_count(),
             bad=sum(k in ("open", "short") for k in self.classes.values()),
             checked=sum(k != "untested" for k in self.classes.values()),
@@ -405,7 +514,7 @@ class SessionStatisticsEngine:
         e = self.current
         if last := self.displayed_result():
             return dict(last.coverage).get(ch, ())
-        return tuple(e.coverage.get(ch, ()))
+        return tuple(e.coverage[ch].spans) if ch in e.coverage else ()
 
     def rates(self) -> np.ndarray:
         """Prefer independent source rates where observed, otherwise use local samples."""
@@ -427,8 +536,8 @@ class SessionStatisticsEngine:
             samples, _ = self._event_duration(ch)
             if samples:
                 result[ch] = e.rhx[ch] * self.fs / samples
-            elif spans := e.coverage.get(ch):
-                result[ch] = e.local[ch] * self.fs / sum(b - a for a, b in spans)
+            elif (spans := e.coverage.get(ch)) and spans.samples:
+                result[ch] = e.local[ch] * self.fs / spans.samples
         return result
 
     def _event_duration(self, ch: int) -> tuple[int | None, str]:
@@ -509,7 +618,8 @@ class SessionStatisticsEngine:
             e.input_peaks += discarded
             e.skips.append(Skip(e.skipped_batches, start, end, discarded, skip))
             for ch in ids:
-                e.coverage.setdefault(ch, [])
+                if ch not in e.coverage:
+                    e.coverage[ch] = Exposure(e.start, self.fs)
             return
         _extend(e.spans, start, end)
         e.observed.update(ids)
@@ -529,11 +639,48 @@ class SessionStatisticsEngine:
                 e.stopped[ch] = end
             else:
                 e.stopped.pop(ch, None)
-            spans = e.coverage[ch]
+            if ch not in e.coverage:
+                e.coverage[ch] = Exposure(e.start, self.fs)
             if ch in e.masked:
                 continue
-            _extend(spans, start, end)
+            e.coverage[ch].extend(start, end)
             e.traces[ch].append(start, row, (thresholds or {}).get(ch, -50.0), self.fs)
+
+        if e.unions:
+            valid = set(ids) - e.masked
+            for members, exposure in e.unions.items():
+                if not valid.isdisjoint(members):
+                    exposure.extend(start, end)
+        if e.ahead:
+            ahead, e.ahead = e.ahead, []
+            for sample, counts in ahead:
+                self._add_peak(sample, counts)
+
+    def _add_peak(self, sample: int, counts: PeakCounts) -> None:
+        if sample >= self.current.end and self.current.start is not None:
+            # 后窗借到的谷底可能落在下一包，等下一批电压确认后再计有效峰。
+            self.current.ahead.append((sample, counts))
+        else:
+            counts.add(sample)
+
+    def _group(self, ch: int, template: int | None, joint: bool) -> _Group:
+        e = self.current
+        times = {(ch,): PeakCounts(e.coverage[ch])}
+        if joint:
+            base = ch // 4 * 4
+            others = [i for i in range(base, min(base + 4, len(self.names))) if i != ch]
+            for n in range(1, len(others) + 1):
+                for subset in combinations(others, n):
+                    ids = tuple(sorted((ch, *subset)))
+                    if ids not in e.unions:
+                        merged = Exposure(e.start or 0, self.fs)
+                        for a, b in sorted(
+                            span for i in ids if i in e.coverage for span in e.coverage[i].spans
+                        ):
+                            merged.extend(a, b)
+                        e.unions[ids] = merged
+                    times[ids] = PeakCounts(e.unions[ids])
+        return _Group(template, times)
 
     def record_snippets(
         self,
@@ -545,32 +692,80 @@ class SessionStatisticsEngine:
         """Save source electrodes, template electrodes and waveform sums before reset."""
         e = self.current
         events = e.single_events if single else e.events
-        sums = e.single_sums if single else e.sums
+        table = e.single if single else e.main
+        sums, groups = table.sums, table.groups
+        joint = not single and e.joint
         if not single:
             e.input_peaks += len(snippets)
         for i, s in enumerate(snippets):
             ch, uid = int(s.channel_index), int(s.unit_id)
             template = None if template_channels is None else template_channels[i]
             events.append(Event("local", int(s.timestamp), ch, uid, template))
+            if ch not in e.coverage:
+                e.coverage[ch] = Exposure(e.start or 0, self.fs)
             if not single:
                 e.local[ch] += 1
+                if not uid:
+                    e.unassigned[ch] += 1
+                if ch not in e.channel_times:
+                    e.channel_times[ch] = PeakCounts(e.coverage[ch])
             if uid > 0:
+                key = _group_key(ch, uid, joint)
+                if key not in groups:
+                    groups[key] = self._group(ch, template, joint)
+                groups[key].add_channel(ch)
+                table.changed.add(key)
                 if (ch, uid) not in sums:
                     sums[ch, uid] = np.zeros_like(s.waveform_uv, dtype=float)
                 sums[ch, uid] += s.waveform_uv
+        # 导出保留提交顺序。仅按批内时间顺序累计相邻间隔。
+        for s in sorted(snippets, key=lambda v: v.timestamp):
+            ch, uid, ts = int(s.channel_index), int(s.unit_id), int(s.timestamp)
+            if not single:
+                self._add_peak(ts, e.channel_times[ch])
+            if uid > 0:
+                for counts in groups[_group_key(ch, uid, joint)].times.values():
+                    self._add_peak(ts, counts)
 
-    def record_events(self, events: Sequence[tuple[int | None, SpikeEvent]]) -> list[SpikeEvent]:
-        """Wait for delayed voltage coverage. Never reopen a sealed epoch."""
-        self._waiting.extend(
-            PendingEvent(clock, s.timestamp, s.channel_index, s.spike_id, "等待波形")
-            for clock, s in events
-        )
-        accepted = []
-        if not self._waiting:
-            return accepted
+    def _defer(self, rows: list[PendingEvent]) -> None:
+        # 长时间只有 5002 时，按块记最早时钟与样点，电压尚未赶上就不读回。
+        earliest = min((r.clock_id, r.timestamp_sample) for r in rows)
+        for row in rows:
+            self._overflow.append(row)
+        self._deferred.append((earliest, self._overflow.cut(seal=True)))
+
+    def record_events(self, events: Sequence[tuple[int | None, SpikeEvent]]) -> int:
+        """Match delayed events, returning only the latest timestamp for the live window."""
         e = self.current
-        waiting, self._waiting = self._waiting, []
-        for row in waiting:
+        self._latest_match = 0
+        if self._deferred and e.start is not None:
+            deferred, self._deferred = self._deferred, []
+            for earliest, batch in deferred:
+                if earliest >= (e.clock_id, e.end):
+                    self._deferred.append((earliest, batch))
+                else:
+                    remaining = self._match(batch)
+                    if remaining:
+                        self._defer(remaining)
+        if self._waiting and e.start is not None:
+            self._waiting = self._match(self._waiting)
+        if events:
+            arrivals = [
+                PendingEvent(clock, s.timestamp, s.channel_index, s.spike_id, "等待波形")
+                for clock, s in events
+            ]
+            self._waiting.extend(self._match(arrivals, new=True))
+            while len(self._waiting) >= 8192:
+                self._defer(self._waiting[:4096])
+                del self._waiting[:4096]
+        return self._latest_match
+
+    def _match(
+        self, batch: Sequence[PendingEvent], *, new: bool = False
+    ) -> list[PendingEvent]:
+        e = self.current
+        waiting = []
+        for row in batch:
             clock, ts, ch, uid, _ = row
             if clock is None:
                 self._pending.append(row._replace(reason="时钟归属不明"))
@@ -579,89 +774,27 @@ class SessionStatisticsEngine:
             ):
                 self._pending.append(row._replace(reason="已封存或早于本段"))
             elif clock > e.clock_id or e.start is None or ts >= e.end:
-                self._waiting.append(row)
+                waiting.append(row)
             else:
                 e.events.append(Event("rhx", ts, ch, uid, None))
                 e.rhx[ch] += 1
-                accepted.append(SpikeEvent(ts, ch, uid))
-        return accepted
+                self._latest_match = max(self._latest_match, ts)
+                if not new:
+                    self._unmatched[ch] -= 1
+                continue
+            if new:
+                self._unmatched[ch] += 1
+        return waiting
 
-    def _units(
-        self,
-        events: Sequence[Event],
-        sums: dict,
-        joint: bool,
-        measurements: dict,
-    ) -> tuple[UnitSummary, ...]:
+    def _channels(self) -> tuple[ChannelSummary, ...]:
         e = self.current
-        groups = defaultdict(list)
-        for row in events:
-            if row.source == "local" and row.unit_or_spike_id > 0:
-                # 联合模型的组号属于四道一组的模型，不能按瞬时最深峰所在道拆组。
-                key = _group_key(row.channel_index, row.unit_or_spike_id, joint)
-                groups[key].append(row)
-        rows = []
-        for (_, uid), group in sorted(groups.items()):
-            counts = Counter(r.channel_index for r in group)
-            template = group[0].template_channel_index
-            ch = template if template in counts else counts.most_common(1)[0][0]
-            total = sums[ch, uid]
-            if ch not in measurements:
-                trace = e.traces.get(ch)
-                measurements[ch] = trace.measure(self.fs) if trace else (None, None, None)
-            sigma, recent, symmetry = measurements[ch]
-            ptp = float(np.ptp(total / counts[ch]))
-            snr = ptp / (2 * sigma) if sigma and sigma > 0 else None
-            bad = any(
-                self.classes[i] in ("open", "short") or i in e.persistent_faults for i in counts
-            )
-            spans = e.coverage.get(ch, [])
-            if joint and len(counts) > 1:
-                spans = []
-                for a, b in sorted(span for i in counts for span in e.coverage.get(i, ())):
-                    if spans and a <= spans[-1][1]:
-                        spans[-1] = (spans[-1][0], max(spans[-1][1], b))
-                    else:
-                        spans.append((a, b))
-            t = timing([r.timestamp_sample for r in group], spans, e.start or 0, self.fs)
-            grade, reason = grade_unit(bad, len(group), symmetry, snr, t.isi_violation_ratio)
-            threshold = e.traces[ch].history[-1][1] if ch in e.traces else -50.0
-            rows.append(
-                UnitSummary(
-                    ch,
-                    uid,
-                    len(group),
-                    threshold,
-                    sigma,
-                    ptp,
-                    snr,
-                    recent,
-                    grade,
-                    reason,
-                    *t,
-                    symmetry,
-                    counts[ch],
-                )
-            )
-        return tuple(rows)
-
-    def _channels(self, units: tuple[UnitSummary, ...]) -> tuple[ChannelSummary, ...]:
-        e = self.current
-        local, unassigned = defaultdict(list), Counter()
-        for row in e.events:
-            if row.source == "local":
-                local[row.channel_index].append(row.timestamp_sample)
-                if not row.unit_or_spike_id:
-                    unassigned[row.channel_index] += 1
-        violations, pairs = Counter(), Counter()
-        for u in units:
-            violations[u.channel_index] += u.isi_violations
-            pairs[u.channel_index] += u.isi_pairs
+        violations, pairs = e.main.violations, e.main.pairs
         result = []
         for ch, kind in self.classes.items():
-            spans = e.coverage.get(ch, ())
-            samples = sum(b - a for a, b in spans)
-            t = timing(local[ch], spans, e.start or 0, self.fs)
+            spans = e.coverage.get(ch)
+            samples = spans.samples if spans else 0
+            t = e.channel_times[ch].result() if ch in e.channel_times else None
+            valid = spans.valid if spans else 0
             event_samples, event_status = self._event_duration(ch)
             if ch in e.stopped:
                 status = "已停止计算"
@@ -670,7 +803,7 @@ class SessionStatisticsEngine:
             elif ch in e.masked:
                 status = "已屏蔽"
             else:
-                status = "观察中" if local[ch] else "无事件"
+                status = "观察中" if e.local[ch] else "无事件"
             result.append(
                 ChannelSummary(
                     ch,
@@ -681,13 +814,13 @@ class SessionStatisticsEngine:
                     e.rail_counts[ch],
                     status,
                     e.stopped.get(ch),
-                    len(local[ch]),
-                    unassigned[ch],
+                    e.local[ch],
+                    e.unassigned[ch],
                     samples,
-                    t.local_rate_hz,
-                    t.occupied_windows,
-                    t.valid_windows,
-                    t.occupancy_2ms,
+                    t.local_rate_hz if t else (0.0 if samples else None),
+                    t.occupied_windows if t else 0,
+                    valid,
+                    t.occupancy_2ms if t else (0.0 if valid else None),
                     violations[ch],
                     pairs[ch],
                     violations[ch] / pairs[ch] if pairs[ch] else None,
@@ -704,8 +837,26 @@ class SessionStatisticsEngine:
     def _capture(self, sealed: bool) -> EpochSnapshot:
         e = self.current
         joint = e.joint
+        ahead = {counter for _, counter in e.ahead}
+        e.main.refresh(ahead)
+        e.single.refresh(ahead)
+        coverage = {(ch,): (v.samples, v.valid) for ch, v in e.coverage.items()}
+        coverage.update({ids: (v.samples, v.valid) for ids, v in e.unions.items()})
         measurements = {}
-        units = self._units(e.events, e.sums, joint, measurements)
+        if e.main.facts or e.single.facts:
+            measurements = {ch: trace.measure(self.fs) for ch, trace in e.traces.items()}
+        thresholds = {ch: trace.history[-1][1] for ch, trace in e.traces.items()}
+        bad = {ch for ch, kind in self.classes.items() if kind in ("short", "open")}
+
+        def units(table: _Groups) -> Sequence[UnitSummary]:
+            if not table.facts:
+                return ()
+            rows = _UnitRows(
+                table.facts.copy(), coverage, measurements, thresholds,
+                bad | e.persistent_faults, self.fs,
+            )
+            return tuple(rows) if sealed else rows
+
         return EpochSnapshot(
             len(self._sealed),
             e.algorithm,
@@ -715,20 +866,20 @@ class SessionStatisticsEngine:
             e.start if e.start is not None else e.end,
             e.end,
             tuple(e.spans),
-            tuple((ch, tuple(v)) for ch, v in sorted(e.coverage.items())),
-            tuple(e.events),
-            units,
+            tuple((ch, tuple(v.spans)) for ch, v in sorted(e.coverage.items())),
+            e.events.cut(sealed),
+            units(e.main),
             tuple(e.skips),
             e.skipped_batches,
             e.input_peaks,
             tuple(sorted(e.losses.items())),
             sealed,
-            self._channels(units),
+            self._channels(),
             tuple(e.references),
             tuple(e.harmonics),
             "按编号相邻假定" if joint else "单通道独立",
-            tuple(e.single_events),
-            self._units(e.single_events, e.single_sums, False, measurements),
+            e.single_events.cut(sealed),
+            units(e.single),
             self.fs,
             self.active_group_count(),
         )
@@ -747,12 +898,18 @@ class SessionStatisticsEngine:
         self.current = _Epoch(
             algorithm,
             reason,
+            e.events,
+            e.single_events,
             e.clock_id if clock_id is None else clock_id,
             e.replay_pass if replay_pass is None else replay_pass,
         )
         if reason in ("stop", "end"):
-            self._pending.extend(r._replace(reason="结束时未匹配波形") for r in self._waiting)
+            for r in chain(*(batch for _, batch in self._deferred), self._waiting):
+                self._pending.append(r._replace(reason="结束时未匹配波形"))
+            self._deferred.clear()
             self._waiting.clear()
+            self._pending.flush()
+            self._writer.finish()
 
     def snapshot(self) -> SessionSnapshot:
         """Return detached immutable tables, sharing only already sealed rows."""
@@ -765,5 +922,8 @@ class SessionStatisticsEngine:
             self.fs,
             self.names,
             epochs,
-            tuple(self._pending) + tuple(self._waiting),
+            self._pending.cut(
+                extra=(*(batch for _, batch in self._deferred), tuple(self._waiting))
+            ),
+            tuple(ch for ch, n in self._unmatched.items() if n),
         )

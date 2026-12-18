@@ -41,7 +41,7 @@ def describe_export(report: SessionSnapshot) -> str:
         if e.skips:
             lines.append(f"未分析 {e.skipped_samples} 样点，放弃 {e.discarded_peaks} 个已检峰")
     if report.pending:
-        names = sorted({report.channel_names[r.channel_index] for r in report.pending})
+        names = sorted({report.channel_names[ch] for ch in report.pending_channels})
         lines.append(f"待确认事件 {len(report.pending)} 条，单列通道 " + ", ".join(names))
     return "\n".join(lines)
 
@@ -178,7 +178,7 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
         session=totals,
         session_scope="First pass only. All passes are itemized by epoch.",
         pending_events=len(report.pending),
-        pending_channels=sorted({report.channel_names[r.channel_index] for r in report.pending}),
+        pending_channels=sorted({report.channel_names[ch] for ch in report.pending_channels}),
         pending_status="待确认",
     )
     (path / "manifest.json").write_text(

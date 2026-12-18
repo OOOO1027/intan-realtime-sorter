@@ -142,6 +142,7 @@ class OnlinePreprocessor:
         self.window = max(1, round(sample_rate))
         self._ids: tuple[int, ...] = ()
         self._next: int | None = None
+        self._preview: tuple[WaveformBlock, OnlinePreprocessor, list[ProcessedBlock]] | None = None
         self.notch = HarmonicNotchFilter(sample_rate)
         self._used = 0
         self._parts: list[tuple[np.ndarray, np.ndarray]] = []
@@ -162,20 +163,29 @@ class OnlinePreprocessor:
             block.channel_indices.tolist()
         ):
             return None
-        n = block.samples_uv.shape[1]
-        if n <= self.window - self._used:
-            return self._part(block, 0, n, preview=True).block
-        # 跨越换谱时刻时在副本上推进，借用真实的下一段，主处理器的状态保持不变。
+        # 只借用副本的输出。直到同一包正式进入分选，才接纳测谱、参考与阈值状态。
+        self._preview = None
         trial = copy(self)
         trial._parts = self._parts.copy()
         trial._artifact = self._artifact.copy()
         trial._abnormal = self._abnormal.copy()
         trial.notch = copy(self.notch)
-        x = np.hstack([part.block.samples_uv for part in trial.process(block)])
+        parts = trial.process(block)
+        self._preview = (block, trial, parts)
+        if len(parts) == 1:
+            return parts[0].block
+        x = np.hstack([part.block.samples_uv for part in parts])
         return WaveformBlock(block.timestamp_start, self.fs, block.channel_indices, x)
 
     def process(self, block: WaveformBlock) -> list[ProcessedBlock]:
         """Return each validity interval separately, including splits inside a packet."""
+        preview, self._preview = self._preview, None
+        if preview is not None and preview[0] is block:
+            _, trial, parts = preview
+            self._next, self._used, self._parts = trial._next, trial._used, trial._parts
+            self._artifact, self._abnormal = trial._artifact, trial._abnormal
+            self.notch = trial.notch
+            return parts
         ids = tuple(block.channel_indices.tolist())
         if self._ids != ids or self._next != block.timestamp_start:
             self._reset(ids)
@@ -193,7 +203,6 @@ class OnlinePreprocessor:
         block: WaveformBlock,
         start: int,
         end: int,
-        preview: bool = False,
     ) -> ProcessedBlock:
         x, channels = block.samples_uv[:, start:end], block.channel_indices
         counts, saturated = _saturation(block, start, end)
@@ -201,8 +210,7 @@ class OnlinePreprocessor:
         excluded = self._bad | self._abnormal | saturated
         reference = (self._classes == "normal") & ~excluded
         ref_ids = ()
-        # scipy.sosfilt 返回新的末态。预读使用独立对象，不改下一块的起点。
-        notch = copy(self.notch) if preview else self.notch
+        notch = self.notch
         harmonics = tuple(notch.harmonics)
         clean = notch.process(
             np.where(saturated[:, None], 0, x) if saturated.any() else x, channels
@@ -212,19 +220,18 @@ class OnlinePreprocessor:
             clean = CommonAverageReference.process(clean, ~reference)
         faults = self._abnormal.copy()
         updates = {}
-        if not preview:
-            magnitude = np.abs(x)
-            self._artifact |= (np.max(magnitude, axis=1) >= 500) | saturated
-            # 多道同步大脉冲即使被中位数参考抵消，也不用于重估噪声。
-            if len(x) >= 8:
-                hits = np.count_nonzero((magnitude >= 100) & ~excluded[:, None], axis=0)
-                if np.any(hits >= max(6, 0.5 * np.count_nonzero(~excluded))):
-                    self._artifact[:] = True
-            self._parts.append((x, clean))
-            self._used += end - start
-            if self._used == self.window:
-                updates = self._measure(channels)
-                faults |= self._abnormal
+        magnitude = np.abs(x)
+        self._artifact |= (np.max(magnitude, axis=1) >= 500) | saturated
+        # 多道同步大脉冲即使被中位数参考抵消，也不用于重估噪声。
+        if len(x) >= 8:
+            hits = np.count_nonzero((magnitude >= 100) & ~excluded[:, None], axis=0)
+            if np.any(hits >= max(6, 0.5 * np.count_nonzero(~excluded))):
+                self._artifact[:] = True
+        self._parts.append((x, clean))
+        self._used += end - start
+        if self._used == self.window:
+            updates = self._measure(channels)
+            faults |= self._abnormal
         if invalid.any():
             clean = clean.copy()
             clean[invalid] = 0

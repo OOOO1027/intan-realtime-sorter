@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from test_a03_batch import _block
+from test_rhx_client import _wait_until
 
 
 def test_toolbar_exports_confirmed_cut(
@@ -35,6 +36,7 @@ def test_toolbar_exports_confirmed_cut(
         buttons[0].click()
         assert len(texts) == 1
         assert all(t in texts[0] for t in ("段 0", "段 1", "[300, 428)", "0.01", "秒", "A-000"))
+        assert _wait_until(lambda: (qapp.processEvents() or window.export_btn.isEnabled()), 3)
         (path,) = tmp_path.rglob("manifest.json")
         rows = json.loads(path.read_text())["epochs"]
         assert [(r["start_sample"], r["end_sample"]) for r in rows] == [(0, 128), (300, 428)]
@@ -107,6 +109,7 @@ def test_scrollable_export_dialog(
         assert window.state.statistics_copy().epochs[-1].end_sample == 384
         if save:
             assert folders == [tmp_path]
+            assert _wait_until(lambda: (qapp.processEvents() or window.export_btn.isEnabled()), 3)
             (manifest,) = tmp_path.rglob("manifest.json")
             rows = json.loads(manifest.read_text())["epochs"]
             assert [(r["start_sample"], r["end_sample"]) for r in rows] == [(0, 128), (128, 256)]

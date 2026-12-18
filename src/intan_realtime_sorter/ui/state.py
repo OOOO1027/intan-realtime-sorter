@@ -359,6 +359,8 @@ class StatusSnapshot:
     calibrating: bool = False
     calib_progress: int = 0
     calib_message: str = "未校准"
+    as_of_sample: int = 0
+    clock_id: int = 0
     last_batch_latency_ms: float = 0.0
     avg_batch_latency_ms: float = 0.0
     dropped_count: int = 0
@@ -605,8 +607,8 @@ class UIStateStore:
                             self._future_arrivals[clock] = RollingRateTracker(self._num_channels)
                         tracker = self._future_arrivals[clock]
                     tracker.add_events(group, now_s=now)
-            for event in self._statistics.record_events(events):
-                self._latest_timestamp = max(self._latest_timestamp, event.timestamp)
+            latest = self._statistics.record_events(events)
+            self._latest_timestamp = max(self._latest_timestamp, latest)
 
     def set_metadata(self, metadata: AcquisitionMetadata) -> None:
         with self._lock:
@@ -1084,11 +1086,6 @@ class UIStateStore:
             for ch in active_channels:
                 for tpl in self._templates_by_channel.get(ch, []):
                     row_keys_set.add((ch, tpl.unit_id))
-                buf = self._channel_buffers.get(ch)
-                if buf is not None:
-                    for uid in buf.observed_units:
-                        if uid > 0:
-                            row_keys_set.add((ch, uid))
 
             filtered_events: list[tuple[int, int, int]] = []
             for ts, ch, uid in reversed(self._raster_events):
@@ -1150,7 +1147,11 @@ class UIStateStore:
     def get_status_snapshot(self) -> StatusSnapshot:
         with self._lock:
             s = self._status
+            last = self._statistics.displayed_result()
+            e = self._statistics.current
             return StatusSnapshot(
+                as_of_sample=last.end_sample if last else e.end,
+                clock_id=last.clock_id if last else e.clock_id,
                 connected=s.connected,
                 running=s.running,
                 sorter_name=s.sorter_name,

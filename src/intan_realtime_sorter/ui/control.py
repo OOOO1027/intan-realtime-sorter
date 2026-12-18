@@ -1,0 +1,66 @@
+"""Serial writable RHX control, independent of the Qt and acquisition threads."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from typing import Literal
+
+Action = Literal["channels", "threshold"]
+
+
+class ControlQueue:
+    """Coalesce each kind of edit until the operator stops changing it."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._pending: dict[Action, tuple[float, Callable[[], None]]] = {}
+        self._results: dict[Action, str] = {}
+        self._stopping = False
+        self._thread = threading.Thread(target=self._run, name="RHXControl", daemon=True)
+        self._thread.start()
+
+    def submit(self, action: Action, command: Callable[[], None]) -> None:
+        """Keep at most one waiting command of each kind."""
+        with self._condition:
+            if not self._stopping:
+                self._results.pop(action, None)
+                self._pending[action] = (time.monotonic() + 0.075, command)
+                self._condition.notify()
+
+    def results(self) -> dict[Action, str]:
+        """Collect confirmed changes or errors without waiting for a network call."""
+        with self._condition:
+            results, self._results = self._results, {}
+            return results
+
+    def close(self) -> None:
+        """Cancel unissued edits and finish the current command before restoration."""
+        with self._condition:
+            self._stopping = True
+            self._pending.clear()
+            self._condition.notify()
+        self._thread.join()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._stopping or self._pending)
+                if self._stopping:
+                    return
+                action = min(self._pending, key=lambda k: self._pending[k][0])
+                deadline, command = self._pending[action]
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    self._condition.wait(remaining)
+                    continue
+                del self._pending[action]
+            error = ""
+            try:
+                command()
+            except Exception as exc:
+                error = str(exc)
+            with self._condition:
+                if action not in self._pending:
+                    self._results[action] = error

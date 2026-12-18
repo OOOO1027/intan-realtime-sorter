@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -54,6 +55,12 @@ def timing(
         valid += max(0, stop - first)
         ids = windows[left:right]
         occupied += len(np.unique(ids[(ids >= first) & (ids < stop)]))
+    return _summary(fs, samples, count, occupied, valid, violations, pairs)
+
+
+def _summary(
+    fs: float, samples: int, count: int, occupied: int, valid: int, violations: int, pairs: int
+) -> Timing:
     rate = count * fs / samples if samples else None
     fraction = violations / pairs if pairs else None
     chance = -math.expm1(-0.002 * rate) if rate else None
@@ -67,6 +74,116 @@ def timing(
         fraction,
         fraction / chance if pairs and chance else None,
     )
+
+
+class Exposure:
+    """Incremental sample coverage and complete windows on the epoch grid."""
+
+    def __init__(self, origin: int, fs: float) -> None:
+        self.origin = origin
+        self.fs = fs
+        self._numer, denom = float(fs).as_integer_ratio()
+        self._scale = 500 * denom
+        self.spans: list[Span] = []
+        self.samples = 0
+        self._closed_windows = 0
+
+    def window(self, t: int) -> int:
+        """Use the original rational grid, even at 22050 Hz."""
+        return (t - self.origin) * self._scale // self._numer
+
+    def _complete(self) -> int:
+        if not self.spans:
+            return 0
+        a, b = self.spans[-1]
+        return max(0, self.window(b) - self.window(a - 1) - 1)
+
+    def extend(self, start: int, end: int) -> None:
+        """Merge sorted, possibly overlapping observations for the same scope."""
+        if self.spans and start <= self.spans[-1][1]:
+            a, b = self.spans[-1]
+            if b < end:
+                self.spans[-1] = (a, end)
+                self.samples += end - b
+        else:
+            self._closed_windows += self._complete()
+            self.spans.append((start, end))
+            self.samples += end - start
+
+    @property
+    def valid(self) -> int:
+        """Count only windows whose right edge is already known."""
+        return self._closed_windows + self._complete()
+
+
+class PeakTally(NamedTuple):
+    """Evidence that stays valid when only the exposure duration changes."""
+
+    count: int
+    occupied: int
+    violations: int
+    pairs: int
+
+    def result(self, fs: float, samples: int, valid: int) -> Timing:
+        """Use the exposure at the requested sample cut, even for retired groups."""
+        return _summary(fs, samples, self.count, self.occupied, valid, self.violations, self.pairs)
+
+
+class PeakCounts:
+    """Count ordered detections, keeping only the last possibly incomplete window."""
+
+    def __init__(self, exposure: Exposure) -> None:
+        self.exposure = exposure
+        self._count = self._pairs = self._violations = self._occupied = 0
+        self._last = 0
+        self._span = -1
+        self._window: int | None = None
+
+    def _complete(self) -> bool:
+        if self._window is None:
+            return False
+        start, end = self.exposure.spans[self._span]
+        return self.exposure.window(start - 1) < self._window < self.exposure.window(end)
+
+    def add(self, sample: int) -> None:
+        """Exclude peaks outside exposure and never join pairs across gaps."""
+        spans = self.exposure.spans
+        if not spans:
+            return
+        pos = len(spans) - 1
+        if sample < spans[-1][0]:
+            pos = bisect_right(spans, (sample, math.inf)) - 1
+        if pos < 0 or sample >= spans[pos][1]:
+            return
+        if self._span == pos:
+            self._pairs += 1
+            self._violations += (sample - self._last) * 500 < self.exposure.fs
+        self._count += 1
+        win = self.exposure.window(sample)
+        if self._window != win or self._span != pos:
+            self._occupied += self._complete()
+        self._window, self._span, self._last = win, pos, sample
+
+    @property
+    def open_window(self) -> bool:
+        """Only the final window of the last span can still become complete."""
+        e = self.exposure
+        return (
+            self._window is not None
+            and self._span == len(e.spans) - 1
+            and self._window >= e.window(e.spans[-1][1])
+        )
+
+    def tally(self) -> PeakTally:
+        """Freeze counters without tying them to the current observation time."""
+        return PeakTally(
+            self._count, self._occupied + self._complete(), self._violations, self._pairs
+        )
+
+    def result(self) -> Timing:
+        """Close a partial window only when coverage has caught up."""
+        e = self.exposure
+        return self.tally().result(e.fs, e.samples, e.valid)
 
 
 def _crossing_peaks(x: np.ndarray, limits: np.ndarray, fs: float) -> np.ndarray:
