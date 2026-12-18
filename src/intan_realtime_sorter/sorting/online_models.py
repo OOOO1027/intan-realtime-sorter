@@ -64,13 +64,32 @@ class _OnlineFits:
             x, y = self._done
             return FitProgress(x, a, y, b, a + b - x - y - self._failed, self._failed)
 
-    def _learn(self, model: _RollingModel, feature: np.ndarray) -> None:
+    @property
+    def is_calibrated(self) -> bool:
+        """Check a stable set of models without nesting locks during the scan."""
+        with self._fit_lock:
+            models = tuple(self._fit_models.values())
+        return any(m.ready for m in models)
+
+    def _model_for(self, key: int, max_units: int) -> _RollingModel:
+        with self._fit_lock:
+            model = self._fit_models.get(key)
+            if model is None:
+                model = _RollingModel(self.cluster_method, max_units)
+                self._fit_models[key] = model
+            return model
+
+    def _learn(self, key: int, model: _RollingModel, feature: np.ndarray) -> None:
         # 读文件时按峰数同步生效，保持不同回放速度的标签一致。
         with self._fit_lock:
-            if not model.add(feature):
+            if self._fit_models.get(key) is not model:
                 return
-            kind = int(model.ready or model._inflight)
-            self._requested[kind] += 1
+            if model.add(feature):
+                # 初拟合发布后才把后续请求计为重拟合。旧段在途任务可能已取消。
+                kind = int(model.ready)
+                self._requested[kind] += 1
+            elif self.fit_on_peak_count or self._draining or not model.pending:
+                return
             if not self.fit_on_peak_count:
                 if not self._draining:
                     if self._executor is None:
@@ -99,13 +118,27 @@ class _OnlineFits:
     def _drain(self) -> None:
         while True:
             with self._fit_lock:
-                model = self._next_fit()
+                model = None
+                try:
+                    model = self._next_fit()
+                except Exception:
+                    logging.getLogger(__name__).exception("在线拟合取任务失败")
+                    return
+                finally:
+                    # 查空和交还派发权必须在同一次持锁中完成，避免漏掉刚到的请求。
+                    if model is None:
+                        self._draining = False
                 if model is None:
-                    self._draining = False
                     return
                 generation = self._generation
                 kind = int(model.ready)
-                args = model.take_fit()
+                try:
+                    args = model.take_fit()
+                except Exception:
+                    logging.getLogger(__name__).exception("在线拟合取快照失败")
+                    model._pending = model._inflight = False
+                    self._failed += 1
+                    continue
             try:
                 result = model._fit_snapshot(*args)
             except Exception:
@@ -114,15 +147,18 @@ class _OnlineFits:
             with self._fit_lock:
                 model._inflight = False
                 if generation == self._generation:
-                    success = model._apply_fit(result)
-                    if not success and kind == 0 and model.pending:
-                        # 在途初拟合失败，后面那次请求仍然是初拟合。
-                        self._requested[1] -= 1
-                        self._requested[0] += 1
+                    try:
+                        success = model._apply_fit(result)
+                    except Exception:
+                        logging.getLogger(__name__).exception("在线拟合发布失败")
+                        success = False
+                    if success and kind == 0 and model.pending:
+                        self._requested[0] -= 1
+                        self._requested[1] += 1
                     self._done[kind] += success
                     self._failed += not success
 
-    def cancel_fits(self) -> None:
+    def cancel_fits(self, *, clear: bool = False) -> None:
         """Drop queued work and invalidate an already running fit at an epoch cut."""
         with self._fit_lock:
             self._generation += 1
@@ -131,6 +167,8 @@ class _OnlineFits:
             self._failed = 0
             for model in self._fit_models.values():
                 model._pending = False
+            if clear:
+                self._fit_models.clear()
 
     def close(self) -> None:
         """Join this sorter's worker after dispatch has stopped."""
@@ -492,19 +530,12 @@ class OnlineGMMSorter(_OnlineSorterBase):
         self._models: dict[int, _RollingModel] = {}
         self._init_fits(self._models)
 
-    @property
-    def is_calibrated(self) -> bool:
-        return any(m.ready for m in self._models.values())
-
     def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
         raw, _, _ = self._detector.process_block(block, thresholds_uv=self._thresholds_uv)
         out: list[SpikeSnippet] = []
         for snip in raw:
             ch = int(snip.channel_index)
-            model = self._models.get(ch)
-            if model is None:
-                model = _RollingModel(self.cluster_method, self._max_units)
-                self._models[ch] = model
+            model = self._model_for(ch, self._max_units)
             uid, coords = model.predict(snip.waveform_uv)
             out.append(
                 SpikeSnippet(
@@ -515,7 +546,7 @@ class OnlineGMMSorter(_OnlineSorterBase):
                     feature_coords=coords,
                 )
             )
-            self._learn(model, snip.waveform_uv)
+            self._learn(ch, model, snip.waveform_uv)
         out.sort(key=lambda s: (s.timestamp, s.channel_index))
         return out
 
@@ -523,8 +554,7 @@ class OnlineGMMSorter(_OnlineSorterBase):
         return []
 
     def reset(self) -> None:
-        self.cancel_fits()
-        self._models.clear()
+        self.cancel_fits(clear=True)
         self._detector.reset()
 
 
@@ -552,10 +582,6 @@ class _OnlineSpatialBase(_OnlineFits, SpatialMultiChannelSorter):
         self._group_models: dict[int, _RollingModel] = {}
         self._init_fits(self._group_models)
 
-    @property
-    def is_calibrated(self) -> bool:
-        return any(m.ready for m in self._group_models.values())
-
     def calibrate(self, blocks: Sequence[WaveformBlock]) -> list[UnitTemplate]:
         return []
 
@@ -563,10 +589,7 @@ class _OnlineSpatialBase(_OnlineFits, SpatialMultiChannelSorter):
         extracted = self._extract_group_events(block, self._detector)
         out: list[SpikeSnippet] = []
         for gid, (winners, feats) in extracted.items():
-            model = self._group_models.get(gid)
-            if model is None:
-                model = _RollingModel(self.cluster_method, self._max_units_per_group)
-                self._group_models[gid] = model
+            model = self._model_for(gid, self._max_units_per_group)
             for snip, feat in zip(winners, feats):
                 uid, coords = model.predict(feat)
                 out.append(
@@ -578,7 +601,7 @@ class _OnlineSpatialBase(_OnlineFits, SpatialMultiChannelSorter):
                         feature_coords=coords,
                     )
                 )
-                self._learn(model, feat)
+                self._learn(gid, model, feat)
         out.sort(key=lambda s: (s.timestamp, s.channel_index))
         return out
 
@@ -586,8 +609,7 @@ class _OnlineSpatialBase(_OnlineFits, SpatialMultiChannelSorter):
         return []
 
     def reset(self) -> None:
-        self.cancel_fits()
-        self._group_models.clear()
+        self.cancel_fits(clear=True)
         self._detector.reset()
 
 
