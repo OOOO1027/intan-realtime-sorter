@@ -574,6 +574,13 @@ class UIStateStore:
                 if upcoming is not None:
                     self._rate_tracker = upcoming
 
+    def mark_threshold_edge(self, stats: dict) -> None:
+        """Mark a serial RHX write boundary without locking the state during I/O."""
+        with self._lock:
+            self._statistics.mark_threshold_edge(
+                stats["received_clock_id"], stats["received_sample"]
+            )
+
     def commit_batch(
         self,
         blocks: Sequence[WaveformBlock],

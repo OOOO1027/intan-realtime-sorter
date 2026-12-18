@@ -79,7 +79,7 @@ def _default_source_factory(source_key: str) -> BaseDataSource:
 
 class MainWindow(QMainWindow):
     connect_finished = Signal(int, bool, object, str)
-    disconnect_finished = Signal(int, bool, str)
+    disconnect_finished = Signal(int, bool, str, bool)
     export_finished = Signal(str, str)
 
     """Intan 1024 通道两级联动实时分选监控主窗口。"""
@@ -565,8 +565,10 @@ class MainWindow(QMainWindow):
         self._stop_rx_monitor()
         self._listen_mode = False
         self._listen_timer.stop()
-        self._worker.disconnect()
-        self._refresh_auto_threshold_label()
+        cleared = self._disconnect_and_collect_clear()
+        self._sync_threshold_controls()
+        if cleared:
+            self._finish_clear_data()
         self._connection_error = self._worker.disconnect_notice
         message = self._connection_error or "已断开数据源连接"
         self.heatmap_panel.set_filter_hint(message, is_error=bool(self._connection_error))
@@ -668,15 +670,22 @@ class MainWindow(QMainWindow):
         )
         self._op_thread.start()
 
+    def _disconnect_and_collect_clear(self) -> bool:
+        # disconnect 等控制线程退出后会摘掉队列。只交回完成的清除，撤销的排队项不清屏。
+        controls = self._worker.controls
+        self._worker.disconnect()
+        return controls is not None and controls.results().get("clear") == ""
+
     def _disconnect_worker(self, gen: int) -> None:
         error = ""
+        cleared = False
         try:
-            self._worker.disconnect()
+            cleared = self._disconnect_and_collect_clear()
             error = self._worker.disconnect_notice
             self._stop_rx_monitor()
         except Exception as exc:
             error = str(exc)
-        self.disconnect_finished.emit(gen, not error, error)
+        self.disconnect_finished.emit(gen, not error, error, cleared)
 
     def _on_connect_finished(self, gen: int, ok: bool, meta: object, message: str) -> None:
         if gen != self._op_generation:
@@ -703,7 +712,7 @@ class MainWindow(QMainWindow):
         self._show_toast(f"命令已连 {meta.source_name}（{meta.num_channels} 通道）")
         self._sync_controls_state()
 
-    def _on_disconnect_finished(self, gen: int, ok: bool, message: str) -> None:
+    def _on_disconnect_finished(self, gen: int, ok: bool, message: str, cleared: bool) -> None:
         if gen != self._op_generation:
             return
         self._op_inflight = False
@@ -711,6 +720,8 @@ class MainWindow(QMainWindow):
         self._listen_mode = False
         self._listen_timer.stop()
         self._sync_threshold_controls()
+        if cleared:
+            self._finish_clear_data()
         self._connection_error = message
         self.heatmap_panel.set_filter_hint(message or "已断开数据源连接", is_error=not ok)
         self._show_toast(message or "已断开数据源连接", success=ok)
@@ -854,7 +865,7 @@ class MainWindow(QMainWindow):
             return
         self.worker.reset_data()
         if self.worker.controls is not None:
-            self.auto_threshold_label.setText("清除中，等待读回")
+            self._show_threshold_status("清除中，等待读回")
             self._sync_controls_state()
             return
         self._finish_clear_data()
@@ -950,6 +961,7 @@ class MainWindow(QMainWindow):
                 self._report_error("控制失败", error, show_popup=False)
             if action == "channels":
                 self.spike_panel.set_channels(self._worker.active_channels)
+                self._refresh_auto_threshold_label()
             else:
                 self._sync_threshold_controls()
                 if action == "clear" and not error:
@@ -1002,29 +1014,37 @@ class MainWindow(QMainWindow):
         controls = self._worker.controls
         if controls and (controls.is_busy("threshold") or controls.is_busy("clear")):
             return
-        if not self.auto_threshold_check.isChecked():
+        automatic = self.auto_threshold_check.isChecked()
+        if not automatic and not controls:
             self._set_threshold_display(self._manual_threshold_uv)
             self._show_threshold_status("")
             return
-        values = self._worker.auto_threshold_values
-        if not values and controls:
-            # 第一秒的滚动估计尚未形成时，显示各道已确认的起始阈值。
+        missing = set()
+        if controls:
+            missing = set(self._worker.rx_stats()["threshold_unconfirmed"])
             values = {
-                ch: self._state.get_channel_threshold(ch) for ch in self._worker.active_channels
+                ch: self._state.get_channel_threshold(ch)
+                for ch in self._worker.active_channels if ch not in missing
             }
+        else:
+            values = self._worker.auto_threshold_values
+        mode = f"滚动 {self.multiplier_combo.currentData()}σ" if automatic else "手动阈值"
         if not values:
-            self._show_threshold_status(
-                f"滚动 {self.multiplier_combo.currentData()}σ · 等待电压"
-            )
+            if missing:
+                self._set_threshold_display(self._manual_threshold_uv)
+            text = mode + (" · 未确认" if missing else " · 等待电压")
+            self._show_threshold_status(text)
             return
         vals = sorted(values.values())
         lo, hi = vals[0], vals[-1]
         n = len(vals)
         median = vals[n // 2] if n % 2 else 0.5 * (vals[n // 2 - 1] + vals[n // 2])
         self._set_threshold_display(median)
-        self._show_threshold_status(
-            f"滚动 {self.multiplier_combo.currentData()}σ · {lo:.0f} ~ {hi:.0f} µV"
-        )
+        level = f"{lo:.0f} ~ {hi:.0f}" if automatic or lo != hi else f"{lo:.0f}"
+        text = f"{mode} · {level} µV"
+        if missing:
+            text += f" · {len(missing)} 道未确认"
+        self._show_threshold_status(text)
 
     def _on_right_tab_changed(self, _index: int) -> None:
         if self.right_tabs.currentWidget() is self.snaps_panel:
@@ -1256,6 +1276,8 @@ class MainWindow(QMainWindow):
         unit_counts = self._state.get_channel_unit_counts()
         if self.spike_panel.active_channels != sorted(active):
             self.spike_panel.set_channels(active)
+            if self._worker.controls is not None and not self._op_inflight:
+                self._refresh_auto_threshold_label()
 
         current_tab = self.right_tabs.currentWidget()
         if current_tab is self.row_view_page:

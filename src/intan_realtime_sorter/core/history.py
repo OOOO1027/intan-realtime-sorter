@@ -33,7 +33,10 @@ _Row = TypeVar("_Row", Event, PendingEvent)
 _CHUNK = 4096
 # 类型、采样时刻、通道、标签、模板通道或时钟段。-1 表示未定。
 _RECORD = Struct("<Bqiii")
-_KINDS = ("rhx", "local", "时钟归属不明", "已封存或早于本段", "结束时未匹配波形", "等待波形")
+_KINDS = (
+    "rhx", "local", "时钟归属不明", "已封存或早于本段", "结束时未匹配波形", "等待波形",
+    "阈值写入过渡",
+)
 
 
 class _File:

@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Literal
 
-Action = Literal["channels", "threshold", "clear"]
+Action = Literal["channels", "threshold", "clear", "rolling"]
 
 
 class ControlQueue:
@@ -26,9 +26,12 @@ class ControlQueue:
         """Keep at most one waiting command of each kind."""
         with self._condition:
             if not self._stopping:
-                if action == "clear":
-                    self._pending.pop("threshold", None)
-                    self._results.pop("threshold", None)
+                # 清除排在已经提交的手动编辑之后。自动估计不能覆盖正在执行的用户操作。
+                if action == "rolling":
+                    if self._pending.keys() - {"rolling"} or self._running not in (None, "rolling"):
+                        return
+                else:
+                    self._pending.pop("rolling", None)
                 self._results.pop(action, None)
                 self._pending[action] = (time.monotonic() + 0.075, command)
                 self._condition.notify()
@@ -73,7 +76,5 @@ class ControlQueue:
                 error = str(exc)
             with self._condition:
                 self._running = None
-                if action not in self._pending and not (
-                    action == "threshold" and "clear" in self._pending
-                ):
+                if action not in self._pending:
                     self._results[action] = error

@@ -45,7 +45,7 @@ def test_writable_follows_external_high_change() -> None:
             assert _wait_until(lambda: client.active_waveform_channels == (1,), timeout=3)
             assert _wait_until(lambda: worker.active_channels == [1], timeout=1)
             assert state.get_active_channels() == [1]
-            assert state.get_channel_threshold(1) == -70
+            assert state.get_channel_threshold(1) == server.thresholds[1] == -50
             assert _wait_until(
                 lambda: 1 in dict(state.statistics_copy().epochs[-1].coverage), timeout=2
             )
@@ -106,17 +106,17 @@ def _clear_shown(win: object) -> bool:
     return "清除中" not in win.auto_threshold_label.text()
 
 
-def test_clear_discards_unsent_threshold(qapp: object) -> None:
-    """A pending manual edit must not supersede the automatic reset."""
+def test_clear_keeps_unsent_threshold(qapp: object) -> None:
+    """Apply the pending manual edit before resetting the display."""
     with _window() as (win, server, client):
         win.auto_threshold_check.setChecked(False)
         win.threshold_spin.setValue(-91)
         win.clear_btn.click()
         assert _wait_until(lambda: _clear_shown(win), timeout=2)
-        assert server.thresholds == {0: -50, 1: -50}
-        assert win.worker.global_threshold_uv == -50
-        assert win.worker._auto_threshold_enabled
-        assert win.auto_threshold_check.isChecked() and win.threshold_spin.value() == -50
+        assert server.thresholds == {0: -91, 1: -91}
+        assert win.worker.global_threshold_uv == -91
+        assert not win.worker._auto_threshold_enabled
+        assert not win.auto_threshold_check.isChecked() and win.threshold_spin.value() == -91
 
 
 def test_disconnect_never_falls_back_to_synchronous_control(qapp: object) -> None:

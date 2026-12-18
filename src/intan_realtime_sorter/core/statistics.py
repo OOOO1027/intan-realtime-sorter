@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -481,6 +482,7 @@ class _Epoch:
     rhx_channels: frozenset[int] | None = None
     rhx_uncertain: set[int] = field(default_factory=set)
     rhx_loss: bool = False
+    rhx_paused: int = 0
     observed: set[int] = field(default_factory=set)
     stopped: dict[int, int] = field(default_factory=dict)
     masked: set[int] = field(default_factory=set)
@@ -526,6 +528,8 @@ class SessionStatisticsEngine:
         self._overflow = History[PendingEvent](self._writer)
         self._deferred: list[tuple[tuple[int, int], Sequence[PendingEvent]]] = []
         self._loss_totals: Counter = Counter()
+        # 控制队列串行写阈值，起止点交替。按设备时钟比较，兼容先到的事件和滞后的波形。
+        self._write_edges: list[tuple[int, int]] = []
         self._selection: set[int] | None = None
         self.classes: dict[int, str] = {}
         self.set_impedances({})
@@ -569,7 +573,7 @@ class SessionStatisticsEngine:
 
     def _covered_channels(self) -> set[int]:
         e = self.current
-        if e.rhx_loss or e.start is None:
+        if e.rhx_loss or e.start is None or e.end - e.start <= e.rhx_paused:
             return set()
         channels = e.rhx_channels if e.rhx_channels is not None else e.rhx.keys()
         return set(channels) - e.rhx_uncertain
@@ -659,7 +663,36 @@ class SessionStatisticsEngine:
         if e.start is None or (e.rhx_channels is None and not e.rhx[ch]):
             return None, "无独立事件覆盖"
         # 有事件输出的整段以采样时钟计时；5001 缺口和本地屏蔽均不缩短 5002。
-        return e.end - e.start, "观察中" if e.rhx[ch] else "无事件"
+        duration = e.end - e.start - e.rhx_paused
+        if not duration:
+            return None, "阈值写入过渡"
+        return duration, "观察中" if e.rhx[ch] else "无事件"
+
+    def mark_threshold_edge(self, clock: int, sample: int | None) -> None:
+        """Toggle event exclusion at the next received sample, even with queued voltage."""
+        e = self.current
+        # 尚未收到首包时没有可切的时刻。若整次操作都在首包前，两条边界相消。
+        point = (clock, sample if sample is not None else -(1 << 63))
+        if e.start is not None:
+            point = max(point, (e.clock_id, e.end))
+        edges = self._write_edges
+        if edges and point == edges[-1]:
+            edges.pop()
+        else:
+            edges.append(point)
+
+    def _paused_samples(self, clock: int, start: int, end: int) -> int:
+        # 仅扫描这批电压跨过的起止点。5001 缺口内的过渡也要从 5002 时长扣掉。
+        edges = self._write_edges
+        i = bisect_right(edges, (clock, start))
+        paused = 0
+        while i < len(edges) and edges[i] < (clock, end):
+            cut = edges[i][1]
+            if i % 2:
+                paused += cut - start
+            start = cut
+            i += 1
+        return paused + (end - start if i % 2 else 0)
 
     @property
     def pending_count(self) -> int:
@@ -715,10 +748,13 @@ class SessionStatisticsEngine:
         e = self.current
         start = int(block.timestamp_start)
         end = start + block.samples_uv.shape[1]
+        left = start if e.start is None else e.end
         if e.start is None:
             e.start = start
         elif start < e.end:
             raise ValueError("时间回退应先切换时钟段")
+        if self._write_edges:
+            e.rhx_paused += self._paused_samples(e.clock_id, left, end)
         ids = block.channel_indices.tolist()
         if not skip:
             for ch in e.observed.difference(ids):
@@ -887,6 +923,8 @@ class SessionStatisticsEngine:
                 self._pending.append(row._replace(reason="已封存或早于本段"))
             elif clock > e.clock_id or e.start is None or ts >= e.end:
                 waiting.append(row)
+            elif self._write_edges and bisect_right(self._write_edges, (clock, ts)) % 2:
+                self._pending.append(row._replace(reason="阈值写入过渡"))
             else:
                 e.events.append(Event("rhx", ts, ch, uid, None))
                 e.rhx[ch] += 1
