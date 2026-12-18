@@ -337,7 +337,6 @@ class RHXClient(BaseDataSource):
         self._resync_warning_time = 0.0
         self._waveform_resync_bytes = 0
         self._spike_resync_bytes = 0
-        self._unknown_spike_names: set[bytes] = set()
         self._waveform_resync_streak = 0
         # 接收线程内绝不写日志（AGENTS.md 红线），异常与告警先入队，由消费线程输出。
         self._pending_warnings: list[str] = []
@@ -370,6 +369,8 @@ class RHXClient(BaseDataSource):
         self._raw_sequence = {"波形": 0, "Spike": 0}
         self._raw_dropped_bytes = {"波形": 0, "Spike": 0}
         self._waveform_resync_bytes = self._spike_resync_bytes = 0
+        self._unknown_spike_names: set[bytes] = set()
+        self._spike_unknown_events = 0
         self._waveform_baseline = self._waveform_buffer.dropped_count
         self._pending_dropped_blocks = 0
         self._spike_baseline = self._spike_buffer.dropped_count
@@ -447,9 +448,11 @@ class RHXClient(BaseDataSource):
                 self._sample_rate_hz,
             )
             return self._metadata
-        except Exception:
+        except Exception as exc:
             self._restore_settings()
             self._close_command_socket()
+            if self._restore_failures or self._restore_skipped:
+                raise RHXConnectionError(f"{exc}；{self._last_error}") from exc
             raise
 
     def disconnect(self) -> None:
@@ -1434,6 +1437,7 @@ class RHXClient(BaseDataSource):
             "spike_resync_bytes": self._spike_resync_bytes,
             "waveform_dropped_blocks": confirmed_dropped,
             "pending_dropped_blocks": pending_dropped,
+            "spike_unknown_events": self._spike_unknown_events,
             "spike_dropped_events": self._spike_buffer.dropped_count - self._spike_baseline,
             "gap_samples": gap_samples,
             "timestamp_gap_samples": gap_samples - layout_gap_samples,
@@ -1875,6 +1879,7 @@ class RHXClient(BaseDataSource):
             raw_name = bytes(chunk["native_name"]).split(b"\x00", 1)[0]
             channel_index = self._raw_name_to_index.get(raw_name)
             if channel_index is None:
+                self._spike_unknown_events += 1
                 if raw_name not in self._unknown_spike_names:
                     self._unknown_spike_names.add(raw_name)
                     self._queue_warning(f"收到未知通道的 Spike 事件并已丢弃：{raw_name!r}")
