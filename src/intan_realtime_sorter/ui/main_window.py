@@ -8,6 +8,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
+from tempfile import mkdtemp
 
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -15,12 +17,16 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QSplitter,
@@ -30,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.export import describe_export, export_session_bundle
 from ..io import BaseDataSource, RHXClient
 from ..sorting import list_sorters
 from ..sorting.catalog import (
@@ -230,11 +237,15 @@ class MainWindow(QMainWindow):
 
         self.clear_btn = QPushButton("清除数据")
         self.clear_btn.setToolTip(
-            "清空当前已累积的 Spike、模板、发放率与连续波形，回到无数据状态"
+            "封存旧分段供导出，开启新分段并清空当前显示、模板和模型"
             "（不影响连接和采集）；自动阈值下会重置阈值并重新估计，手动阈值下保留当前阈值"
         )
         self.clear_btn.clicked.connect(self._on_clear_data_clicked)
         row1.addWidget(self.clear_btn)
+        self.export_btn = QPushButton("导出")
+        self.export_btn.setToolTip("导出整个会话，含清除前的分段。保存前可查看各段范围。")
+        self.export_btn.clicked.connect(self._on_export_clicked)
+        row1.addWidget(self.export_btn)
 
         row1.addWidget(self._make_vsep())
 
@@ -741,6 +752,49 @@ class MainWindow(QMainWindow):
             return
         self._sync_controls_state()
 
+    def _confirm_export(self, text: str) -> bool:
+        if len(text) < 700 and text.count("\n") < 12:
+            return QMessageBox.question(
+                self, "确认导出", text,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) == QMessageBox.StandardButton.Yes
+        # 多分段或全阵列通道表要可滚动，不能把确认按钮挤出屏幕。
+        dialog = QDialog(self)
+        dialog.setWindowTitle("确认导出")
+        layout = QVBoxLayout(dialog)
+        preview = QPlainTextEdit(text, dialog)
+        preview.setReadOnly(True)
+        layout.addWidget(preview)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(720, 460)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        return accepted
+
+    def _on_export_clicked(self) -> None:
+        report = self._state.statistics_copy()
+        if not report.epochs and not report.pending:
+            self._show_toast("暂无可导出的数据", success=False)
+            return
+        if not self._confirm_export(describe_export(report)):
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择导出目录")
+        if not folder:
+            return
+        try:
+            path = Path(mkdtemp(dir=folder, prefix=f"session_{report.session_id}_"))
+            export_session_bundle(path, report)
+        except (OSError, ValueError) as exc:
+            self._report_error("导出失败", str(exc))
+            return
+        self._show_toast(f"已导出 {len(report.epochs)} 段至 {path}", duration_ms=5000)
+
     def _on_clear_data_clicked(self) -> None:
         for dlg in list(self._detail_dialogs.values()):
             dlg.close()
@@ -750,7 +804,6 @@ class MainWindow(QMainWindow):
         if auto_threshold:
             # 自动阈值：回到初始阈值，让后台按清除后的新数据重新估计；
             # 手动阈值下则保留用户当前设置，不清除时也不改动。
-            self.worker.set_global_threshold(self._manual_threshold_uv)
             self._set_threshold_display(self._manual_threshold_uv)
         self._last_calibrating = False
         self.spike_panel.reset_data()
@@ -989,6 +1042,11 @@ class MainWindow(QMainWindow):
         detail = (
             stats.get("stream_error") or stats.get("threshold_warning") or self._connection_error
         )
+        if "replay_pass" in stats:
+            detail = (
+                f"第 {stats['replay_pass']} 圈 · {self._worker.playback_seconds():.2f}"
+                f" / {stats['duration_s']:.2f} 秒"
+            )
         if state == "等首包":
             detail = f"{stats['waveform_port']} 波形"
         text = f"{state} · {detail}" if detail else state
@@ -1047,7 +1105,10 @@ class MainWindow(QMainWindow):
         self._last_calibrating = status.calibrating
         self.fps_label.setText(f"UI 刷新: {self._fps_ema:.1f} FPS")
         self.latency_label.setText(f"分选延迟: {status.avg_batch_latency_ms:.2f} ms")
-        self.dropped_label.setText(f"丢帧数: {status.dropped_count} 块")
+        losses = f"丢帧数: {status.dropped_count} 块"
+        if status.pending_event_count:
+            losses += f" · 待确认 {status.pending_event_count} 条事件"
+        self.dropped_label.setText(losses)
         self.artifact_label.setText(f"伪迹抑制: {status.suppressed_artifact_count}")
         self.active_ch_label.setText(
             f"激活通道: {status.active_channel_count} / {status.total_channels}"

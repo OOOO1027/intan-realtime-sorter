@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import numpy as np
 from sklearn.decomposition import PCA
@@ -239,6 +240,14 @@ def detect_spikes_in_block(
     return snippets
 
 
+class DetectionContext(NamedTuple):
+    tail: np.ndarray
+    channels: np.ndarray
+    end: int
+    next_cross: int
+    next_allowed: dict[int, int]
+
+
 class _StreamingBlockDetector:
     """跨块连续 Spike 检波器：通过尾部重叠缓存消除块边界漏检与重复触发。"""
 
@@ -269,6 +278,8 @@ class _StreamingBlockDetector:
         self._tail_ts_start: int = 0
         self._tail_end_ts: int = 0
         self._next_cross_ts: int = 0
+        self.lookahead: WaveformBlock | None = None
+        self._segment_start: int | None = None
         self._channel_indices: np.ndarray | None = None
         self._next_allowed_ts: dict[int, int] = {}
         self._recent_event_ts: list[tuple[int, int]] = []
@@ -283,6 +294,8 @@ class _StreamingBlockDetector:
         self._tail_ts_start = 0
         self._tail_end_ts = 0
         self._next_cross_ts = 0
+        self.lookahead = None
+        self._segment_start = None
         self._channel_indices = None
         self._next_allowed_ts.clear()
         self._recent_event_ts.clear()
@@ -390,12 +403,24 @@ class _StreamingBlockDetector:
             combined_ts_start = int(block.timestamp_start)
             min_cross_idx = self.pre_samples
 
+        # 仅借下一批真实的峰后窗。预读部分不计入本块长度，不重复提交。
+        data_len = combined.shape[1]
+        following, self.lookahead = self.lookahead, None
+        if (
+            following is not None
+            and following.timestamp_start == combined_ts_start + data_len
+            and np.array_equal(block.channel_indices, following.channel_indices)
+        ):
+            after = following.samples_uv[:, : self.post_samples - 1]
+            combined = np.concatenate([combined, after], axis=1)
         comb_len = combined.shape[1]
         safe_cross_end = max(
             min_cross_idx,
-            comb_len - self.post_samples - self.peak_search_window,
+            comb_len - self.post_samples + 1,
         )
 
+        # 搜索窗不长于峰后窗。先找真实谷底，仅把峰后样点仍不足的越线留到下块。
+        next_cross = safe_cross_end
         snippets: list[SpikeSnippet] = []
         if safe_cross_end > min_cross_idx and comb_len >= self.pre_samples + self.post_samples:
             thr_arr = _build_threshold_array(block.channel_indices, thresholds_uv)
@@ -413,9 +438,14 @@ class _StreamingBlockDetector:
                         continue
 
                     trace = combined[row_idx]
-                    local_end = min(comb_len - self.post_samples, idx + self.peak_search_window)
+                    local_end = idx + self.peak_search_window
                     peak_idx = idx + int(np.argmin(trace[idx:local_end]))
+                    if peak_idx + self.post_samples > comb_len:
+                        next_cross = min(next_cross, idx)
+                        continue
                     peak_ts = combined_ts_start + peak_idx
+                    if self._segment_start is not None and peak_ts < self._segment_start:
+                        continue
                     self._next_allowed_ts[ch_idx] = peak_ts + self.refractory_samples
 
                     start = peak_idx - self.pre_samples
@@ -437,15 +467,47 @@ class _StreamingBlockDetector:
                         )
                     )
 
-        keep_len = min(comb_len, self._tail_len)
-        self._tail = combined[:, comb_len - keep_len :].copy()
-        self._tail_ts_start = combined_ts_start + (comb_len - keep_len)
-        self._tail_end_ts = combined_ts_start + comb_len
-        self._next_cross_ts = combined_ts_start + safe_cross_end
+        keep_len = min(data_len, self._tail_len)
+        self._tail = combined[:, data_len - keep_len : data_len].copy()
+        self._tail_ts_start = combined_ts_start + (data_len - keep_len)
+        self._tail_end_ts = combined_ts_start + data_len
+        self._next_cross_ts = combined_ts_start + next_cross
         self._channel_indices = block.channel_indices.copy()
 
         snippets = self._filter_coincident_artifacts(snippets, num_channels)
         return snippets, combined, combined_ts_start
+
+
+def set_lookahead(sorter: BaseSpikeSorter, following: WaveformBlock | None) -> None:
+    """Allow a built-in detector to finish complete troughs before a possible cut."""
+    detector = getattr(sorter, "_detector", None)
+    if isinstance(detector, _StreamingBlockDetector):
+        detector.lookahead = following
+
+
+def detection_context(sorter: BaseSpikeSorter) -> DetectionContext | None:
+    """Keep voltage context and refractory times, never labels or a fitted model."""
+    d = getattr(sorter, "_detector", None)
+    if not isinstance(d, _StreamingBlockDetector) or d._tail is None:
+        return None
+    return DetectionContext(
+        d._tail, d._channel_indices, d._tail_end_ts, d._next_cross_ts, d._next_allowed_ts.copy()
+    )
+
+
+def begin_segment(sorter: BaseSpikeSorter, context: DetectionContext | None = None) -> None:
+    """Continue the signal across a model change without emitting earlier troughs."""
+    d = getattr(sorter, "_detector", None)
+    if not isinstance(d, _StreamingBlockDetector):
+        return
+    d.reset()
+    if context is not None:
+        d._tail = context.tail
+        d._tail_ts_start = context.end - context.tail.shape[1]
+        d._tail_end_ts = d._segment_start = context.end
+        d._next_cross_ts = context.next_cross
+        d._channel_indices = context.channels
+        d._next_allowed_ts = context.next_allowed
 
 
 def compute_isi_violation_rate(

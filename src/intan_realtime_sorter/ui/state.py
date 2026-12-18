@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ..core.statistics import SessionSnapshot, SessionStatisticsEngine
 from ..core.types import (
     AcquisitionMetadata,
     ChannelConfig,
@@ -358,6 +359,7 @@ class StatusSnapshot:
     last_batch_latency_ms: float = 0.0
     avg_batch_latency_ms: float = 0.0
     dropped_count: int = 0
+    pending_event_count: int = 0
     active_channel_count: int = 0
     total_channels: int = 1024
     calibrated_channel_count: int = 0
@@ -516,6 +518,46 @@ class UIStateStore:
             total_channels=num_channels,
         )
 
+        self._statistics = SessionStatisticsEngine(
+            sample_rate_hz, self._channels, 0, self._status.sorter_name
+        )
+
+    def statistics_copy(self) -> SessionSnapshot:
+        """Capture all sealed segments and the latest fully committed batch."""
+        with self._lock:
+            return self._statistics.snapshot(self._channel_thresholds)
+
+    def new_epoch(
+        self, reason: str, algorithm: str | None = None,
+        clock_id: int | None = None, replay_pass: int | None = None,
+    ) -> None:
+        """Seal the current evidence before any detector or display reset."""
+        with self._lock:
+            self._statistics.new_epoch(
+                self._channel_thresholds, algorithm or self._status.sorter_name,
+                reason, clock_id, replay_pass,
+            )
+            if reason == "rewind":
+                self._clear_display()
+
+    def commit_batch(
+        self, blocks: Sequence[WaveformBlock], snippets: Sequence[SpikeSnippet],
+        events: Sequence[tuple[int | None, SpikeEvent]],
+        template_channels: Sequence[int | None] | None,
+        losses: dict, skip: str = "",
+    ) -> None:
+        """Publish voltage coverage, both event streams and diagnostics atomically."""
+        with self._lock:
+            self._statistics.record_losses(losses)
+            if skip:
+                self._statistics.record_skipped_batch(blocks, skip, len(snippets))
+            else:
+                self.record_trace_blocks(blocks)
+                self.record_snippets(snippets, template_channels)
+            accepted = self._statistics.record_events(events)
+            if accepted:
+                self.record_spike_events(accepted)
+
     def set_metadata(self, metadata: AcquisitionMetadata) -> None:
         with self._lock:
             self._num_channels = metadata.num_channels
@@ -536,10 +578,22 @@ class UIStateStore:
             else:
                 self._rate_tracker.clear()
             self._status.total_channels = metadata.num_channels
+            self._statistics = SessionStatisticsEngine(
+                self._sample_rate_hz, self._channels, self._statistics.session_id + 1,
+                self._status.sorter_name,
+            )
+            self._channel_thresholds.clear()
+            self._clear_display()
 
     def clear_data(self) -> None:
         """清空已累积的 Spike/模板/发放率/连续波形，保留连接、通道和运行状态。"""
         with self._lock:
+            self.new_epoch("clear")
+            self._clear_display()
+
+    def _clear_display(self) -> None:
+        with self._lock:
+            self._raster_version += 1
             self._channel_buffers.clear()
             self._templates_by_channel.clear()
             self._template_version += 1
@@ -611,10 +665,15 @@ class UIStateStore:
                 if ev.timestamp > self._latest_timestamp:
                     self._latest_timestamp = ev.timestamp
 
-    def record_snippets(self, snippets: Sequence[SpikeSnippet]) -> None:
+    def record_snippets(
+        self, snippets: Sequence[SpikeSnippet],
+        template_channels: Sequence[int | None] | None = None,
+    ) -> None:
+        """Store waveform evidence and update the bounded display buffers."""
         if not snippets:
             return
         with self._lock:
+            self._statistics.record_snippets(snippets, template_channels)
             for snip in snippets:
                 buf = self._channel_buffers.get(snip.channel_index)
                 if buf is None:
@@ -687,6 +746,7 @@ class UIStateStore:
         with self._lock:
             appended = False
             for block in blocks:
+                self._statistics.record_block(block)
                 for row_idx, ch_raw in enumerate(block.channel_indices.tolist()):
                     ch = int(ch_raw)
                     row = block.samples_uv[row_idx].astype(np.float32, copy=True)
@@ -762,6 +822,8 @@ class UIStateStore:
         self, sorter_name: str, sorter_display_name: str, is_calibrated: bool
     ) -> None:
         with self._lock:
+            if self._statistics.current.start is None:
+                self._statistics.current.algorithm = sorter_name
             self._status.sorter_name = sorter_name
             self._status.sorter_display_name = sorter_display_name
             self._status.is_calibrated = is_calibrated
@@ -1005,6 +1067,7 @@ class UIStateStore:
                 last_batch_latency_ms=s.last_batch_latency_ms,
                 avg_batch_latency_ms=s.avg_batch_latency_ms,
                 dropped_count=s.dropped_count,
+                pending_event_count=self._statistics.pending_count,
                 active_channel_count=s.active_channel_count,
                 total_channels=s.total_channels,
                 calibrated_channel_count=s.calibrated_channel_count,

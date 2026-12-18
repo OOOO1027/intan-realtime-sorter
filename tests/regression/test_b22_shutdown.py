@@ -122,42 +122,54 @@ def test_calibration_cannot_deadlock_a_concurrent_threshold_change() -> None:
     from intan_realtime_sorter.ui.worker import AcquisitionWorker
 
     worker = AcquisitionWorker(UIStateStore(1))
-    worker._calib_requested = True
-    worker._calib_start_t = time.monotonic() - 5
-    block = WaveformBlock(0, 30000, np.array([0], np.int32), np.zeros((1, 128), np.float32))
+    worker.connect(MockDataSource(num_channels=1))
+    original = worker._sorter
     fitting, ui_ready, retry = threading.Event(), threading.Event(), threading.Event()
     control = worker._control_lock
 
     class Gate:
         def __enter__(self) -> None:
             """Expose the second acquisition attempt without changing lock ownership."""
-            if threading.current_thread() is thread and fitting.is_set():
+            if threading.current_thread() is worker._thread and fitting.is_set():
                 retry.set()
             control.acquire()
 
         def __exit__(self, *args: object) -> None:
             """Schedule the UI after calibration has collected its blocks."""
             control.release()
-            if threading.current_thread() is thread and not fitting.is_set():
+            if (
+                threading.current_thread() is worker._thread
+                and worker._calib_task is not None
+                and not fitting.is_set()
+            ):
                 fitting.set()
                 ui_ready.wait(2)
 
     worker._control_lock = Gate()
-    thread = threading.Thread(target=worker._handle_calibration_step, args=([block],))
-    thread.start()
+    worker.start_acquisition()
+    thread = worker._thread
+    assert thread is not None
     try:
+        worker.request_calibration(0.1, 1)
         assert fitting.wait(1)
         with control:
+            # 副本拟合必须能在界面持锁时完成，等轮询线程下一次取锁才能应用。
+            assert worker._calib_task is not None and worker._calib_model is not original
+            worker._calib_task.result(timeout=1)
             ui_ready.set()
             assert retry.wait(1)
             # 用限时取锁看能否继续改阈值，旧版互等时也能退出测试。
             assert worker._sorter_lock.acquire(timeout=0.5), "lock inversion"
             try:
                 worker.set_global_threshold(-55)
+                assert worker.state.get_channel_threshold(0) == -55
+                assert worker._calib_task is None
             finally:
                 worker._sorter_lock.release()
     finally:
         ui_ready.set()
+        worker._stop_event.set()
         thread.join(2)
         assert not thread.is_alive()
         worker.disconnect()
+        assert worker._sorter is original

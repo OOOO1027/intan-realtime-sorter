@@ -5,13 +5,14 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
-from ..core.types import AcquisitionMetadata, WaveformBlock
+from ..core.types import AcquisitionMetadata, SpikeEvent, UnitTemplate, WaveformBlock
 from ..io.base import BaseDataSource
 from ..sorting import BaseSpikeSorter, create_sorter
+from ..sorting.online_sorter import begin_segment, detection_context, set_lookahead
 from .state import UIStateStore
 
 
@@ -31,7 +32,14 @@ class AcquisitionWorker:
     ) -> None:
         self._state = state
         self._control_lock = threading.RLock()
+        # 校准与界面调参统一先取控制锁，再取分选锁。后台拟合只操作副本，不取这两把锁。
         self._sorter_lock = threading.RLock()
+        # 读取不占控制锁；从首次派发到整批提交与所有控制操作互斥。
+        self._clock_id = 0
+        self._replay_pass = 1
+        self._last_end: int | None = None
+        self._prior_end: int | None = None
+        self._ended = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -61,19 +69,20 @@ class AcquisitionWorker:
 
         # 校准状态仅受 _control_lock 保护
         self._calib_requested = False
-        self._calib_generation = 0
         self._calib_start_t: float | None = None
         self._calib_duration_s: float = 2.5
         self._calib_min_blocks: int = 16
         self._calib_blocks: list[WaveformBlock] = []
+        self._calib_pool: ThreadPoolExecutor | None = None
+        self._calib_task: Future[list[UnitTemplate]] | None = None
+        self._calib_model: BaseSpikeSorter | None = None
 
     def set_artifact_rejection(self, enabled: bool) -> None:
         """开/关跨通道同步伪迹抑制。"""
         flag = bool(enabled)
         with self._control_lock:
             self._reject_coincident_artifacts = flag
-            with self._sorter_lock:
-                self._apply_artifact_rejection_locked(self._sorter)
+            self._apply_artifact_rejection_locked(self._sorter)
 
     def _apply_artifact_rejection_locked(self, sorter: BaseSpikeSorter) -> None:
         setter = getattr(sorter, "set_coincident_artifact_rejection", None)
@@ -126,6 +135,11 @@ class AcquisitionWorker:
             meta = source.connect()
             self._source = source
             self._metadata = meta
+            self._clock_id = 0
+            self._replay_pass = 1
+            self._last_end = self._prior_end = None
+            self._ended = False
+            self._sorter.reset()
             self._state.set_metadata(meta)
 
             valid_active = [ch for ch in self._active_channels if 0 <= ch < meta.num_channels]
@@ -147,13 +161,12 @@ class AcquisitionWorker:
                 }
             )
 
-            with self._sorter_lock:
-                self._sorter.configure(
-                    sample_rate_hz=meta.sample_rate_hz,
-                    thresholds_uv=self._global_threshold_uv,
-                )
-                for ch in valid_active:
-                    self._sorter.set_channel_threshold(ch, self._global_threshold_uv)
+            self._sorter.configure(
+                sample_rate_hz=meta.sample_rate_hz,
+                thresholds_uv=self._global_threshold_uv,
+            )
+            for ch in valid_active:
+                self._sorter.set_channel_threshold(ch, self._global_threshold_uv)
 
             self._state.set_connection_state(connected=True, running=False)
             self._state.set_error("")
@@ -166,7 +179,6 @@ class AcquisitionWorker:
         with self._control_lock:
             source, self._source = self._source, None
             self._auto_threshold_values.clear()
-            self._calib_generation += 1
             self._state.set_connection_state(connected=False, running=False)
         if source is not None:
             source.disconnect()
@@ -189,6 +201,8 @@ class AcquisitionWorker:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._source.set_active_waveform_channels(self._active_channels)
+            self._ended = False
+            begin_segment(self._sorter, detection_context(self._sorter))
             self._source.start_acquisition()
             self._sync_source_channels(self._source)
             self._auto_threshold_blocks.clear()
@@ -209,35 +223,57 @@ class AcquisitionWorker:
         with self._control_lock:
             self._stop_event.set()
             thread = self._thread
-
-        if thread is not None and thread.is_alive():
+        if thread is not None:
             thread.join()
-
         with self._control_lock:
-            self._thread = None
-            try:
-                if self._source is not None:
-                    self._source.stop_acquisition()
-            except NotImplementedError:
-                pass
-            finally:
-                with self._sorter_lock:
-                    self._finish_fits()
-            self._calib_requested = False
-            self._calib_blocks.clear()
+            if self._thread is thread:
+                self._thread = None
+
+    def _finish_acquisition(self, source: BaseDataSource, ended: bool) -> None:
+        # 轮询线程负责收尾，直到数据源、校准、在线拟合全部退出才报告结束。
+        try:
+            source.stop_acquisition()
+        except NotImplementedError:
+            pass
+        except Exception as exc:
+            self._state.set_error(f"停止采集失败：{exc}")
+        if self._calib_pool is not None:
+            self._calib_pool.shutdown(wait=True, cancel_futures=True)
+            self._calib_pool = None
+        with self._control_lock:
+            self._cancel_calibration()
+            self._finish_fits()
+            if hasattr(source, "poll_clocked_events"):
+                # 停止后不再派发新工作，逐项记明解码队列中剩余的已确认数据。
+                stats = self.rx_stats()
+                blocks = source.poll_clocked_waveforms(stats["waveform_ring"])
+                events = source.poll_clocked_events(stats["spike_ring"])
+                self._ingest(blocks, events, source, stopping=True)
+            else:
+                # 最后一次预读也可能产生事件。停流后再取完，不能把它们留到下次启动。
+                while True:
+                    try:
+                        tail = source.poll_spike_events(max_events=4096)
+                    except Exception as exc:
+                        self._state.set_error(f"读取末尾事件异常：{exc}")
+                        break
+                    if tail:
+                        self._ingest([], self._tag_events(tail, []), source, stopping=True)
+                    if len(tail) < 4096:
+                        break
+            self._state.update_metrics(None, source.get_dropped_count())
+            self._state.new_epoch("end" if ended else "stop")
+            self._ended = ended
             self._state.set_calibration_status(
                 calibrating=False,
                 progress=100 if self._sorter.is_calibrated else 0,
                 message="已校准" if self._sorter.is_calibrated else "未校准",
             )
-            self._state.set_connection_state(
-                connected=self._source is not None and self._source.is_connected(),
-                running=False,
-            )
+            self._state.set_connection_state(connected=source.is_connected(), running=False)
 
     def set_active_channels(self, channel_indices: Sequence[int]) -> None:
         """动态切换高通波形流激活通道列表（支持跨 Port 离散通道）。"""
-        with self._control_lock:
+        with self._control_lock, self._sorter_lock:
             total = self._metadata.num_channels if self._metadata is not None else 1024
             cleaned: list[int] = []
             seen: set[int] = set()
@@ -262,55 +298,41 @@ class AcquisitionWorker:
 
             self._active_channels = cleaned
             self._state.set_active_channels(cleaned)
-            with self._sorter_lock:
-                for ch in cleaned:
-                    self._sorter.set_channel_threshold(
-                        ch, self._effective_threshold(ch, self._global_threshold_uv)
-                    )
+            for ch in cleaned:
+                self._sorter.set_channel_threshold(
+                    ch, self._effective_threshold(ch, self._global_threshold_uv)
+                )
             self._state.set_channel_thresholds(
-                {
-                    ch: self._effective_threshold(ch, self._global_threshold_uv)
-                    for ch in cleaned
-                }
+                {ch: self._effective_threshold(ch, self._global_threshold_uv) for ch in cleaned}
             )
 
     def set_global_threshold(self, threshold_uv: float) -> None:
         """同步调整当前分选器与数据源的全局检波阈值（µV）。"""
         thr = float(threshold_uv)
-        with self._control_lock:
+        with self._control_lock, self._sorter_lock:
+            if thr != self._global_threshold_uv:
+                self._threshold_boundary("manual_threshold")
             self._global_threshold_uv = thr
             active = list(self._active_channels)
             self._apply_threshold_to_source_locked(active, thr)
-            self._state.set_channel_thresholds({ch: thr for ch in active})
-            with self._sorter_lock:
-                for ch in active:
-                    self._sorter.set_channel_threshold(ch, thr)
+            self._state.set_channel_thresholds(
+                {ch: self._effective_threshold(ch, thr) for ch in active}
+            )
+            for ch in active:
+                self._sorter.set_channel_threshold(ch, self._effective_threshold(ch, thr))
 
-    def switch_sorter(
-        self, sorter_name: str, max_units: int | None = None
-    ) -> BaseSpikeSorter:
+    def switch_sorter(self, sorter_name: str, max_units: int | None = None) -> BaseSpikeSorter:
         """运行中热切换 BaseSpikeSorter 插件并清空旧分选状态。"""
-        with self._control_lock:
+        with self._control_lock, self._sorter_lock:
             max_units = self._max_clusters if max_units is None else max(1, int(max_units))
             self._max_clusters = max_units
             new_sorter = self._make_sorter(sorter_name, max_units)
-            sr = self._metadata.sample_rate_hz if self._metadata is not None else 30000.0
-            active = list(self._active_channels)
-            thr = self._global_threshold_uv
-
-            # 取消任何进行中的校准，防止旧校准回写覆盖新插件
-            self._calib_requested = False
-            self._calib_blocks.clear()
-            self._calib_generation += 1
-
-            with self._sorter_lock:
-                new_sorter.configure(sample_rate_hz=sr, thresholds_uv=thr)
-                for ch in active:
-                    new_sorter.set_channel_threshold(ch, thr)
-                self._finish_fits()
-                self._sorter = new_sorter
-                self._apply_artifact_rejection_locked(new_sorter)
-
+            self._configure_model(new_sorter)
+            self._cancel_calibration()
+            self._state.new_epoch("algorithm", new_sorter.name)
+            self._finish_fits()
+            begin_segment(new_sorter, detection_context(self._sorter))
+            self._sorter = new_sorter
             self._state.clear_sorting_state()
             self._state.set_sorter_info(
                 new_sorter.name,
@@ -345,7 +367,10 @@ class AcquisitionWorker:
         with self._control_lock:
             source = self._source
         if source is not None and hasattr(source, "rx_stats"):
-            return dict(source.rx_stats())
+            stats = dict(source.rx_stats())
+            if self._ended:
+                stats["connection_state"] = "已结束"
+            return stats
         return {}
 
     def get_recv_buffer_bytes(self) -> int:
@@ -363,34 +388,37 @@ class AcquisitionWorker:
             return bool(source.set_recv_buffer_bytes(int(value)))
         return True
 
+    def _configure_model(self, model: BaseSpikeSorter) -> None:
+        model.configure(self._state.sample_rate_hz, self._global_threshold_uv)
+        for ch in self._active_channels:
+            model.set_channel_threshold(
+                ch, self._effective_threshold(ch, self._global_threshold_uv)
+            )
+        self._apply_artifact_rejection_locked(model)
+
+    def _cancel_calibration(self) -> None:
+        self._calib_requested = False
+        self._calib_blocks.clear()
+        if self._calib_task is not None:
+            self._calib_task.cancel()
+        self._calib_task = self._calib_model = None
+
     def reset_data(self) -> None:
-        """清空已累积的波形/Spike/模板与分选模型，保留采集连接和运行状态。"""
+        """Seal completed results, clear the display and relearn automatic thresholds."""
         with self._control_lock:
-            self._calib_requested = False
-            self._calib_generation += 1
-            self._calib_blocks.clear()
-            # 清除后按“全新开始”处理：自动阈值也重新采样，而不是沿用旧阈值。
-            self._auto_threshold_values.clear()
+            self._state.clear_data()
+            self._cancel_calibration()
+            self._finish_fits()
+            context = detection_context(self._sorter)
+            self._sorter.reset()
+            begin_segment(self._sorter, context)
             self._auto_threshold_blocks.clear()
             self._auto_threshold_start_t = None
             self._auto_threshold_done = False
+            self._auto_threshold_values.clear()
+            if self._auto_threshold_enabled:
+                self.set_global_threshold(self._global_threshold_uv)
             source = self._source
-            if source is not None and source.is_connected():
-                # 丢弃接收线程里尚未消费的旧帧，避免清除后立刻又冒出旧数据
-                for _ in range(4):
-                    try:
-                        old_blocks = source.poll_waveform_blocks(max_blocks=10000)
-                        old_events = source.poll_spike_events(max_events=10000)
-                    except Exception:
-                        break
-                    if not old_blocks and not old_events:
-                        break
-            with self._sorter_lock:
-                self._sorter.reset()
-            self._state.clear_data()
-            connected = source is not None and source.is_connected()
-            running = self.is_running and getattr(source, "connection_state", "正常") == "正常"
-            self._state.set_connection_state(connected=connected, running=running)
             dropped = source.get_dropped_count() if source is not None else 0
             self._state.update_metrics(None, dropped)
 
@@ -399,7 +427,7 @@ class AcquisitionWorker:
         with self._control_lock:
             if self._source is None or not self._source.is_connected() or not self.is_running:
                 raise RuntimeError("请先连接数据源并开始采集，再执行校准分选。")
-            self._calib_generation += 1
+            self._cancel_calibration()
             self._calib_requested = True
             self._calib_start_t = time.monotonic()
             self._calib_duration_s = max(0.1, float(duration_s))
@@ -423,18 +451,17 @@ class AcquisitionWorker:
             return
         for ch in channels:
             try:
-                self._source.set_channel_threshold(
-                    ch, self._effective_threshold(ch, threshold_uv)
-                )
+                self._source.set_channel_threshold(ch, self._effective_threshold(ch, threshold_uv))
             except NotImplementedError:
                 break
 
     def set_auto_threshold(self, enabled: bool) -> None:
         """开启/关闭逐通道噪声阈值；关闭时把手动阈值重新写回数据源与分选器。"""
-        with self._control_lock:
+        with self._control_lock, self._sorter_lock:
             enabled = bool(enabled)
             if enabled == self._auto_threshold_enabled:
                 return
+            self._threshold_boundary("auto_on" if enabled else "auto_off")
             self._auto_threshold_enabled = enabled
             self._auto_threshold_blocks.clear()
             self._auto_threshold_start_t = time.monotonic()
@@ -444,12 +471,9 @@ class AcquisitionWorker:
             self._auto_threshold_values.clear()
             active = list(self._active_channels)
             self._apply_threshold_to_source_locked(active, self._global_threshold_uv)
-            self._state.set_channel_thresholds(
-                {ch: self._global_threshold_uv for ch in active}
-            )
-            with self._sorter_lock:
-                for ch in active:
-                    self._sorter.set_channel_threshold(ch, self._global_threshold_uv)
+            self._state.set_channel_thresholds({ch: self._global_threshold_uv for ch in active})
+            for ch in active:
+                self._sorter.set_channel_threshold(ch, self._global_threshold_uv)
 
     @staticmethod
     def _robust_noise_sigma(samples: np.ndarray) -> float:
@@ -491,69 +515,187 @@ class AcquisitionWorker:
             self._active_channels = list(channels)
             self._state.set_active_channels(channels)
 
+    def _threshold_boundary(self, reason: str) -> None:
+        self._state.new_epoch(reason)
+        # 阈值改变后，不能再把上段尾部尚不完整的波形按新阈值记入下一段。
+        begin_segment(self._sorter, detection_context(self._sorter))
+        if self._calib_task is not None:
+            self._cancel_calibration()
+            self._state.set_calibration_status(False, 0, "阈值已变，请重新校准")
+
     def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
-            with self._control_lock:
-                source = self._source
-
-            if source is None or not source.is_connected():
-                self._state.set_connection_state(connected=False, running=False)
-                self._state.set_error(getattr(source, "last_error", None) or "数据源已断开")
-                return
-            connection = getattr(source, "connection_state", None)
-            if connection is not None:
-                self._state.set_connection_state(connected=True, running=connection == "正常")
-                with self._control_lock:
-                    self._sync_source_channels(source)
-
-            try:
-                events = source.poll_spike_events(max_events=4096)
-                if events:
-                    self._state.record_spike_events(events, now_s=time.monotonic())
-
-                blocks = source.poll_waveform_blocks(max_blocks=32)
-            except Exception as exc:  # pragma: no cover - 运行时异常保护
-                self._state.set_error(f"采集读取异常：{exc}")
-                time.sleep(0.02)
-                continue
-
-            if self._stop_event.is_set():
-                break
-            if blocks:
-                if connection is None:
-                    self._state.set_connection_state(connected=True, running=True)
-                self._state.record_trace_blocks(blocks)
-                self._maybe_apply_auto_threshold(blocks, source)
-
-            self._handle_calibration_step(blocks)
-
-            if not blocks:
-                if events or connection == "部分数据流中断":
-                    self._state.update_metrics(None, source.get_dropped_count())
-                if not events:
-                    time.sleep(0.005)
-                continue
-
-            t_start = time.perf_counter()
-            collected_snippets = []
-            with self._sorter_lock:
-                sorter = self._sorter
-                for block in blocks:
-                    if self._stop_event.is_set():
+        source = self._source
+        assert source is not None
+        ended = False
+        upcoming = []
+        clocked = hasattr(source, "poll_clocked_waveforms")
+        read = source.poll_clocked_waveforms if clocked else source.poll_waveform_blocks
+        try:
+            while upcoming or not self._stop_event.is_set():
+                if not upcoming and not source.is_connected():
+                    self._state.set_error(getattr(source, "last_error", None) or "数据源已断开")
+                    break
+                connection = getattr(source, "connection_state", None)
+                if connection is not None:
+                    self._state.set_connection_state(connected=True, running=connection == "正常")
+                    with self._control_lock:
+                        self._sync_source_channels(source)
+                packet, upcoming = upcoming or read(max_blocks=32), []
+                blocks = packet if clocked else self._tag_waveforms(packet, source)
+                try:
+                    if hasattr(source, "poll_clocked_events"):
+                        events = source.poll_clocked_events(max_events=4096)
+                    else:
+                        events = self._tag_events(source.poll_spike_events(max_events=4096), blocks)
+                except Exception as exc:
+                    self._state.set_error(f"读取事件异常：{exc}")
+                    events = []
+                # 预读一批真实波形。首尾不连续或已经到文件边界时绝不借用。
+                lookahead = None
+                read_error = None
+                if blocks and not getattr(source, "at_pass_end", False):
+                    deadline = time.monotonic() + 0.02
+                    while not self._stop_event.is_set():
+                        try:
+                            upcoming = read(max_blocks=32)
+                        except Exception as exc:
+                            # 先交完已取到的批次，再报下一次读取失败。
+                            read_error = exc
+                            break
+                        if upcoming or time.monotonic() >= deadline:
+                            break
+                        self._stop_event.wait(0.001)
+                    if upcoming:
+                        if not clocked:
+                            lookahead = upcoming[0]
+                        elif upcoming[0][0] == blocks[-1][0]:
+                            lookahead = upcoming[0][1]
+                with self._control_lock, self._sorter_lock:
+                    stopping = self._stop_event.is_set()
+                    if blocks and connection is None:
+                        self._state.set_connection_state(connected=True, running=True)
+                    if blocks or events:
+                        self._ingest(blocks, events, source, stopping, lookahead)
+                    if not blocks and (events or connection == "部分数据流中断"):
+                        self._state.update_metrics(None, source.get_dropped_count())
+                    if read_error is not None:
+                        self._state.set_error(f"读取波形异常：{read_error}")
                         break
-                    collected_snippets.extend(sorter.process_block(block))
-            latency_ms = (time.perf_counter() - t_start) * 1000.0
+                    ended = not upcoming and bool(getattr(source, "ended", False))
+                    if ended or stopping:
+                        if upcoming:
+                            rest = upcoming if clocked else self._tag_waveforms(upcoming, source)
+                            self._ingest(rest, [], source, stopping=True)
+                        break
+                    self._handle_calibration_step()
+                if not blocks and not events:
+                    self._stop_event.wait(0.005)
+        except Exception as exc:
+            self._state.set_error(f"采集异常：{exc}")
+        finally:
+            self._finish_acquisition(source, ended)
 
-            if collected_snippets:
-                self._state.record_snippets(collected_snippets)
-            self._state.update_metrics(latency_ms, source.get_dropped_count())
-            suppressed = int(getattr(self._sorter, "suppressed_artifact_count", 0))
-            self._state.set_suppressed_artifact_count(suppressed)
+    def _tag_waveforms(
+        self,
+        blocks: Sequence[WaveformBlock],
+        source: BaseDataSource,
+    ) -> list[tuple[int, WaveformBlock]]:
+        # 无独立时钟标签的拉取式数据源，必须按块切开同批中的多次回退。
+        clock, end = self._clock_id, self._last_end
+        new_pass = getattr(source, "replay_pass", 1) != self._replay_pass
+        result = []
+        for block in blocks:
+            if new_pass or (end is not None and block.timestamp_start < end):
+                clock += 1
+                new_pass = False
+                self._prior_end = max(self._prior_end or end, end) if end is not None else None
+            result.append((clock, block))
+            end = block.timestamp_start + block.samples_uv.shape[1]
+        return result
+
+    def _tag_events(
+        self,
+        events: Sequence[SpikeEvent],
+        blocks: list[tuple[int, WaveformBlock]],
+    ) -> list[tuple[int | None, SpikeEvent]]:
+        clock = blocks[-1][0] if blocks else self._clock_id
+        return [
+            (None if self._prior_end is not None and ev.timestamp < self._prior_end else clock, ev)
+            for ev in events
+        ]
+
+    def _ingest(
+        self,
+        blocks: list[tuple[int, WaveformBlock]],
+        events: list[tuple[int | None, SpikeEvent]],
+        source: BaseDataSource,
+        stopping: bool,
+        lookahead: WaveformBlock | None = None,
+    ) -> None:
+        from itertools import groupby
+
+        stats = self.rx_stats()
+        if not blocks:
+            self._state.commit_batch([], [], events, None, stats)
+        for clock, group in groupby(blocks, key=lambda pair: pair[0]):
+            if clock != self._clock_id:
+                self._clock_id = clock
+                self._replay_pass = getattr(source, "replay_pass", 1)
+                self._state.new_epoch("rewind", clock_id=clock, replay_pass=self._replay_pass)
+                self._cancel_calibration()
+                self._auto_threshold_blocks.clear()
+                self._finish_fits()
+                self._sorter.reset()
+                self._state.set_calibration_status(False, 0, "时钟已重置")
+            batch = [b for _, b in group]
+            preview = lookahead if clock == blocks[-1][0] else None
+            self._process_batch(batch, events, stats, source, stopping, preview)
+            events = []
+            last = batch[-1]
+            self._last_end = last.timestamp_start + last.samples_uv.shape[1]
+
+    def _process_batch(
+        self,
+        blocks: list[WaveformBlock],
+        events: list[tuple[int | None, SpikeEvent]],
+        stats: dict,
+        source: BaseDataSource,
+        stopping: bool,
+        lookahead: WaveformBlock | None = None,
+    ) -> None:
+        started = time.perf_counter()
+        snippets = []
+        templates = None
+        skip = "停止后尚未派发" if stopping else ""
+        if not stopping:
+            try:
+                for block in blocks:
+                    if block is blocks[-1] and lookahead is not None:
+                        set_lookahead(self._sorter, lookahead)
+                    snippets.extend(self._sorter.process_block(block))
+                lookup = getattr(self._sorter, "template_channel_for", None)
+                if lookup is not None:
+                    templates = [lookup(s) for s in snippets]
+            except Exception as exc:
+                skip = f"分选失败：{exc}"
+                self._state.set_error(skip)
+        self._state.commit_batch(blocks, snippets, events, templates, stats, skip)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        self._state.update_metrics(latency_ms, source.get_dropped_count())
+        suppressed = int(getattr(self._sorter, "suppressed_artifact_count", 0))
+        self._state.set_suppressed_artifact_count(suppressed)
+        if skip:
+            if not stopping:
+                begin_segment(self._sorter)
+            return
+        if self._calib_requested:
+            self._calib_blocks.extend(blocks)
+        if not self._stop_event.is_set():
+            self._maybe_apply_auto_threshold(blocks, source)
 
     def _maybe_apply_auto_threshold(
         self, blocks: Sequence[WaveformBlock], source: BaseDataSource
     ) -> None:
-        """采集开始后先攒约 1.2 s 波形，计算并应用逐通道噪声阈值（不依赖校准）。"""
         if not self._auto_threshold_enabled or self._auto_threshold_done:
             return
         if self._auto_threshold_start_t is None:
@@ -564,123 +706,71 @@ class AcquisitionWorker:
             return
         thresholds = self._compute_auto_thresholds(self._auto_threshold_blocks)
         self._auto_threshold_blocks.clear()
-        if not thresholds:
+        if not thresholds or self._stop_event.is_set():
             return
-        with self._control_lock:
-            if self._stop_event.is_set() or not self._auto_threshold_enabled:
-                return
-            with self._sorter_lock:
-                for ch, thr in thresholds.items():
-                    self._sorter.set_channel_threshold(ch, thr)
-            self._auto_threshold_values = dict(thresholds)
-            self._state.set_channel_thresholds(thresholds)
-            self._auto_threshold_done = True
-            self._apply_threshold_to_source_locked(list(thresholds), self._global_threshold_uv)
+        self._threshold_boundary("auto_applied")
+        for ch, thr in thresholds.items():
+            self._sorter.set_channel_threshold(ch, thr)
+        self._auto_threshold_values = dict(thresholds)
+        self._state.set_channel_thresholds(thresholds)
+        self._auto_threshold_done = True
+        self._apply_threshold_to_source_locked(list(thresholds), self._global_threshold_uv)
 
-    def _handle_calibration_step(self, blocks: Sequence[WaveformBlock]) -> None:
-        calib_blocks_to_fit: list[WaveformBlock] | None = None
-        calib_gen = 0
-
-        with self._control_lock:
-            if not self._calib_requested:
-                return
-            calib_gen = self._calib_generation
-            if blocks:
-                self._calib_blocks.extend(blocks)
-            elapsed = time.monotonic() - (self._calib_start_t or time.monotonic())
-            ratio = min(1.0, elapsed / self._calib_duration_s)
-            progress = 5 + int(75 * ratio)
-
-            if (
-                elapsed >= self._calib_duration_s
-                and len(self._calib_blocks) >= self._calib_min_blocks
-            ):
-                calib_blocks_to_fit = list(self._calib_blocks)
-                self._calib_requested = False
-                self._calib_blocks.clear()
-                self._state.set_calibration_status(
-                    calibrating=True,
-                    progress=85,
-                    message="正在拟合特征与神经元模板...",
-                )
-            elif elapsed >= self._calib_duration_s + 2.0 and not self._calib_blocks:
-                self._calib_requested = False
-                self._state.set_calibration_status(
-                    calibrating=False,
-                    progress=0,
-                    message="校准失败：未采集到波形块",
-                )
-                return
-            elif elapsed >= self._calib_duration_s + 2.0 and self._calib_blocks:
-                calib_blocks_to_fit = list(self._calib_blocks)
-                self._calib_requested = False
-                self._calib_blocks.clear()
-                self._state.set_calibration_status(
-                    calibrating=True,
-                    progress=85,
-                    message="正在拟合特征与神经元模板...",
-                )
-            else:
-                self._state.set_calibration_status(
-                    calibrating=True,
-                    progress=progress,
-                    message=f"正在收集校准波形（已攒 {len(self._calib_blocks)} 块）...",
-                )
-                return
-
-        if calib_blocks_to_fit is None:
+    def _handle_calibration_step(self) -> None:
+        if self._calib_task is not None:
+            if self._calib_task.done():
+                self._apply_calibration()
             return
-
-        auto_thresholds: dict[int, float] = {}
-        if self._auto_threshold_enabled and calib_blocks_to_fit:
-            auto_thresholds = self._compute_auto_thresholds(calib_blocks_to_fit)
-
-        try:
-            # 与阈值和切道使用同一取锁顺序，耗时拟合只保留分选锁。
-            with ExitStack() as fitting:
-                with self._control_lock:
-                    if calib_gen != self._calib_generation:
-                        return
-                    fitting.enter_context(self._sorter_lock)
-                    if auto_thresholds:
-                        self._auto_threshold_values = dict(auto_thresholds)
-                        for ch, thr in auto_thresholds.items():
-                            self._sorter.set_channel_threshold(ch, thr)
-                        if self._source is not None and self._source.is_connected():
-                            for ch, thr in auto_thresholds.items():
-                                try:
-                                    self._source.set_channel_threshold(ch, thr)
-                                except NotImplementedError:
-                                    break
-                templates = self._sorter.calibrate(calib_blocks_to_fit)
-                is_cal = self._sorter.is_calibrated
-                sorter_name = self._sorter.name
-                sorter_display = self._sorter.display_name or sorter_name
-        except Exception as exc:
+        if not self._calib_requested:
+            return
+        elapsed = time.monotonic() - (self._calib_start_t or time.monotonic())
+        enough = (
+            elapsed >= self._calib_duration_s and len(self._calib_blocks) >= self._calib_min_blocks
+        )
+        if not enough and elapsed < self._calib_duration_s + 2.0:
+            progress = 5 + int(75 * min(1.0, elapsed / self._calib_duration_s))
             self._state.set_calibration_status(
-                calibrating=False,
-                progress=0,
-                message=f"校准失败：{exc}",
+                True, progress, f"正在收集校准波形（已攒 {len(self._calib_blocks)} 块）..."
             )
+            return
+        self._calib_requested = False
+        if not self._calib_blocks:
+            self._state.set_calibration_status(False, 0, "校准失败：未采集到波形块")
+            return
+        # 拟合任务只持有独立模型和已取出的块。只有轮询线程可在整批提交后换模型。
+        model = self._make_sorter(self._sorter.name, self._max_clusters)
+        self._configure_model(model)
+        if self._calib_pool is None:
+            self._calib_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="IntanCalib")
+        self._state.set_calibration_status(True, 85, "正在拟合特征与神经元模板...")
+        self._calib_model = model
+        self._calib_task = self._calib_pool.submit(model.calibrate, self._calib_blocks)
+        self._calib_blocks = []
+
+    def _apply_calibration(self) -> None:
+        model, task = self._calib_model, self._calib_task
+        assert model is not None and task is not None
+        self._calib_model = self._calib_task = None
+        try:
+            templates = task.result()
+        except Exception as exc:
+            self._state.set_calibration_status(False, 0, f"校准失败：{exc}")
             self._state.set_error(f"校准失败：{exc}")
             return
-
-        with self._control_lock:
-            if calib_gen != self._calib_generation:
-                return
-
-        self._state.set_templates(templates, is_calibrated=is_cal)
-        self._state.set_sorter_info(sorter_name, sorter_display, is_cal)
+        self._state.new_epoch("calibration")
+        self._finish_fits()
+        begin_segment(model, detection_context(self._sorter))
+        self._sorter = model
+        self._apply_artifact_rejection_locked(model)
+        self._state.clear_sorting_state()
+        self._state.set_templates(templates, is_calibrated=model.is_calibrated)
         if templates:
             ch_count = len({tpl.channel_index for tpl in templates})
             msg = f"校准完成：已发现 {len(templates)} 个单元（{ch_count} 通道）"
-        elif is_cal:
+        elif model.is_calibrated:
             msg = "校准完成（基线检波模式）"
         else:
             msg = "校准完成：有效 Spike 不足，暂未形成模板"
         self._state.set_calibration_status(
-            calibrating=False,
-            progress=100 if is_cal else 0,
-            message=msg,
-            is_calibrated=is_cal,
+            False, 100 if model.is_calibrated else 0, msg, is_calibrated=model.is_calibrated
         )
