@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
@@ -67,7 +68,7 @@ class UnitSummary(NamedTuple):
 class _ThresholdCut(Sequence[tuple[int, float]]):
     """Read only the prefix that existed when this append-only log was captured."""
 
-    _history: list[tuple[int, float]]
+    _history: Sequence[tuple[int, float]]
     _length: int
 
     def __len__(self) -> int:
@@ -235,7 +236,7 @@ class EpochSnapshot:
 
     @property
     def discarded_peaks(self) -> int:
-        """Return known detections in failed batches, never estimates."""
+        """Count discarded detections and explicit unresolved threshold crossings."""
         return sum(row.discarded_peaks for row in self.skips)
 
 
@@ -270,12 +271,52 @@ def _extend(spans: list[Span], start: int, end: int) -> None:
         spans.append((start, end))
 
 
+class _ThresholdHistory(Sequence[tuple[int, float]]):
+    """Store exact doubles and one sample schedule per constant-cadence run."""
+
+    def __init__(self) -> None:
+        self._values = array("d")
+        self._runs: list[tuple[int, int, int]] = []
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def append(self, entry: tuple[int, float]) -> None:
+        """Retain irregular changes and gaps without rounding their sample times."""
+        sample, value = entry
+        n = len(self._values)
+        if not n:
+            self._runs.append((0, sample, 0))
+        else:
+            i, start, step = self._runs[-1]
+            if start + (n - i) * step != sample:
+                previous = start + (n - 1 - i) * step
+                self._runs.append((n - 1, previous, sample - previous))
+        self._values.append(value)
+
+    @overload
+    def __getitem__(self, index: int) -> tuple[int, float]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[tuple[int, float]]: ...
+
+    def __getitem__(self, index: int | slice) -> tuple[int, float] | list[tuple[int, float]]:
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        value = self._values[index]
+        if index < 0:
+            index += len(self)
+        run = bisect_right(self._runs, (index + 1,)) - 1
+        i, start, step = self._runs[run]
+        return start + (index - i) * step, value
+
+
 @dataclass
 class _Trace:
     """Keep two seconds of voltage and count older polarity evidence just once."""
 
     chunks: deque = field(default_factory=deque)
-    history: list[tuple[int, float]] = field(default_factory=list)
+    history: _ThresholdHistory | list[tuple[int, float]] = field(default_factory=_ThresholdHistory)
     counted: int = 0
     pos: int = 0
     neg: int = 0
@@ -457,7 +498,7 @@ class _Groups:
     pairs: Counter = field(default_factory=Counter)
     violations: Counter = field(default_factory=Counter)
 
-    def refresh(self, ahead: set[PeakCounts]) -> None:
+    def refresh(self) -> None:
         """Only revisit changed groups and the last unfinished 2 ms windows."""
         # 只有尚在使用的旧切片才需要保留一份旧表。短暂取组数的读者不增加历史复制量。
         if self.changed and self.readers:
@@ -470,7 +511,7 @@ class _Groups:
             ch = template if template in counts else counts.most_common(1)[0][0]
             members = tuple(sorted(counts))
             peaks = group.times[members]
-            if peaks.open_window or peaks in ahead:
+            if peaks.open_window:
                 unfinished.add(key)
             tally = peaks.tally()
             if old := self.facts.get(key):
@@ -500,7 +541,7 @@ class _Epoch:
     main: _Groups = field(default_factory=_Groups)
     single: _Groups = field(default_factory=_Groups)
     unassigned: Counter = field(default_factory=Counter)
-    ahead: list[tuple[int, PeakCounts]] = field(default_factory=list)
+    ahead: list[tuple[SpikeSnippet, int | None, bool]] = field(default_factory=list)
     skips: list[Skip] = field(default_factory=list)
     skipped_batches: int = 0
     traces: dict[int, _Trace] = field(default_factory=lambda: defaultdict(_Trace))
@@ -750,6 +791,7 @@ class SessionStatisticsEngine:
             "waveform_dropped_blocks",
             "pending_dropped_blocks",
             "spike_dropped_events",
+            "spike_unknown_events",
             "timestamp_gap_samples",
             "layout_gap_samples",
         ):
@@ -796,6 +838,7 @@ class SessionStatisticsEngine:
         if skip:
             e.input_peaks += discarded
             e.skips.append(Skip(e.skipped_batches, start, end, discarded, skip))
+            self._settle_ahead()
             for ch in ids:
                 if ch not in e.coverage:
                     e.coverage[ch] = Exposure(e.start, self.fs)
@@ -833,16 +876,27 @@ class SessionStatisticsEngine:
                 if not valid.isdisjoint(members):
                     exposure.extend(start, end)
         if e.ahead:
-            ahead, e.ahead = e.ahead, []
-            for sample, counts in ahead:
-                self._add_peak(sample, counts)
+            self._settle_ahead()
 
-    def _add_peak(self, sample: int, counts: PeakCounts) -> None:
-        if sample >= self.current.end and self.current.start is not None:
-            # 后窗借到的谷底可能落在下一包，等下一批电压确认后再计有效峰。
-            self.current.ahead.append((sample, counts))
-        else:
-            counts.add(sample)
+    def _discard_peak(self, ch: int, sample: int, reason: str) -> None:
+        # 只放弃一个峰，不扣除已分析电压的时长，也不虚增跳过的批数。
+        e = self.current
+        e.input_peaks += 1
+        detail = f"{self.names[ch]} 样点 {sample} {reason}"
+        e.skips.append(Skip(0, e.end, e.end, 1, detail))
+
+    def _settle_ahead(self, *, seal: bool = False) -> None:
+        e = self.current
+        ahead, e.ahead = e.ahead, []
+        for snip, template, single in sorted(ahead, key=lambda item: item[0].timestamp):
+            ch, sample = int(snip.channel_index), int(snip.timestamp)
+            spans = e.coverage[ch].spans if ch in e.coverage else ()
+            if sample >= e.end and not seal:
+                e.ahead.append((snip, template, single))
+            elif spans and spans[-1][0] <= sample < spans[-1][1]:
+                self.record_snippets([snip], [template], single=single)
+            elif not single:
+                self._discard_peak(ch, sample, "预读谷底未获有效波形确认")
 
     def _group(self, ch: int, template: int | None, joint: bool) -> _Group:
         e = self.current
@@ -875,15 +929,20 @@ class SessionStatisticsEngine:
         table = e.single if single else e.main
         sums, groups = table.sums, table.groups
         joint = not single and e.joint
-        if not single:
-            e.input_peaks += len(snippets)
+        confirmed = []
         for i, s in enumerate(snippets):
             ch, uid = int(s.channel_index), int(s.unit_id)
             template = None if template_channels is None else template_channels[i]
+            if e.start is not None and s.timestamp >= e.end:
+                # 整个峰一同等待，事件、组数和相邻间隔不能先后入账。
+                e.ahead.append((s, template, single))
+                continue
+            confirmed.append(s)
             events.append(Event("local", int(s.timestamp), ch, uid, template))
             if ch not in e.coverage:
                 e.coverage[ch] = Exposure(e.start or 0, self.fs)
             if not single:
+                e.input_peaks += 1
                 e.local[ch] += 1
                 if not uid:
                     e.unassigned[ch] += 1
@@ -899,13 +958,13 @@ class SessionStatisticsEngine:
                     sums[ch, uid] = np.zeros_like(s.waveform_uv, dtype=float)
                 sums[ch, uid] += s.waveform_uv
         # 导出保留提交顺序。仅按批内时间顺序累计相邻间隔。
-        for s in sorted(snippets, key=lambda v: v.timestamp):
+        for s in sorted(confirmed, key=lambda v: v.timestamp):
             ch, uid, ts = int(s.channel_index), int(s.unit_id), int(s.timestamp)
             if not single:
-                self._add_peak(ts, e.channel_times[ch])
+                e.channel_times[ch].add(ts)
             if uid > 0:
                 for counts in groups[e.group_key(ch, uid, joint)].times.values():
-                    self._add_peak(ts, counts)
+                    counts.add(ts)
 
     def _defer(self, rows: list[PendingEvent]) -> None:
         # 长时间只有 5002 时，按块记最早时钟与样点，电压尚未赶上就不读回。
@@ -1020,9 +1079,8 @@ class SessionStatisticsEngine:
     def _capture(self, sealed: bool) -> EpochSnapshot:
         e = self.current
         joint = e.joint
-        ahead = {counter for _, counter in e.ahead}
-        e.main.refresh(ahead)
-        e.single.refresh(ahead)
+        e.main.refresh()
+        e.single.refresh()
         coverage = {(ch,): (v.samples, v.valid) for ch, v in e.coverage.items()}
         coverage.update({ids: (v.samples, v.valid) for ids, v in e.unions.items()})
         # 封存会立即生成全部单元行，实时读数只需固定当前窗口，耗时的分级在锁外读行时算。
@@ -1080,10 +1138,15 @@ class SessionStatisticsEngine:
         clock_id: int | None = None,
         replay_pass: int | None = None,
         layout: ChannelLayout | None = None,
+        crossings: Sequence[tuple[int, int]] = (),
     ) -> None:
         """Seal before evicting traces. Empty control changes do not invent sample ranges."""
         e = self.current
         if e.start is not None or e.events or any(e.losses.values()):
+            for ch, sample in crossings:
+                self._discard_peak(ch, sample, "换段时峰后窗不足，放弃越线")
+            if e.ahead:
+                self._settle_ahead(seal=True)
             self._sealed.append(self._capture(sealed=True))
         self.current = _Epoch(
             algorithm,

@@ -287,6 +287,8 @@ class _StreamingBlockDetector:
         self._segment_start: int | None = None
         self._channel_indices: np.ndarray | None = None
         self._next_allowed_ts: dict[int, int] = {}
+        self.group_winners: dict[int, int] = {}
+        self._preview_complete = False
         self._recent_event_ts: list[tuple[int, int]] = []
         self._suppressed_artifact_count: int = 0
 
@@ -304,6 +306,7 @@ class _StreamingBlockDetector:
         self._segment_start = None
         self._channel_indices = None
         self._next_allowed_ts.clear()
+        self.group_winners.clear()
         self._recent_event_ts.clear()
         self._suppressed_artifact_count = 0
 
@@ -407,6 +410,7 @@ class _StreamingBlockDetector:
                 self._segment_start = None
         else:
             self._next_allowed_ts.clear()
+            self.group_winners.clear()
             self._segment_start = None
             combined = block.samples_uv
             combined_ts_start = int(block.timestamp_start)
@@ -423,6 +427,7 @@ class _StreamingBlockDetector:
             after = following.samples_uv[:, : self.post_samples - 1]
             combined = np.concatenate([combined, after], axis=1)
         comb_len = combined.shape[1]
+        self._preview_complete = comb_len - data_len == self.post_samples - 1
         safe_cross_end = max(
             min_cross_idx,
             comb_len - self.post_samples + 1,
@@ -498,6 +503,32 @@ def set_lookahead(sorter: BaseSpikeSorter, following: WaveformBlock | None) -> N
     detector = getattr(sorter, "_detector", None)
     if isinstance(detector, _StreamingBlockDetector):
         detector.lookahead = following
+
+
+def discard_incomplete_crossings(sorter: BaseSpikeSorter) -> list[tuple[int, int]]:
+    """Retire eligible crossings lacking post-trigger samples at an epoch cut."""
+    d = getattr(sorter, "_detector", None)
+    if not isinstance(d, _StreamingBlockDetector) or d._tail is None or d._preview_complete:
+        # 借足后窗仍待处理的越线，其谷底在下一包，交给新段。
+        return []
+    if d._tail_thresholds is None or d._channel_indices is None:
+        return []
+    left = max(1, d._next_cross_ts - d._tail_ts_start)
+    if left >= d._tail.shape[1]:
+        return []
+    limits = d._tail_thresholds[:, left:]
+    rows, cols = np.nonzero(
+        (d._tail[:, left:] <= limits) & (d._tail[:, left - 1:-1] > limits)
+    )
+    result = []
+    for row, col in zip(rows.tolist(), cols.tolist()):
+        ch = int(d._channel_indices[row])
+        sample = d._tail_ts_start + left + col
+        if sample >= d._next_allowed_ts.get(ch, d._tail_ts_start):
+            result.append((ch, sample))
+    # 保留触发前的电压。已经列为放弃的越线不在新段重复判断。
+    d._next_cross_ts = d._tail_end_ts
+    return result
 
 
 def detection_context(sorter: BaseSpikeSorter) -> DetectionContext | None:

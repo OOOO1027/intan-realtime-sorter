@@ -155,6 +155,8 @@ class PeakCounts:
             pos = bisect_right(spans, (sample, math.inf)) - 1
         if pos < 0 or sample >= spans[pos][1]:
             return
+        if self._count and sample < self._last:
+            raise ValueError(f"峰时间倒序：{sample} < {self._last}")
         if self._span == pos:
             self._pairs += 1
             self._violations += (sample - self._last) * 500 < self.exposure.fs

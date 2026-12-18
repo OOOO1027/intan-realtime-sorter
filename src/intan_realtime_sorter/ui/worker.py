@@ -19,7 +19,12 @@ from ..io.rhx_client import RHXClient
 from ..sorting import BaseSpikeSorter, create_sorter
 from ..sorting.catalog import algorithm_requires_calibration, describe_plugin, plugin_name_for
 from ..sorting.online_models import FitProgress
-from ..sorting.online_sorter import begin_segment, detection_context, set_lookahead
+from ..sorting.online_sorter import (
+    begin_segment,
+    detection_context,
+    discard_incomplete_crossings,
+    set_lookahead,
+)
 from ..sorting.preprocessing import OnlinePreprocessor
 from .control import ControlQueue
 from .state import UIStateStore
@@ -122,6 +127,11 @@ class AcquisitionWorker:
     def _models(self) -> tuple[BaseSpikeSorter, ...]:
         return (self._sorter, self._single) if self._single else (self._sorter,)
 
+    def _new_epoch(self, reason: str, algorithm: str | None = None, **options) -> None:
+        self._state.new_epoch(
+            reason, algorithm, crossings=discard_incomplete_crossings(self._sorter), **options
+        )
+
     def _observed_channels(self) -> list[int]:
         if self._all_waveforms and self._metadata:
             return list(range(self._metadata.num_channels))
@@ -151,7 +161,7 @@ class AcquisitionWorker:
                 self._channel_map = mapping
                 return "下次连接生效"
             geometry = layout.geometry()
-            self._state.new_epoch("channel_map", layout=layout)
+            self._new_epoch("channel_map", layout=layout)
             self._channel_map = mapping
             self._geometry = geometry
             self._cancel_calibration()
@@ -186,7 +196,7 @@ class AcquisitionWorker:
             }
             if not changes:
                 return
-            self._state.new_epoch("preprocessing")
+            self._new_epoch("preprocessing")
             self._cancel_calibration()
             self._finish_fits(cancel=True)
             for name, value in changes.items():
@@ -482,7 +492,7 @@ class AcquisitionWorker:
                     if len(tail) < 4096:
                         break
             self._state.update_metrics(None, source.get_dropped_count())
-            self._state.new_epoch("end" if ended else "stop")
+            self._new_epoch("end" if ended else "stop")
             self._ended = ended
             key, _ = describe_plugin(self._sorter.name)
             needs_calibration = algorithm_requires_calibration(key)
@@ -634,7 +644,7 @@ class AcquisitionWorker:
             if companion:
                 self._configure_model(companion)
             self._cancel_calibration()
-            self._state.new_epoch("algorithm", new_sorter.name)
+            self._new_epoch("algorithm", new_sorter.name)
             self._finish_fits(cancel=True)
             begin_segment(new_sorter, detection_context(self._sorter))
             if companion:
@@ -745,10 +755,11 @@ class AcquisitionWorker:
     def _reset_data(self) -> None:
         requested = None
         estimated = {}
-        if self.controls is not None and self._auto_threshold_enabled:
+        deferred = self.thresholds_deferred
+        if not deferred and self.controls is not None and self._auto_threshold_enabled:
             requested, estimated = self._auto_request(self._auto_threshold_multiplier)
         with self._write_thresholds(requested) as missing:
-            self._state.clear_data()
+            self._state.clear_data(discard_incomplete_crossings(self._sorter))
             self._cancel_calibration()
             self._finish_fits(cancel=True)
             self._restart_preprocessing()
@@ -757,7 +768,7 @@ class AcquisitionWorker:
                 model.reset()
                 begin_segment(model, context)
             self._sync_after_threshold_edit(estimated, missing)
-            if self._auto_threshold_enabled and requested is None:
+            if not deferred and self._auto_threshold_enabled and requested is None:
                 self._apply_threshold_to_source_locked(
                     self._observed_channels(), self._global_threshold_uv
                 )
@@ -988,7 +999,7 @@ class AcquisitionWorker:
                 for model in self._models():
                     model.configure(self._state.sample_rate_hz, default_uv, self._geometry)
             return
-        self._state.new_epoch(reason)
+        self._new_epoch(reason)
         for model in self._models():
             if hasattr(model, "cancel_fits"):
                 model.cancel_fits()
@@ -1132,7 +1143,7 @@ class AcquisitionWorker:
                     events = [pair for pair in events if pair[0] != self._clock_id]
                 self._clock_id = clock
                 self._replay_pass = getattr(source, "replay_pass", 1)
-                self._state.new_epoch("rewind", clock_id=clock, replay_pass=self._replay_pass)
+                self._new_epoch("rewind", clock_id=clock, replay_pass=self._replay_pass)
                 self._cancel_calibration()
                 self._restart_preprocessing()
                 self._auto_threshold_values.clear()
@@ -1305,7 +1316,7 @@ class AcquisitionWorker:
             self._state.set_calibration_status(False, 0, f"校准失败：{exc}")
             self._state.set_error(f"校准失败：{exc}")
             return
-        self._state.new_epoch("calibration")
+        self._new_epoch("calibration")
         self._finish_fits(cancel=True)
         begin_segment(model, detection_context(self._sorter))
         if companion:

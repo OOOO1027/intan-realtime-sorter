@@ -584,6 +584,7 @@ class UIStateStore:
         self, reason: str, algorithm: str | None = None,
         clock_id: int | None = None, replay_pass: int | None = None,
         layout: ChannelLayout | None = None,
+        crossings: Sequence[tuple[int, int]] = (),
     ) -> None:
         """Seal the current evidence before any detector or display reset."""
         with self._lock:
@@ -594,6 +595,7 @@ class UIStateStore:
                 clock_id,
                 replay_pass,
                 layout,
+                crossings,
             )
             if reason not in ("stop", "end", "rewind", "clear"):
                 # 段内峰数与分组预览同步换段，连续波形流和已封存的统计不动。
@@ -699,10 +701,10 @@ class UIStateStore:
             self._channel_thresholds.clear()
             self._clear_display()
 
-    def clear_data(self) -> None:
+    def clear_data(self, crossings: Sequence[tuple[int, int]] = ()) -> None:
         """清空已累积的 Spike/模板/发放率/连续波形，保留连接、通道和运行状态。"""
         with self._lock:
-            self.new_epoch("clear")
+            self.new_epoch("clear", crossings=crossings)
             self._future_arrivals.clear()
             self._clear_display()
 

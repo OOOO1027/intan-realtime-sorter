@@ -38,7 +38,8 @@ def test_bad_channel_does_not_pollute_good_rate_even_unmasked(tmp_path: Path) ->
         w.set_preprocessing(mask_bad_channels=False)
         w.set_auto_threshold(False)
         w._ingest([(0, _samples())], [], src, False)
-        w.state.record_snippets([SpikeSnippet(105, 1, np.zeros(60, np.float32), 1)])
+        # 在最后一个坏道峰后 5 个样点追加，保持提交时间递增。
+        w.state.record_snippets([SpikeSnippet(27105, 1, np.zeros(60, np.float32), 1)])
         path = export_session_bundle(tmp_path, w.state.statistics_copy())
         summary = json.loads((path / "manifest.json").read_text())["epochs"][0]
         assert summary["good_candidates"] == 1 and summary["all_candidates"] == 12
@@ -125,6 +126,7 @@ def test_bad_channels_cannot_win_filters(qapp: object, choice: str) -> None:
         win.state.commit_batch([block], snippets, [], None, {})
         rates = win.state.get_firing_rates()
         assert np.all(rates[:2] == 100) and np.all(rates[2:] == 1)
+        win._refresh_rate_summary()
         if choice == "sorted":
             win._on_sorted_only_requested()
         else:

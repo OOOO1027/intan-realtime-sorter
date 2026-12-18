@@ -131,7 +131,7 @@ class SyntheticDemoSource(_ClockedSource):
             received_sample=self._pos,
             received_clock_id=0,
             spike_channels=tuple(range(self._n)),
-            spike_dropped_events=self.get_dropped_count(),
+            spike_dropped_events=self._events.dropped_count,
         )
 
     def poll_spike_events(self, max_events: int = 4096) -> list[SpikeEvent]:
@@ -139,7 +139,3 @@ class SyntheticDemoSource(_ClockedSource):
         return self._events.pop_all(max_events)
 
     read_spike_events = poll_spike_events
-
-    def get_dropped_count(self) -> int:
-        """Return event buffer overruns."""
-        return self._events.dropped_count

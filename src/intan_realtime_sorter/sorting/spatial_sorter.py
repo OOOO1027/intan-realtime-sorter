@@ -433,6 +433,12 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
 
         for gid, snips in per_group_raw.items():
             # 按时间和峰值深度排序，做同组时间窗内共发去重（只保留负峰最深的主通道）
+            # 上一批的主道已经交出，窗内迟到的邻道不能再次分组。
+            last = detector.group_winners.get(gid)
+            if last is not None:
+                snips = [s for s in snips if s.timestamp > last + self._coincidence_samples]
+                if not snips:
+                    continue
             snips.sort(key=lambda s: s.timestamp)
             winners: list[SpikeSnippet] = []
             cluster: list[SpikeSnippet] = [snips[0]]
@@ -444,6 +450,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
                     cluster = [snip]
             winners.append(min(cluster, key=lambda s: float(np.min(s.waveform_uv))))
 
+            detector.group_winners[gid] = winners[-1].timestamp
             group_chs = self._group_channels[gid]
             g_len = len(group_chs)
             feat_rows: list[np.ndarray] = []
