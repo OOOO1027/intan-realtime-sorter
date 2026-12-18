@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import chain, combinations
 from math import ceil
+from types import MappingProxyType
 from typing import NamedTuple, overload
+from weakref import WeakValueDictionary
 
 import numpy as np
 
@@ -348,7 +350,7 @@ class _Measurements:
 class _UnitRows(Sequence[UnitSummary]):
     """Detached group evidence. Only a reader of individual rows needs all grades."""
 
-    facts: dict[tuple[int, int], _Evidence]
+    facts: Mapping[tuple[int, int], _Evidence]
     coverage: dict[tuple[int, ...], tuple[int, int]]
     measurements: _Measurements
     thresholds: dict[int, float]
@@ -396,11 +398,16 @@ class _Groups:
     sums: dict[tuple[int, int], np.ndarray] = field(default_factory=dict)
     changed: set[tuple[int, int]] = field(default_factory=set)
     facts: dict[tuple[int, int], _Evidence] = field(default_factory=dict)
+    readers: WeakValueDictionary[int, _UnitRows] = field(default_factory=WeakValueDictionary)
     pairs: Counter = field(default_factory=Counter)
     violations: Counter = field(default_factory=Counter)
 
     def refresh(self, ahead: set[PeakCounts]) -> None:
         """Only revisit changed groups and the last unfinished 2 ms windows."""
+        # 只有尚在使用的旧切片才需要保留一份旧表。短暂取组数的读者不增加历史复制量。
+        if self.changed and self.readers:
+            self.facts = self.facts.copy()
+            self.readers.clear()
         unfinished = set()
         for key in self.changed:
             group = self.groups[key]
@@ -914,10 +921,13 @@ class SessionStatisticsEngine:
             if not table.facts:
                 return ()
             rows = _UnitRows(
-                table.facts.copy(), coverage, measurements, thresholds,
+                MappingProxyType(table.facts), coverage, measurements, thresholds,
                 bad | e.persistent_faults, self.fs,
             )
-            return tuple(rows) if sealed else rows
+            if sealed:
+                return tuple(rows)
+            table.readers[id(rows)] = rows
+            return rows
 
         return EpochSnapshot(
             len(self._sealed),
