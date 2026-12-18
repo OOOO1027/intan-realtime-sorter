@@ -89,7 +89,8 @@ def test_threshold_refusal_is_visible_in_window(qapp) -> None:
     with _running_client(channels_per_port=(1,)) as (server, client):
         win = MainWindow(source_factory=lambda _: client)
         try:
-            win.access_combo.setCurrentIndex(win.access_combo.findText("可写"))
+            if hasattr(win, "access_combo"):
+                win.access_combo.setCurrentIndex(win.access_combo.findText("可写"))
             assert win.connect_source()
             apply = server._apply_set
 
@@ -106,3 +107,38 @@ def test_threshold_refusal_is_visible_in_window(qapp) -> None:
             assert server.thresholds[0] == -50
         finally:
             win.close()
+
+
+def test_clamped_threshold_restores_first_and_subsequent_writes() -> None:
+    """A device clamp still changes RHX and must be reverted on disconnect."""
+    with _running_client(channels_per_port=(2,), thresholds={0: -70, 1: -66}) as (server, client):
+        client.connect()
+        client.set_channel_threshold(1, -42)
+        apply = server._apply_set
+
+        def clamp(param: str, value: str) -> None:
+            """Limit an out-of-range value at the device."""
+            apply(param, "-500" if "threshold" in param and value == "-1000" else value)
+
+        server._apply_set = clamp
+        for channel in (0, 1):
+            client.set_channel_threshold(channel, -1000)
+            assert server.thresholds[channel] == -500
+            assert client.rx_stats()["threshold_readbacks"][channel] == (-1000, -1000, -500)
+        client.disconnect()
+        assert server.thresholds == {0: -70, 1: -66}
+        assert not client.rx_stats()["restore_skipped"]
+        assert not client.rx_stats()["restore_failures"]
+
+
+def test_already_restored_threshold_is_not_an_operator_conflict() -> None:
+    """Leave a subsequent operator edit intact without a spurious warning."""
+    with _running_client(channels_per_port=(1,), thresholds={0: -70}) as (server, client):
+        client.connect()
+        client.set_channel_threshold(0, -42)
+        client.set_channel_threshold(0, -70)
+        server.thresholds[0] = -81
+        client.disconnect()
+        assert server.thresholds[0] == -81
+        assert not client.rx_stats()["restore_skipped"]
+        assert not client.last_error

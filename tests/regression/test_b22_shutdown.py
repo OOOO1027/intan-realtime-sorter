@@ -114,3 +114,50 @@ def test_close_joins_inflight_connect(qapp) -> None:
         assert at_close and not win.worker.is_connected and not win.worker.is_running
     finally:
         win.worker.disconnect()
+
+
+def test_calibration_cannot_deadlock_a_concurrent_threshold_change() -> None:
+    """Let the UI own control as the calibration thread tries to re-enter it."""
+    from intan_realtime_sorter.ui.state import UIStateStore
+    from intan_realtime_sorter.ui.worker import AcquisitionWorker
+
+    worker = AcquisitionWorker(UIStateStore(1))
+    worker._calib_requested = True
+    worker._calib_start_t = time.monotonic() - 5
+    block = WaveformBlock(0, 30000, np.array([0], np.int32), np.zeros((1, 128), np.float32))
+    fitting, ui_ready, retry = threading.Event(), threading.Event(), threading.Event()
+    control = worker._control_lock
+
+    class Gate:
+        def __enter__(self) -> None:
+            """Expose the second acquisition attempt without changing lock ownership."""
+            if threading.current_thread() is thread and fitting.is_set():
+                retry.set()
+            control.acquire()
+
+        def __exit__(self, *args: object) -> None:
+            """Schedule the UI after calibration has collected its blocks."""
+            control.release()
+            if threading.current_thread() is thread and not fitting.is_set():
+                fitting.set()
+                ui_ready.wait(2)
+
+    worker._control_lock = Gate()
+    thread = threading.Thread(target=worker._handle_calibration_step, args=([block],))
+    thread.start()
+    try:
+        assert fitting.wait(1)
+        with control:
+            ui_ready.set()
+            assert retry.wait(1)
+            # 用限时取锁看能否继续改阈值，旧版互等时也能退出测试。
+            assert worker._sorter_lock.acquire(timeout=0.5), "lock inversion"
+            try:
+                worker.set_global_threshold(-55)
+            finally:
+                worker._sorter_lock.release()
+    finally:
+        ui_ready.set()
+        thread.join(2)
+        assert not thread.is_alive()
+        worker.disconnect()

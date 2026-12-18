@@ -95,7 +95,7 @@ def test_overlapping_swap_when_following_all_outputs() -> None:
 
 def test_switch_mid_scan_cannot_leave_a_torn_channel_table() -> None:
     """One scan can see both the old and new channel turned off."""
-    with _running_client(channels_per_port=(2,), pre_enable=((1, "high"),)) as (server, _):
+    with _running_client(channels_per_port=(3,), pre_enable=((1, "high"),)) as (server, _):
         client = _make_client(server)
         try:
             client.connect()
@@ -106,16 +106,20 @@ def test_switch_mid_scan_cannot_leave_a_torn_channel_table() -> None:
             changed = threading.Event()
 
             def switch_between_replies(channel: int, item: str) -> str:
-                """Turn on 0 and turn off 1 just after returning 0's old state."""
+                """Turn on 0 and turn off 2 just after returning 0's old state."""
                 value = reply(channel, item)
                 if channel == 0 and item == "tcpdataoutputenabledhigh" and not changed.is_set():
                     with server.lock:
                         server.flags[0, "high"] = True
-                        server.flags[1, "high"] = False
+                        server.flags[2, "high"] = False
                     changed.set()
                 return value
 
             server._reply_for_channel = switch_between_replies
+            # 先换到 2 触发重查，重查读过 0 后又从 2 换到 0，整表会短暂全关。
+            with server.lock:
+                server.flags[1, "high"] = False
+                server.flags[2, "high"] = True
             assert changed.wait(2)
             blocks = _collect_blocks(client, timeout=1.5)
             assert blocks and blocks[-1].channel_indices.tolist() == [0], client.last_error

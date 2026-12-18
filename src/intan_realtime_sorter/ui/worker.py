@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 
 import numpy as np
 
@@ -527,10 +528,10 @@ class AcquisitionWorker:
             self._handle_calibration_step(blocks)
 
             if not blocks:
+                if events or connection == "部分数据流中断":
+                    self._state.update_metrics(None, source.get_dropped_count())
                 if not events:
                     time.sleep(0.005)
-                else:
-                    self._state.update_metrics(None, source.get_dropped_count())
                 continue
 
             t_start = time.perf_counter()
@@ -635,10 +636,12 @@ class AcquisitionWorker:
             auto_thresholds = self._compute_auto_thresholds(calib_blocks_to_fit)
 
         try:
-            with self._sorter_lock:
+            # 与阈值和切道使用同一取锁顺序，耗时拟合只保留分选锁。
+            with ExitStack() as fitting:
                 with self._control_lock:
                     if calib_gen != self._calib_generation:
                         return
+                    fitting.enter_context(self._sorter_lock)
                     if auto_thresholds:
                         self._auto_threshold_values = dict(auto_thresholds)
                         for ch, thr in auto_thresholds.items():

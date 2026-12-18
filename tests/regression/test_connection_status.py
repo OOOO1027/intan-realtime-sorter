@@ -101,8 +101,7 @@ def test_command_drop_invalidates_unconfirmed_waveforms() -> None:
         try:
             client.connect()
             client.start_acquisition()
-            assert _wait_until(lambda: client.rx_stats().get("connection_state") == "正常", 3)
-            client.poll_waveform_blocks(4096)
+            assert _wait_until(lambda: bool(client.poll_waveform_blocks(4096)), 3)
             client._command_sock.shutdown(socket.SHUT_RDWR)
             assert _wait_until(lambda: not client.is_connected(), 2)
             assert str(server.cmd_port) in client.rx_stats()["stream_error"]

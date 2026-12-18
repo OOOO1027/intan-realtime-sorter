@@ -75,3 +75,48 @@ def test_window_mode_is_explicit_and_locked_during_session(qapp) -> None:
         finally:
             win.close()
         assert set(server.status_on_disconnect.values()) == {"Disconnected"}
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_acquire_button_uses_visible_access_mode(qapp, read_only: bool) -> None:
+    """Click through the background connection path and observe actual TCP writes."""
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    with _running_client(channels_per_port=(4,), pre_enable=((1, "high"),)) as (server, _):
+        client = _make_client(server)
+        writes = []
+        handle = server._handle_command
+
+        def record(command: str, conn: socket.socket) -> None:
+            """Keep writes from acquisition through disconnect."""
+            if not command.startswith("get "):
+                writes.append(command)
+            handle(command, conn)
+
+        server._handle_command = record
+        win = MainWindow(source_factory=lambda _: client)
+
+        def label_is(text: str) -> bool:
+            """Deliver queued connection results and timer updates."""
+            qapp.processEvents()
+            return win.connection_label.text().startswith(text)
+
+        try:
+            win.show()
+            qapp.processEvents()
+            assert win.access_combo.currentText() == "只读"
+            if not read_only:
+                win.access_combo.setCurrentText("可写")
+            win.acquire_btn.click()
+            assert _wait_until(lambda: label_is("正常"), 4)
+            assert not win.access_combo.isEnabled()
+            assert win.worker.active_channels == ([1] if read_only else [0, 1, 2, 3])
+            win.acquire_btn.click()
+            assert _wait_until(lambda: label_is("已断开"), 3)
+            assert win.access_combo.isEnabled()
+            assert bool(writes) != read_only
+            assert server._slots() == [(1, "high")]
+        finally:
+            win.close()
+            win.deleteLater()
+            qapp.processEvents()
