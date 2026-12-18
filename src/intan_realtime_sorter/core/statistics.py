@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import cached_property
 from itertools import chain, combinations
 from math import ceil
 from types import MappingProxyType
@@ -84,6 +83,9 @@ class _ThresholdCut(Sequence[tuple[int, float]]):
 
     def __eq__(self, other: object) -> bool:
         return tuple(self) == other
+
+    def __hash__(self) -> int:
+        return hash(tuple(self))
 
 
 class ChannelSummary(NamedTuple):
@@ -340,10 +342,18 @@ class _Measurements:
     traces: dict[int, _Trace]
     fs: float
 
-    @cached_property
+    _values: dict[int, tuple[float, float | None, float | None]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
     def values(self) -> dict[int, tuple[float, float | None, float | None]]:
         """Compute waveform quality only when a reader requests individual unit rows."""
-        return {ch: trace.measure(self.fs) for ch, trace in self.traces.items()}
+        # 同份只读证据重复计算无害。只发布完整结果，避免不同快照等待同一把锁。
+        if self._values is None:
+            values = {ch: trace.measure(self.fs) for ch, trace in self.traces.items()}
+            object.__setattr__(self, "_values", values)
+        return self._values
 
 
 @dataclass(frozen=True, eq=False)
@@ -357,11 +367,17 @@ class _UnitRows(Sequence[UnitSummary]):
     bad: set[int]
     fs: float
 
+    _cache: tuple[UnitSummary, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
     def __len__(self) -> int:
         return len(self.facts)
 
-    @cached_property
+    @property
     def _rows(self) -> tuple[UnitSummary, ...]:
+        if self._cache is not None:
+            return self._cache
         rows = []
         for (_, uid), fact in sorted(self.facts.items()):
             ch, members, n, waveforms, ptp, tally = fact
@@ -375,7 +391,9 @@ class _UnitRows(Sequence[UnitSummary]):
                 ch, uid, n, self.thresholds.get(ch, -50.0), sigma, ptp, snr, recent,
                 grade, reason, *t, symmetry, waveforms,
             ))
-        return tuple(rows)
+        result = tuple(rows)
+        object.__setattr__(self, "_cache", result)
+        return result
 
     @overload
     def __getitem__(self, index: int) -> UnitSummary: ...
