@@ -209,8 +209,13 @@ def test_local_channel_write_waits_for_threshold_readback(qapp: object) -> None:
     """An incomplete local channel command must not look like an external layout change."""
     with _window() as (win, server, client):
         client.config.layout_poll_interval_s = 0.04
+        # 只有手动模式会在换道时写入阈值。自动模式仅读取新道的设备值。
+        win.auto_threshold_check.click()
+        win.threshold_spin.setValue(-70)
+        assert _wait_until(lambda: _receipt_shown(win), 2)
         win.worker.set_active_channels([0])
         assert win.start_acquisition()
+        server.thresholds[1] = -61
         send = client.set_channel_threshold
         entered, release = threading.Event(), threading.Event()
 
@@ -229,3 +234,4 @@ def test_local_channel_write_waits_for_threshold_readback(qapp: object) -> None:
         finally:
             release.set()
         assert _wait_until(lambda: win.worker.active_channels == [1], timeout=2)
+        assert server.thresholds[1] == win.state.get_channel_threshold(1) == -70

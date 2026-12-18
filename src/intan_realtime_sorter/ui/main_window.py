@@ -261,7 +261,9 @@ class MainWindow(QMainWindow):
         self.auto_threshold_check = QCheckBox("自动阈值")
         self.auto_threshold_check.setChecked(True)
         self.auto_threshold_check.setToolTip(
-            "用每道连续一秒的中位绝对偏差估计噪声，关闭后使用手动阈值"
+            "用每道连续一秒的中位绝对偏差估计噪声，关闭后使用手动阈值。\n"
+            "可写时估一次写入 RHX，之后固定。重开自动、改倍数、清除或校准时重估。\n"
+            "只读、回放和仿真时每秒随噪声更新，只用于本软件检峰。"
         )
         self._threshold_help = self.auto_threshold_check.toolTip()
         self.auto_threshold_check.toggled.connect(self._on_auto_threshold_toggled)
@@ -1028,7 +1030,10 @@ class MainWindow(QMainWindow):
             }
         else:
             values = self._worker.auto_threshold_values
-        mode = f"滚动 {self.multiplier_combo.currentData()}σ" if automatic else "手动阈值"
+        mode = "手动阈值"
+        if automatic:
+            kind = "自动" if controls else "滚动"
+            mode = f"{kind} {self.multiplier_combo.currentData()}σ"
         if not values:
             if missing:
                 self._set_threshold_display(self._manual_threshold_uv)

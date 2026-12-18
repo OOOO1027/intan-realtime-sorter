@@ -65,6 +65,9 @@ class AcquisitionWorker:
         self._auto_threshold_enabled = global_threshold_uv is None
         self._auto_threshold_multiplier = 4.5
         self._auto_threshold_values: dict[int, float] = {}
+        self._latest_noise: dict[int, float] = {}
+        self._needs_initial_estimate = True
+        self._needs_calibration_estimate = False
         self._all_waveforms = False
         self._pre = OnlinePreprocessor(state.sample_rate_hz, {})
         self._reject_coincident_artifacts = False
@@ -105,6 +108,7 @@ class AcquisitionWorker:
         return self._active_channels
 
     def _restart_preprocessing(self) -> None:
+        self._latest_noise.clear()
         self._pre = OnlinePreprocessor(
             self._state.sample_rate_hz,
             self._pre.classes,
@@ -215,6 +219,7 @@ class AcquisitionWorker:
             self._last_end = self._prior_end = None
             self._ended = False
             self._auto_threshold_values.clear()
+            self._needs_initial_estimate = True
             self._state.set_metadata(meta)
             self._all_waveforms = getattr(source, "analyze_all", False)
             read = getattr(source, "get_channel_impedances", None)
@@ -240,14 +245,21 @@ class AcquisitionWorker:
             except NotImplementedError:
                 pass
 
-            self._apply_threshold_to_source_locked(valid_active, self._global_threshold_uv)
+            writable = isinstance(source, RHXClient) and not source.config.read_only
+            if writable and self._auto_threshold_enabled:
+                # 首次有效估计前沿用设备原值，不能先把整组改成手动初值。
+                source._read_added_thresholds(
+                    [ch for ch in valid_active if source.last_threshold(ch) is None]
+                )
+            else:
+                self._apply_threshold_to_source_locked(valid_active, self._global_threshold_uv)
             self._state.set_channel_thresholds(self._local_thresholds(valid_active))
 
             for model in self._models():
                 model.reset()
                 self._configure_model(model)
 
-            if isinstance(source, RHXClient) and not source.config.read_only:
+            if writable:
                 self.controls = ControlQueue()
             self._state.set_connection_state(connected=True, running=False)
             self._state.set_error("")
@@ -422,10 +434,12 @@ class AcquisitionWorker:
             previous = set(self.active_channels)
             source.set_active_waveform_channels(cleaned)
             cleaned = list(source.active_waveform_channels)
-            requested = {
-                ch: self._effective_threshold(ch, self._global_threshold_uv)
-                for ch in cleaned if ch not in previous
-            }
+            added = [ch for ch in cleaned if ch not in previous]
+            if self._auto_threshold_enabled:
+                # 选择波形输出不触发自动重估。新道与从 RHX 界面换进来的道一样先读。
+                source._read_added_thresholds(added)
+            else:
+                requested = dict.fromkeys(added, self._global_threshold_uv)
         with self._write_thresholds(requested, changing_channels=True):
             if self._all_waveforms:
                 self._active_channels = cleaned
@@ -443,6 +457,10 @@ class AcquisitionWorker:
             self._sync_local_thresholds(self._local_thresholds(cleaned))
 
     def _sync_local_thresholds(self, values: dict[int, float]) -> None:
+        if self.controls is not None:
+            # 重新选中旧道时以新读数为准，避免校准完成后再套用该道上一次的值。
+            for ch in self._auto_threshold_values.keys() & values.keys():
+                self._auto_threshold_values[ch] = values[ch]
         for model in self._models():
             for ch, threshold in values.items():
                 model.set_channel_threshold(ch, threshold)
@@ -552,6 +570,7 @@ class AcquisitionWorker:
 
     def _cancel_calibration(self) -> None:
         self._calib_requested = False
+        self._needs_calibration_estimate = False
         self._calib_blocks.clear()
         if self._calib_task is not None:
             self._calib_task.cancel()
@@ -566,23 +585,23 @@ class AcquisitionWorker:
 
     def _reset_data(self) -> None:
         requested = None
+        estimated = set()
         if self.controls is not None and self._auto_threshold_enabled:
-            requested = dict.fromkeys(self.active_channels, self._global_threshold_uv)
-        with self._write_thresholds(requested):
+            requested, estimated = self._auto_request(self._auto_threshold_multiplier)
+        with self._write_thresholds(requested) as missing:
             self._state.clear_data()
             self._cancel_calibration()
             self._finish_fits(cancel=True)
             self._restart_preprocessing()
-            self._auto_threshold_values.clear()
             for model in self._models():
                 context = detection_context(model)
                 model.reset()
                 begin_segment(model, context)
-            active = self._observed_channels()
+            self._sync_after_threshold_edit(estimated, missing)
             if self._auto_threshold_enabled and not requested:
-                self._apply_threshold_to_source_locked(active, self._global_threshold_uv)
-            # 手动模式保留各道上一次读回的值，可能并不相同。
-            self._sync_local_thresholds(self._local_thresholds(active))
+                self._apply_threshold_to_source_locked(
+                    self._observed_channels(), self._global_threshold_uv
+                )
             source = self._source
             dropped = source.get_dropped_count() if source is not None else 0
             self._state.update_metrics(None, dropped)
@@ -594,6 +613,9 @@ class AcquisitionWorker:
                 raise RuntimeError("请先连接数据源并开始采集，再执行校准分选。")
             self._cancel_calibration()
             self._calib_requested = True
+            self._needs_calibration_estimate = (
+                self.controls is not None and self._auto_threshold_enabled
+            )
             self._calib_start_t = time.monotonic()
             self._calib_duration_s = max(0.1, float(duration_s))
             self._calib_min_blocks = max(1, int(min_blocks))
@@ -620,8 +642,25 @@ class AcquisitionWorker:
             except NotImplementedError:
                 break
 
+    def _auto_request(self, multiplier: float) -> tuple[dict[int, float], set[int]]:
+        with self._control_lock:
+            # 只在用户操作时使用最近有效的一秒。没有可用电压时先核对原值，仍等首估。
+            estimates = {
+                ch: -multiplier * self._latest_noise[ch]
+                for ch in self._active_channels if ch in self._latest_noise
+            }
+            return estimates or self._local_thresholds(self._active_channels), set(estimates)
+
+    def _sync_after_threshold_edit(self, estimated: set[int], missing: set[int]) -> None:
+        self._auto_threshold_values.clear()
+        self._needs_initial_estimate = not estimated
+        self._needs_calibration_estimate = False
+        levels = self._local_thresholds(self._observed_channels())
+        self._auto_threshold_values.update({ch: levels[ch] for ch in estimated - missing})
+        self._sync_local_thresholds(levels)
+
     def set_auto_threshold(self, enabled: bool, multiplier: float | None = None) -> None:
-        """Switch manual/rolling detection at a batch boundary, keeping the manual value."""
+        """Switch detection mode at a batch boundary, keeping the manual value."""
         with self._control_lock, self._sorter_lock:
             k = self._auto_threshold_multiplier if multiplier is None else float(multiplier)
             if not np.isfinite(k) or k <= 0:
@@ -632,17 +671,21 @@ class AcquisitionWorker:
             ):
                 return
         requested = None
+        estimated = set()
         if self.controls:
-            requested = dict.fromkeys(self.active_channels, self._global_threshold_uv)
-        with self._write_thresholds(requested):
+            if enabled:
+                requested, estimated = self._auto_request(k)
+            else:
+                requested = dict.fromkeys(self.active_channels, self._global_threshold_uv)
+        with self._write_thresholds(requested) as missing:
             self._threshold_boundary("auto_on" if enabled else "auto_off")
             self._auto_threshold_enabled = bool(enabled)
             self._auto_threshold_multiplier = k
-            self._auto_threshold_values.clear()
-            active = self._observed_channels()
-            self._sync_local_thresholds(self._local_thresholds(active))
+            self._sync_after_threshold_edit(estimated, missing)
             if not requested:
-                self._apply_threshold_to_source_locked(active, self._global_threshold_uv)
+                self._apply_threshold_to_source_locked(
+                    self._observed_channels(), self._global_threshold_uv
+                )
 
     def _sync_source_channels(self, source: BaseDataSource) -> None:
         # 只读连接只能选 RHX 实际在送的通道；上游改变后也以生效表为准。
@@ -876,34 +919,44 @@ class AcquisitionWorker:
             self._calib_blocks.extend(blocks)
 
     def _apply_mad(self, values: dict[int, float]) -> dict[int, float]:
+        if self.controls is not None:
+            # 预处理仍须每秒测噪声来识别异常。只在首估和校准时自动发一轮命令。
+            self._latest_noise.update(values)
+            if (
+                self._auto_threshold_enabled
+                and (self._needs_initial_estimate or self._needs_calibration_estimate)
+                and not self.controls.is_busy("rolling")
+            ):
+                self.controls.submit("rolling", lambda: self._apply_auto_estimate(values))
+            return {}
         if not self._auto_threshold_enabled:
             return {}
         thresholds = {ch: -self._auto_threshold_multiplier * v for ch, v in values.items()}
-        if self.controls is not None:
-            # 可写连接也必须等设备取整、限幅并读回，再从下一批使用。
-            self.controls.submit("rolling", lambda: self._apply_rolling_readback(thresholds))
-            return {}
         for model in self._models():
             for ch, thr in thresholds.items():
                 model.set_channel_threshold(ch, thr)
         self._auto_threshold_values.update(thresholds)
         return thresholds
 
-    def _apply_rolling_readback(self, thresholds: dict[int, float]) -> None:
+    def _apply_auto_estimate(self, noise: dict[int, float]) -> None:
         with self._control_lock:
-            if not self._auto_threshold_enabled:
+            if not self._auto_threshold_enabled or not (
+                self._needs_initial_estimate or self._needs_calibration_estimate
+            ):
                 return
             requested = {
-                ch: value
-                for ch, value in thresholds.items()
+                ch: -self._auto_threshold_multiplier * value
+                for ch, value in noise.items()
                 if ch in self._active_channels
-                and round(value) != self._state.get_channel_threshold(ch)
             }
-        if requested:
-            with self._write_thresholds(requested) as missing:
-                confirmed = self._local_thresholds([ch for ch in requested if ch not in missing])
-                self._auto_threshold_values.update(confirmed)
-                self._sync_local_thresholds(confirmed)
+            if not requested:
+                return
+            # 读回失败也不能每秒重写。该道保留最后一次确认值，等用户下次重估。
+            self._needs_initial_estimate = self._needs_calibration_estimate = False
+        with self._write_thresholds(requested) as missing:
+            confirmed = self._local_thresholds([ch for ch in requested if ch not in missing])
+            self._auto_threshold_values.update(confirmed)
+            self._sync_local_thresholds(confirmed)
 
     def _handle_calibration_step(self) -> None:
         if self._calib_task is not None:
@@ -922,7 +975,11 @@ class AcquisitionWorker:
                 True, progress, f"正在收集校准波形（已攒 {len(self._calib_blocks)} 块）..."
             )
             return
+        if self.controls is not None and self.controls.is_busy("rolling"):
+            # 等下一轮轮询再拟合，模型也要用读回值；采集线程不等网络。
+            return
         self._calib_requested = False
+        self._needs_calibration_estimate = False
         if not self._calib_blocks:
             self._state.set_calibration_status(False, 0, "校准失败：未采集到波形块")
             return

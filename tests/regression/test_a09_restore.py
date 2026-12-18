@@ -102,9 +102,9 @@ def test_threshold_refusal_is_visible_in_window(qapp) -> None:
             server._apply_set = refuse
             win.auto_threshold_check.setChecked(False)
             win.threshold_spin.setValue(-91)
-            # 等待本次异步写入的读回，仍检查真实设备值和窗口提示。
+            # 自动模式连接时不发初值，首条手动命令读回前还没有该道的回执。
             assert _wait_until(
-                lambda: client.rx_stats()["threshold_readbacks"][0] == (-91, -91, -50), 2
+                lambda: client.rx_stats()["threshold_readbacks"].get(0) == (-91, -91, -50), 2
             )
             win._on_ui_tick()
             assert "成功" not in win._toast.text()
