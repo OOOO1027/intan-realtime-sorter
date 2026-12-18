@@ -13,7 +13,7 @@ import numpy as np
 from ..core.types import AcquisitionMetadata, SpikeEvent, UnitTemplate, WaveformBlock
 from ..io.base import BaseDataSource
 from ..sorting import BaseSpikeSorter, create_sorter
-from ..sorting.catalog import describe_plugin, plugin_name_for
+from ..sorting.catalog import algorithm_requires_calibration, describe_plugin, plugin_name_for
 from ..sorting.online_sorter import begin_segment, detection_context, set_lookahead
 from ..sorting.preprocessing import OnlinePreprocessor
 from .state import UIStateStore
@@ -339,10 +339,15 @@ class AcquisitionWorker:
             self._state.update_metrics(None, source.get_dropped_count())
             self._state.new_epoch("end" if ended else "stop")
             self._ended = ended
+            key, _ = describe_plugin(self._sorter.name)
+            needs_calibration = algorithm_requires_calibration(key)
+            calibrated = needs_calibration and self._sorter.is_calibrated
+            message = "已校准" if calibrated else "未校准"
             self._state.set_calibration_status(
                 calibrating=False,
-                progress=100 if self._sorter.is_calibrated else 0,
-                message="已校准" if self._sorter.is_calibrated else "未校准",
+                progress=100 if calibrated else 0,
+                message=message if needs_calibration else "无需校准",
+                is_calibrated=calibrated,
             )
             self._state.set_connection_state(connected=source.is_connected(), running=False)
 

@@ -367,6 +367,7 @@ class StatusSnapshot:
     total_channels: int = 1024
     calibrated_channel_count: int = 0
     total_unit_count: int = 0
+    calibrated_template_count: int = 0
     suppressed_artifact_count: int = 0
     last_error: str = ""
 
@@ -661,7 +662,7 @@ class UIStateStore:
             self._status.avg_batch_latency_ms = 0.0
             self._status.dropped_count = 0
             self._status.calibrated_channel_count = 0
-            self._status.total_unit_count = 0
+            self._status.calibrated_template_count = 0
             self._status.is_calibrated = False
             self._status.calibrating = False
             self._status.calib_progress = 0
@@ -758,7 +759,7 @@ class UIStateStore:
                     buf.version += 1
             self._status.is_calibrated = is_calibrated
             self._status.calibrated_channel_count = len(grouped)
-            self._status.total_unit_count = sum(len(v) for v in grouped.values())
+            self._status.calibrated_template_count = sum(len(v) for v in grouped.values())
 
     def clear_sorting_state(self) -> None:
         with self._lock:
@@ -773,7 +774,7 @@ class UIStateStore:
             )
             self._status.is_calibrated = False
             self._status.calibrated_channel_count = 0
-            self._status.total_unit_count = 0
+            self._status.calibrated_template_count = 0
 
     def update_metrics(self, batch_latency_ms: float | None, dropped_count: int) -> None:
         with self._lock:
@@ -1165,7 +1166,8 @@ class UIStateStore:
                 active_channel_count=s.active_channel_count,
                 total_channels=s.total_channels,
                 calibrated_channel_count=s.calibrated_channel_count,
-                total_unit_count=s.total_unit_count,
+                total_unit_count=self._statistics.active_group_count(),
+                calibrated_template_count=s.calibrated_template_count,
                 suppressed_artifact_count=s.suppressed_artifact_count,
                 last_error=s.last_error,
             )

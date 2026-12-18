@@ -118,6 +118,7 @@ class EpochSnapshot:
     single_events: tuple[Event, ...]
     single_units: tuple[UnitSummary, ...]
     sample_rate_hz: float
+    active_groups: int
 
     @property
     def grade_counts(self) -> dict[str, int]:
@@ -148,6 +149,10 @@ class EpochSnapshot:
     def summary(self) -> dict:
         """Keep historical exposure in the epoch, excluding unknowns from good totals."""
         result = dict(
+            local_candidates=sum(c.local_candidates for c in self.channels),
+            unassigned=sum(c.unassigned for c in self.channels),
+            software_groups=len(self.units),
+            active_groups=self.active_groups,
             impedance_checked=self.impedance_checked,
             impedance_abnormal=self.impedance_abnormal,
             waveform_checked=self.waveform_checked,
@@ -302,6 +307,15 @@ class _Epoch:
     input_peaks: int = 0
     losses: Counter = field(default_factory=Counter)
 
+    @property
+    def joint(self) -> bool:
+        """Return the ownership scope for a positive label."""
+        return self.algorithm.endswith("_multichannel") or self.algorithm == "spatial_pca_gmm"
+
+
+def _group_key(ch: int, uid: int, joint: bool) -> tuple[int, int]:
+    return (ch // 4 if joint else ch), uid
+
 
 class SessionStatisticsEngine:
     """Append data under the state lock and seal complete epochs exactly once."""
@@ -352,6 +366,14 @@ class SessionStatisticsEngine:
             }
         return excluded | e.masked | e.persistent_faults | e.stopped.keys()
 
+    def active_group_count(self) -> int:
+        """Count observed labels once per model without scanning the event history."""
+        if last := self.displayed_result():
+            return last.active_groups
+        e = self.current
+        joint = e.joint
+        return len({_group_key(ch, uid, joint) for ch, uid in e.sums if ch not in e.stopped})
+
     def active_summary(self) -> dict:
         """Return current channel-seconds without re-grading waveforms on the UI thread."""
         e = self.current
@@ -373,6 +395,7 @@ class SessionStatisticsEngine:
             ]
         return dict(
             _rate_totals(rows, self.fs),
+            software_groups=self.active_group_count(),
             bad=sum(k in ("open", "short") for k in self.classes.values()),
             checked=sum(k != "untested" for k in self.classes.values()),
         )
@@ -575,8 +598,8 @@ class SessionStatisticsEngine:
         for row in events:
             if row.source == "local" and row.unit_or_spike_id > 0:
                 # 联合模型的组号属于四道一组的模型，不能按瞬时最深峰所在道拆组。
-                index = row.channel_index // 4 if joint else row.channel_index
-                groups[index, row.unit_or_spike_id].append(row)
+                key = _group_key(row.channel_index, row.unit_or_spike_id, joint)
+                groups[key].append(row)
         rows = []
         for (_, uid), group in sorted(groups.items()):
             counts = Counter(r.channel_index for r in group)
@@ -680,7 +703,7 @@ class SessionStatisticsEngine:
 
     def _capture(self, sealed: bool) -> EpochSnapshot:
         e = self.current
-        joint = e.algorithm.endswith("_multichannel") or e.algorithm == "spatial_pca_gmm"
+        joint = e.joint
         measurements = {}
         units = self._units(e.events, e.sums, joint, measurements)
         return EpochSnapshot(
@@ -707,6 +730,7 @@ class SessionStatisticsEngine:
             tuple(e.single_events),
             self._units(e.single_events, e.single_sums, False, measurements),
             self.fs,
+            self.active_group_count(),
         )
 
     def new_epoch(

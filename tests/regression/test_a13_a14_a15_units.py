@@ -168,7 +168,7 @@ def test_joint_label_does_not_split_when_winner_moves() -> None:
     assert u.n_spikes == 60 and u.isi_pairs == 59 and u.ptp_uv == 100
 
 
-def test_detail_has_no_cross_unit_or_cross_gap_pairs(qapp) -> None:
+def test_detail_has_no_cross_unit_or_cross_gap_pairs(qapp: object) -> None:
     """The visible histogram and label must use the same four within-unit intervals."""
     from intan_realtime_sorter.ui.channel_detail_dialog import ChannelDetailDialog
 

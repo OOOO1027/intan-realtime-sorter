@@ -104,7 +104,7 @@ def test_switch_marks_history_stopped_immediately() -> None:
 
 
 @pytest.mark.parametrize("choice", ["top16", "top32", "sorted"])
-def test_bad_channels_cannot_win_filters(qapp, choice: str) -> None:
+def test_bad_channels_cannot_win_filters(qapp: object, choice: str) -> None:
     """Filtering out bad rows must happen before truncation."""
     from intan_realtime_sorter.ui.main_window import MainWindow
 
@@ -125,7 +125,7 @@ def test_bad_channels_cannot_win_filters(qapp, choice: str) -> None:
         win.close()
 
 
-def test_automatic_default_and_manual_option(qapp) -> None:
+def test_automatic_default_and_manual_option(qapp: object) -> None:
     """Manual mode can still be selected without changing its initial value."""
     from intan_realtime_sorter.ui.main_window import MainWindow
 
@@ -140,7 +140,7 @@ def test_automatic_default_and_manual_option(qapp) -> None:
         win.close()
 
 
-def test_replay_keeps_offscreen_channels_available_for_search(qapp, tmp_path: Path) -> None:
+def test_replay_keeps_offscreen_channels_available_for_search(qapp: object, tmp_path: Path) -> None:
     """An out-of-view channel is computed during playback and searchable after EOF."""
     import struct
 
