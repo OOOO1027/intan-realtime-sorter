@@ -28,7 +28,7 @@
 - **多通道主网格建议默认同屏通道数**：`16`（32 通道真机时 `32` 亦可）
 - **`scripts/check_rhx.py` 实测输出摘要**（Intan RHX 3.5.2 Playback 回放模式，`ControllerRecordUSB3`，A 端口 32 通道 @ `20000` Hz，全通道阈值 `-70 µV`）：
   - Command 端口（`5000`）：`get sampleratehertz` -> `Return: SampleRateHertz 20000`；`get runmode` -> `Return: RunMode Run`；`get type` -> `Return: Type ControllerRecordUSB3`；`a.numberamplifierchannels` -> `32`，`b/c/d` -> `0`，`e–h` 报 `Unrecognized parameter`（客户端已改为逐端口探测）。
-  - 数据端口（`5001`/`5002`）：默认 `Disconnected`，需在 `Data Output` 页点 `Connect`，或由客户端下发 `set <socket>.Status Pending`；连接成功后 `StatusOnClientDisconnect=Pending`，客户端断开后端口自动回到监听状态，无需人工重连。
+  - 数据端口（`5001`/`5002`）：默认 `Disconnected`，需在 `Data Output` 页点 `Connect`，或由客户端下发 `set <socket>.Status Pending`；当时设置为 `StatusOnClientDisconnect=Pending`，断开后端口自动回到监听状态。当前版本默认只读，不会自动设置这两项，连接步骤见[使用手册](user-guide.md)。
   - Waveform 端口（`5001`）首包头信息与格式备注：收到 1024 字节，前 16 字节 hex `087af02e004e2f00018020802580847f`；魔数 `0x2EF07A08`（小端 `TCPWaveformMagicNumber`），时间戳 `0x002F4E00`（`3,100,160`），采样字在 `32768`（`0 µV`，`0.195 µV/count`）附近；32 路 `HIGH` 时为 `2177` words/block（`68` B/帧 = 4 B 时间戳 + 32 × uint16），每块 = 4 B 魔数 + 128 帧。
   - Spike 端口（`5002`）首包头信息与格式备注：收到 14 字节，hex `0f71e23a412d303138395e2f0001`；魔数 `0x3AE2710F`（`TCPSpikeMagicNumber`）+ 5 B ASCII 通道名 `A-018` + 4 B 时间戳 `0x002F5E39` + 1 B `spike_id = 1`，与源码 14 字节定长结构一致。
   - 端到端连续采集验证（32 路 HIGH + 32 路 Spike，10.0 s）：实收 `1550` 块（`154.9` 块/s ≈ `20000 / 128`），形状 `(32, 128)` `float32`，跨块时间戳零跳变，采样范围 `-78.58 … 77.81 µV`，收到 `9` 个 Spike 事件（`spike_id` 1–4），`dropped_count == 0`、`last_error is None`。（注：1024 通道全量 Spike 接收仍待实验室 1024 通道真机控制器补测。）
