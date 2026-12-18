@@ -1283,6 +1283,7 @@ class RHXClient(BaseDataSource):
             layout_gap_samples = self._layout_gap_samples
             gap_intervals = list(self._gap_intervals)
             layout_changes = self._layout_changes
+            spike_channels = tuple(ch for ch, f in self._band_flags.items() if f.get("spike"))
         error = "；".join(self._stream_errors.copy().values())
         if connection == "部分数据流中断" and not error:
             reason = (
@@ -1299,6 +1300,8 @@ class RHXClient(BaseDataSource):
             "threshold_warning": "、".join(mismatches),
             "stream_error": error,
             "waveform_port": self.config.waveform_port,
+            "spike_channels": spike_channels,
+            "spike_stream_failed": self.config.spike_port in self._stream_errors,
             "threshold_readbacks": thresholds,
             "restore_failures": list(self._restore_failures),
             "restore_skipped": list(self._restore_skipped),
