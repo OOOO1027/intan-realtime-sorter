@@ -293,3 +293,25 @@ def test_r4_preset_invalidates_independent_receipt_before_new_noise() -> None:
         _receipt(w, "rolling")
         assert server.thresholds == {0: -42, 1: -42}
         assert not w.worker.rx_stats()["threshold_unconfirmed"]
+
+
+def test_r1_joint_counts_keep_tiny_cell_markers(window: MainWindow) -> None:
+    """A shared count must not erase the state glyph when the label cannot fit."""
+    w = window
+    w.state.new_epoch("algorithm", "spatial_pca_gmm")
+    w.state.commit_batch([_block([0, 1])], [_peak(20)], [], [0], {})
+    _display(w)
+    canvas = w.heatmap_panel._canvas
+    assert "1 组" in canvas.badge(1)
+    # 比同一台机器同一格的像素，不绑定操作系统的字体和渲染结果。
+    canvas.configure_grid(list(range(1024)), 32, 32)
+    canvas.statuses = {0: "无事件", 1: "未观察", 2: "已屏蔽", 3: "已停止计算"}
+    assert canvas._cell_rect(0).height() < 15
+    rates = np.zeros(1024)
+    canvas.set_data(rates, [], {})
+    markers = canvas.grab().toImage()
+    canvas.set_data(rates, [], dict.fromkeys(range(4), 1))
+    shared = canvas.grab().toImage()
+    for ch in canvas.statuses:
+        rect = canvas._cell_rect(ch).toAlignedRect()
+        assert markers.copy(rect) == shared.copy(rect), canvas.statuses[ch]

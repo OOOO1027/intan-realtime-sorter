@@ -175,6 +175,8 @@ class _ChannelBlockCanvas(QWidget):
                         painter.fillRect(box, fill)
                     painter.drawText(box, Qt.AlignRight | Qt.AlignVCenter, badge)
                     continue
+            # 放不下组数时仍画前面的状态符号。
+            badge = badge[:1]
             if badge in ("×", "·", "○", "Ⅱ"):
                 # 小格也用几何标记，不依赖字体能否显示或人眼能否分辨色相。
                 painter.setPen(QPen(ink, 1.2))
