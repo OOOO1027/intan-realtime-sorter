@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Literal
 
-Action = Literal["channels", "threshold"]
+Action = Literal["channels", "threshold", "clear"]
 
 
 class ControlQueue:
@@ -17,6 +17,7 @@ class ControlQueue:
         self._condition = threading.Condition()
         self._pending: dict[Action, tuple[float, Callable[[], None]]] = {}
         self._results: dict[Action, str] = {}
+        self._running: Action | None = None
         self._stopping = False
         self._thread = threading.Thread(target=self._run, name="RHXControl", daemon=True)
         self._thread.start()
@@ -25,9 +26,17 @@ class ControlQueue:
         """Keep at most one waiting command of each kind."""
         with self._condition:
             if not self._stopping:
+                if action == "clear":
+                    self._pending.pop("threshold", None)
+                    self._results.pop("threshold", None)
                 self._results.pop(action, None)
                 self._pending[action] = (time.monotonic() + 0.075, command)
                 self._condition.notify()
+
+    def is_busy(self, action: Action) -> bool:
+        """Include both coalescing and the interval spent waiting for RHX."""
+        with self._condition:
+            return action in self._pending or self._running == action
 
     def results(self) -> dict[Action, str]:
         """Collect confirmed changes or errors without waiting for a network call."""
@@ -56,11 +65,15 @@ class ControlQueue:
                     self._condition.wait(remaining)
                     continue
                 del self._pending[action]
+                self._running = action
             error = ""
             try:
                 command()
             except Exception as exc:
                 error = str(exc)
             with self._condition:
-                if action not in self._pending:
+                self._running = None
+                if action not in self._pending and not (
+                    action == "threshold" and "clear" in self._pending
+                ):
                     self._results[action] = error

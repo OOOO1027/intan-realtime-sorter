@@ -192,6 +192,12 @@ class AcquisitionWorker:
             return self._global_threshold_uv
 
     @property
+    def auto_threshold_settings(self) -> tuple[bool, float]:
+        """Read the committed mode and multiplier together after a control receipt."""
+        with self._control_lock:
+            return self._auto_threshold_enabled, self._auto_threshold_multiplier
+
+    @property
     def auto_threshold_values(self) -> dict[int, float]:
         with self._control_lock:
             return dict(self._auto_threshold_values)
@@ -258,11 +264,11 @@ class AcquisitionWorker:
         # 命令结束后才允许断开并恢复 RHX。等待期间不能持控制锁。
         if self.controls is not None:
             self.controls.close()
-            self.controls = None
         # 工作线程退出前还需要控制锁，不能在持锁时等待它。
         self.stop_acquisition()
         with self._control_lock:
             source, self._source = self._source, None
+            self.controls = None
             self._auto_threshold_values.clear()
             self._state.set_connection_state(connected=False, running=False)
         if source is not None:
@@ -374,11 +380,11 @@ class AcquisitionWorker:
         assert isinstance(source, RHXClient)
         for ch, value in requested.items():
             source.set_channel_threshold(ch, value)
-        reads = source.rx_stats()["threshold_readbacks"]
-        return {
-            ch: reads[ch][2] if reads[ch][2] is not None else self._state.get_channel_threshold(ch)
-            for ch in requested
-        }
+        stats = source.rx_stats()
+        reads = stats["threshold_readbacks"]
+        if any(reads[ch][2] is None for ch in requested):
+            raise RuntimeError(stats.get("threshold_warning") or "RHX 未确认阈值")
+        return {ch: reads[ch][2] for ch in requested}
 
     def set_active_channels(self, channel_indices: Sequence[int]) -> None:
         """Publish only channels confirmed by the active source."""
@@ -544,7 +550,18 @@ class AcquisitionWorker:
 
     def reset_data(self) -> None:
         """Seal completed results, clear the display and relearn automatic thresholds."""
-        with self._control_lock:
+        if controls := self.controls:
+            controls.submit("clear", self._reset_data)
+        else:
+            self._reset_data()
+
+    def _reset_data(self) -> None:
+        confirmed = None
+        if self.controls is not None and self._auto_threshold_enabled:
+            confirmed = self._write_thresholds(
+                dict.fromkeys(self.active_channels, self._global_threshold_uv)
+            )
+        with self._control_lock, self._sorter_lock:
             self._state.clear_data()
             self._cancel_calibration()
             self._finish_fits(cancel=True)
@@ -554,15 +571,16 @@ class AcquisitionWorker:
                 context = detection_context(model)
                 model.reset()
                 begin_segment(model, context)
-                for ch in self._observed_channels():
-                    model.set_channel_threshold(ch, self._global_threshold_uv)
-            if self._auto_threshold_enabled:
-                self._state.set_channel_thresholds(
-                    dict.fromkeys(self._observed_channels(), self._global_threshold_uv)
-                )
-                self._apply_threshold_to_source_locked(
-                    self._observed_channels(), self._global_threshold_uv
-                )
+            active = self._observed_channels()
+            if self._auto_threshold_enabled and confirmed is None:
+                self._apply_threshold_to_source_locked(active, self._global_threshold_uv)
+                confirmed = dict.fromkeys(active, self._global_threshold_uv)
+            # 手动模式保留各道上一次读回的值，可能并不相同。
+            values = confirmed or {}
+            self._sync_local_thresholds({
+                ch: values[ch] if ch in values else self._state.get_channel_threshold(ch)
+                for ch in active
+            })
             source = self._source
             dropped = source.get_dropped_count() if source is not None else 0
             self._state.update_metrics(None, dropped)
@@ -673,8 +691,8 @@ class AcquisitionWorker:
                 connection = getattr(source, "connection_state", None)
                 if connection is not None:
                     self._state.set_connection_state(connected=True, running=connection == "正常")
-                    if self.controls is None:
-                        with self._control_lock:
+                    with self._control_lock, self._sorter_lock:
+                        if self.controls is None or not self.controls.is_busy("channels"):
                             self._sync_source_channels(source)
                 packet, upcoming = upcoming or read(max_blocks=32), []
                 blocks = packet if clocked else self._tag_waveforms(packet, source)

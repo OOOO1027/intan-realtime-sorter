@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -614,6 +614,10 @@ class MainWindow(QMainWindow):
         self.access_combo.setEnabled(False)
         self.acquire_btn.setEnabled(False)
         self.acquire_btn.setText(label)
+        self.clear_btn.setEnabled(False)
+        self.auto_threshold_check.setEnabled(False)
+        self.multiplier_combo.setEnabled(False)
+        self.threshold_spin.setEnabled(False)
         return self._op_generation
 
     def _start_connect_task(self) -> None:
@@ -706,7 +710,7 @@ class MainWindow(QMainWindow):
         self.acquire_btn.setEnabled(True)
         self._listen_mode = False
         self._listen_timer.stop()
-        self._refresh_auto_threshold_label()
+        self._sync_threshold_controls()
         self._connection_error = message
         self.heatmap_panel.set_filter_hint(message or "已断开数据源连接", is_error=not ok)
         self._show_toast(message or "已断开数据源连接", success=ok)
@@ -846,12 +850,21 @@ class MainWindow(QMainWindow):
             self._show_toast(text, duration_ms=5000)
 
     def _on_clear_data_clicked(self) -> None:
+        if self._op_inflight:
+            return
+        self.worker.reset_data()
+        if self.worker.controls is not None:
+            self.auto_threshold_label.setText("清除中，等待读回")
+            self._sync_controls_state()
+            return
+        self._finish_clear_data()
+
+    def _finish_clear_data(self) -> None:
         for dlg in list(self._detail_dialogs.values()):
             dlg.close()
         self._detail_dialogs.clear()
         auto_threshold = self.auto_threshold_check.isChecked()
-        self.worker.reset_data()
-        if auto_threshold:
+        if auto_threshold and self.worker.controls is None:
             # 自动阈值：回到初始阈值，让后台按清除后的新数据重新估计；
             # 手动阈值下则保留用户当前设置，不清除时也不改动。
             self._set_threshold_display(self._manual_threshold_uv)
@@ -861,7 +874,9 @@ class MainWindow(QMainWindow):
         rates = self._state.get_firing_rates()
         self.heatmap_panel.update_heatmap(rates, self.worker.active_channels, {})
         self._refresh_auto_threshold_label()
-        if auto_threshold:
+        if auto_threshold and self.worker.controls is not None:
+            hint = toast = "已清除当前数据，按 RHX 读回值启动自动阈值重估"
+        elif auto_threshold:
             hint = "已清除当前数据；自动阈值已重置为初始值，将按新数据重新估计"
             toast = (
                 "已清除当前数据，自动阈值重置为初始值并重新估计"
@@ -915,9 +930,20 @@ class MainWindow(QMainWindow):
         self._toast.raise_()
         self._toast_timer.start(int(duration_ms))
 
+    def _sync_threshold_controls(self) -> None:
+        enabled, multiplier = self._worker.auto_threshold_settings
+        with QSignalBlocker(self.auto_threshold_check), QSignalBlocker(self.multiplier_combo):
+            self.auto_threshold_check.setChecked(enabled)
+            self.multiplier_combo.setCurrentIndex(self.multiplier_combo.findData(multiplier))
+        self.multiplier_combo.setEnabled(enabled)
+        self.threshold_spin.setEnabled(not enabled)
+        self._manual_threshold_uv = self._worker.global_threshold_uv
+        self._refresh_auto_threshold_label()
+        self.snaps_panel.set_threshold_uv(self.threshold_spin.value())
+
     def _receive_controls(self) -> None:
         controls = self._worker.controls
-        if controls is None:
+        if controls is None or self._op_inflight:
             return
         for action, error in controls.results().items():
             if error:
@@ -925,15 +951,15 @@ class MainWindow(QMainWindow):
             if action == "channels":
                 self.spike_panel.set_channels(self._worker.active_channels)
             else:
-                self._manual_threshold_uv = self._worker.global_threshold_uv
-                self._refresh_auto_threshold_label()
-                self.snaps_panel.set_threshold_uv(self._manual_threshold_uv)
+                self._sync_threshold_controls()
+                if action == "clear" and not error:
+                    self._finish_clear_data()
                 warning = self._worker.rx_stats().get("threshold_warning")
                 if warning:
                     self._show_toast(warning, success=False)
 
     def _on_threshold_changed(self, value: float) -> None:
-        if self.auto_threshold_check.isChecked():
+        if self._op_inflight or self.auto_threshold_check.isChecked():
             return
         if controls := self._worker.controls:
             controls.submit("threshold", partial(self._worker.set_global_threshold, value))
@@ -952,6 +978,8 @@ class MainWindow(QMainWindow):
         self.threshold_spin.blockSignals(False)
 
     def _on_auto_threshold_toggled(self, checked: bool) -> None:
+        if self._op_inflight:
+            return
         self.multiplier_combo.setEnabled(checked)
         self.threshold_spin.setEnabled(not checked)
         multiplier = self.multiplier_combo.currentData()
@@ -971,11 +999,19 @@ class MainWindow(QMainWindow):
         self.auto_threshold_check.setToolTip(tip)
 
     def _refresh_auto_threshold_label(self) -> None:
+        controls = self._worker.controls
+        if controls and (controls.is_busy("threshold") or controls.is_busy("clear")):
+            return
         if not self.auto_threshold_check.isChecked():
             self._set_threshold_display(self._manual_threshold_uv)
             self._show_threshold_status("")
             return
         values = self._worker.auto_threshold_values
+        if not values and controls:
+            # 第一秒的滚动估计尚未形成时，显示各道已确认的起始阈值。
+            values = {
+                ch: self._state.get_channel_threshold(ch) for ch in self._worker.active_channels
+            }
         if not values:
             self._show_threshold_status(
                 f"滚动 {self.multiplier_combo.currentData()}σ · 等待电压"
@@ -1027,7 +1063,7 @@ class MainWindow(QMainWindow):
     def _apply_active_channels(self, channel_indices: Sequence[int]) -> None:
         """应用激活通道集合；TDT 面板是独立查看器，不跟随这里的任何选择。"""
         selected = [int(ch) for ch in channel_indices][: self._grid_size]
-        if not selected:
+        if self._op_inflight or not selected:
             return
         if controls := self._worker.controls:
             controls.submit("channels", partial(self._worker.set_active_channels, selected))
@@ -1156,7 +1192,12 @@ class MainWindow(QMainWindow):
         self.sorter_combo.setEnabled(not status.calibrating)
         self.mode_combo.setEnabled(not status.calibrating)
         self.max_clusters_spin.setEnabled(not status.calibrating)
-        self.auto_threshold_check.setEnabled(not status.calibrating)
+        controls = self._worker.controls
+        clearing = controls is not None and controls.is_busy("clear")
+        self.auto_threshold_check.setEnabled(not status.calibrating and not clearing)
+        self.clear_btn.setEnabled(not clearing)
+        self.multiplier_combo.setEnabled(not clearing and self.auto_threshold_check.isChecked())
+        self.threshold_spin.setEnabled(not clearing and not self.auto_threshold_check.isChecked())
 
     def _refresh_rate_summary(self) -> None:
         s = self._state.active_summary()
