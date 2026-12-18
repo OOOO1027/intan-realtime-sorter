@@ -12,8 +12,10 @@ from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
 
+import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,6 +32,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStatusBar,
@@ -39,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.export import describe_export, export_session_bundle
+from ..core.statistics import EpochSnapshot
 from ..io import BaseDataSource, RHXClient
 from ..sorting import list_sorters
 from ..sorting.catalog import (
@@ -56,6 +60,7 @@ from .heatmap_panel import HeatmapOverviewPanel
 from .snaps_panel import TDTSnapsWorkbench
 from .state import (
     UIStateStore,
+    format_firing_rate,
     select_sorted_channels,
     select_top_active_channels,
 )
@@ -65,6 +70,7 @@ from .theme import (
     ACCENT_SUCCESS,
     ACCENT_WARNING,
     BORDER_COLOR,
+    GRADE_NAMES,
     TEXT_MUTED,
     build_light_stylesheet,
 )
@@ -126,6 +132,15 @@ class MainWindow(QMainWindow):
         self._last_heatmap_t = 0.0
         self._rate_text = ""
         self._rate_cut = (0, None)
+        self._display_revision = -1
+        self._epoch: EpochSnapshot | None = None
+        self._rates = np.full(1024, np.nan)
+        self._ranking: list[int] = []
+        self._group_counts: dict[int, int] = {}
+        self._source_name = ""
+        self._receipt = ""
+        self._stopped_at = ""
+        self.export_path: Path | None = None
         self._manual_threshold_uv = -50.0
         self._listen_mode = False
         self._op_inflight = False
@@ -153,7 +168,7 @@ class MainWindow(QMainWindow):
 
         self._setup_ui(default_source)
 
-        self._toast = QLabel(self)
+        self._toast = QLabel(self.statusBar())
         self._toast.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._toast.setAlignment(Qt.AlignCenter)
         self._toast.hide()
@@ -207,20 +222,22 @@ class MainWindow(QMainWindow):
 
         row1 = QHBoxLayout()
         row1.setSpacing(3)
-        row1.addWidget(QLabel("数据源："))
+        row1.addWidget(QLabel("数据源"))
         self.source_combo = QComboBox()
         self.source_combo.addItem("RHX", "rhx")
         self.source_combo.setMinimumWidth(60)
         src_idx = self.source_combo.findData(default_source)
         if src_idx >= 0:
             self.source_combo.setCurrentIndex(src_idx)
+        self.source_combo.setToolTip("RHX 是 Intan 采集软件，TCP 是传送波形和事件的网络连接。")
+        self.source_combo.setMaximumWidth(232)
         row1.addWidget(self.source_combo)
         self.access_combo = QComboBox()
         self.access_combo.addItems(["只读", "可写"])
         self.access_combo.setToolTip("只读仅查看 RHX 已开输出。可写将更改输出、阈值和端口设置。")
         row1.addWidget(self.access_combo)
 
-        row1.addWidget(QLabel("缓冲区："))
+        row1.addWidget(QLabel("缓冲区"))
         self.recv_buffer_spin = QDoubleSpinBox()
         self.recv_buffer_spin.setRange(1.0, 16.0)
         self.recv_buffer_spin.setSingleStep(1.0)
@@ -228,7 +245,7 @@ class MainWindow(QMainWindow):
         self.recv_buffer_spin.setValue(self._recv_buffer_bytes / (1024 * 1024))
         self.recv_buffer_spin.setSuffix(" MB")
         self.recv_buffer_spin.setMaximumWidth(96)
-        self.recv_buffer_spin.setToolTip("RHX TCP 接收缓冲区；连接前修改会在下次连接生效")
+        self.recv_buffer_spin.setToolTip("MB 表示兆字节。连接前修改网络接收缓冲区，下次连接生效")
         self.recv_buffer_spin.valueChanged.connect(self._on_recv_buffer_changed)
         row1.addWidget(self.recv_buffer_spin)
 
@@ -248,7 +265,7 @@ class MainWindow(QMainWindow):
 
         row1.addWidget(self._make_vsep())
 
-        row1.addWidget(QLabel("阈值："))
+        row1.addWidget(QLabel("全局默认阈值"))
         self.threshold_spin = QDoubleSpinBox()
         self.threshold_spin.setRange(-500.0, -5.0)
         self.threshold_spin.setSingleStep(5.0)
@@ -265,11 +282,17 @@ class MainWindow(QMainWindow):
             "可写时估一次写入 RHX，之后固定。重开自动、改倍数、清除或校准时重估。\n"
             "只读、回放和仿真时每秒随噪声更新，只用于本软件检峰。"
         )
-        self._threshold_help = self.auto_threshold_check.toolTip()
+        self._threshold_help = self.auto_threshold_check.toolTip() + (
+            "\nµV 表示微伏。手动时是全局默认，自动时显示各道估计值的中位数。"
+            "独立设置的通道不跟随全局调整。"
+        )
         self.auto_threshold_check.toggled.connect(self._on_auto_threshold_toggled)
         row1.addWidget(self.auto_threshold_check)
 
         self.multiplier_combo = QComboBox()
+        self.multiplier_combo.setToolTip(
+            "σ 表示噪声大小。自动取负 4.5 或 3.5 倍，取消自动后手动调整。"
+        )
         self.multiplier_combo.addItem("−4.5σ", 4.5)
         self.multiplier_combo.addItem("−3.5σ", 3.5)
         self.multiplier_combo.currentIndexChanged.connect(
@@ -292,7 +315,7 @@ class MainWindow(QMainWindow):
 
         row1.addWidget(self._make_vsep())
 
-        row1.addWidget(QLabel("分选算法："))
+        row1.addWidget(QLabel("分选算法"))
         self.sorter_combo = QComboBox()
         for item in ALGORITHM_CATALOG:
             self.sorter_combo.addItem(item["label"], item["key"])
@@ -303,9 +326,13 @@ class MainWindow(QMainWindow):
         self.sorter_combo.setCurrentIndex(sorter_idx)
         self.sorter_combo.currentIndexChanged.connect(self._on_sorter_changed)
         self.sorter_combo.setMinimumWidth(90)
+        self.sorter_combo.setToolTip(
+            "PCA 主成分分析，提取波形特征。GMM 高斯混合模型，按特征分组。"
+            "K-means 按距离聚类，EM 迭代估计分组参数。"
+        )
         row1.addWidget(self.sorter_combo)
 
-        row1.addWidget(QLabel("模式："))
+        row1.addWidget(QLabel("模式"))
         self.mode_combo = QComboBox()
         for key, label in MODE_CATALOG:
             self.mode_combo.addItem(label, key)
@@ -316,7 +343,7 @@ class MainWindow(QMainWindow):
         self.mode_combo.setMinimumWidth(80)
         row1.addWidget(self.mode_combo)
 
-        self.max_clusters_label = QLabel("最大聚类数：")
+        self.max_clusters_label = QLabel("最大聚类数")
         row1.addWidget(self.max_clusters_label)
         self.max_clusters_spin = QSpinBox()
         self.max_clusters_spin.setRange(1, 8)
@@ -338,6 +365,39 @@ class MainWindow(QMainWindow):
         ctrl_vbox.addLayout(row1)
         root_layout.addWidget(control_bar)
 
+        self.source_label = QLabel()
+        self.source_label.setTextFormat(Qt.PlainText)
+        self.source_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.grade_label = QLabel()
+        self.grade_label.setStyleSheet(f"color: {ACCENT_WARNING}; font-weight: 600;")
+        self.grade_label.hide()
+        reception = QHBoxLayout()
+        reception.addWidget(self.source_label, 1)
+        reception.addWidget(self.grade_label)
+
+        results = QHBoxLayout()
+        self.coverage_label = QLabel()
+        self.coverage_label.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self.groups_btn = QPushButton("0 组  ·  合格 0  ▾")
+        self.groups_btn.setObjectName("PrimaryButton")
+        self.groups_btn.setStyleSheet("font-size: 13px; padding: 1px 12px;")
+        self.groups_btn.setToolTip("点开六类去向。合格指良好分离的候选组，未分组的峰不算一组。")
+        self.groups_btn.setCheckable(True)
+        self.groups_btn.toggled.connect(self.grade_label.setVisible)
+        self.rate_label = QLabel()
+        self.rate_label.setStyleSheet("font-size: 13px; font-weight: 600;")
+        self.rate_label.setToolTip(
+            "Hz（赫兹）是每秒次数。仅计阻抗正常且无持续波形异常的道。"
+            "一条道上有效计算一秒是一个通道秒。检出总数含未分组峰。"
+        )
+        results.addWidget(self.coverage_label)
+        results.addSpacing(12)
+        results.addWidget(self.groups_btn)
+        results.addSpacing(12)
+        results.addWidget(self.rate_label)
+        results.addStretch()
+        root_layout.addLayout(results)
+
         # 2. 逐通道行视图与 TDT 共用页签右侧的操作按钮。
         self.grid_size_combo = QComboBox()
         self.grid_size_combo.addItem("16 通道", 16)
@@ -348,8 +408,8 @@ class MainWindow(QMainWindow):
         self.grid_size_combo.currentIndexChanged.connect(self._on_grid_size_changed)
 
         self.heatmap_panel = HeatmapOverviewPanel()
-        self.heatmap_panel.setMinimumWidth(200)
-        self.heatmap_panel.setMaximumWidth(320)
+        self.heatmap_panel.setMinimumWidth(330)
+        self.heatmap_panel.setMaximumWidth(510)
         self.heatmap_panel.set_channels_metadata(self._state.channels)
         self.heatmap_panel.set_grid_size(self._grid_size)
         self.heatmap_panel.channelsSelected.connect(self._apply_active_channels)
@@ -357,6 +417,7 @@ class MainWindow(QMainWindow):
         self.heatmap_panel.sortedOnlyRequested.connect(self._on_sorted_only_requested)
         self.heatmap_panel.resetChannelsRequested.connect(self._on_reset_channels_requested)
 
+        self.heatmap_panel.snapsRequested.connect(self._open_snaps)
         self.spike_panel = ChannelSpikePanel()
         self.spike_panel.set_channels_metadata(self._state.channels)
         self.spike_panel.set_channels(self._state.get_active_channels())
@@ -372,7 +433,7 @@ class MainWindow(QMainWindow):
         self.row_view_page.addWidget(self.spike_panel)
         self.row_view_page.setStretchFactor(0, 1)
         self.row_view_page.setStretchFactor(1, 4)
-        self.row_view_page.setSizes([200, 920])
+        self.row_view_page.setSizes([370, 970])
 
         self.snaps_panel = TDTSnapsWorkbench()
         active = self._state.get_active_channels()
@@ -383,11 +444,19 @@ class MainWindow(QMainWindow):
         self.right_tabs.setObjectName("RightTabs")
         self.right_tabs.addTab(self.row_view_page, "逐通道行视图")
         self.right_tabs.addTab(self.snaps_panel, "TDT Snaps")
+        self.right_tabs.setTabToolTip(1, "TDT Snaps 是独立的单通道波形和分组查看器。")
+        self.snaps_panel.join_btn.clicked.connect(self._join_snaps)
+        self.snaps_panel.plus_btn.clicked.connect(lambda: self._adjust_threshold(5))
+        self.snaps_panel.minus_btn.clicked.connect(lambda: self._adjust_threshold(-5))
+        self.snaps_panel.follow_btn.clicked.connect(
+            lambda: self._set_override(self.snaps_panel.focused_channel)
+        )
         self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
         actions = QWidget()
         buttons = QHBoxLayout(actions)
         buttons.setContentsMargins(0, 0, 0, 0)
-        prep = QPushButton("预处理")
+        self.prep_btn = prep = QPushButton("预处理")
+        prep.setToolTip("更改屏蔽、50 Hz 陷波或参考会开始新段，已算结果仍可导出。")
         menu = QMenu(prep)
         for label, key in (
             ("屏蔽坏道", "mask_bad_channels"),
@@ -397,26 +466,38 @@ class MainWindow(QMainWindow):
             action = menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(True)
-            action.toggled.connect(
-                lambda checked, k=key: self._worker.set_preprocessing(**{k: checked})
-            )
+            action.toggled.connect(lambda checked, k=key: self._change_preprocessing(k, checked))
+        menu.addSeparator()
+        menu.addAction("改变以上选项将开始新段").setEnabled(False)
         prep.setMenu(menu)
         self.export_btn = QPushButton("导出")
         self.export_btn.setToolTip("导出整个会话，含清除前的分段。保存前可查看各段范围。")
         self.export_btn.clicked.connect(self._on_export_clicked)
+        self.overrides_btn = QPushButton("独立 0 道")
+        self.overrides_btn.setEnabled(False)
+        self.overrides_btn.clicked.connect(lambda: self._set_override(None))
+        buttons.addWidget(self.overrides_btn)
         buttons.addWidget(prep)
         buttons.addWidget(self.export_btn)
         self.right_tabs.setCornerWidget(actions)
         root_layout.addWidget(self.right_tabs, stretch=1)
 
+        root_layout.addLayout(reception)
+
         # 3. 底部状态栏
         status_bar = QStatusBar()
         self.setStatusBar(status_bar)
+        self.folder_btn = QPushButton("打开目录")
+        self.folder_btn.clicked.connect(self._open_export)
+        self.folder_btn.hide()
+        status_bar.addPermanentWidget(self.folder_btn)
         self.connection_label = QLabel("已断开")
         self.connection_label.setMaximumWidth(360)
         status_bar.addWidget(self.connection_label, 1)
         self.fps_label = QLabel("UI 刷新: 0.0 FPS")
+        self.fps_label.setToolTip("UI 是界面。FPS 表示每秒刷新回调次数，不代表每条曲线的更新次数。")
         self.latency_label = QLabel("批计算耗时: 0.00 ms")
+        self.latency_label.setToolTip("ms 表示毫秒。只计每批计算，不含绘制和等候。")
         self.dropped_label = QLabel("丢帧数: 0")
         self.artifact_label = QLabel("伪迹抑制: 0")
         self.active_ch_label = QLabel(f"激活通道: {self._grid_size} / 1024")
@@ -478,6 +559,7 @@ class MainWindow(QMainWindow):
             self._sync_controls_state()
             return False
 
+        self._new_display_source()
         self.setWindowTitle(f"Intan {meta.num_channels} 通道实时 Spike 分选监控系统")
         self.heatmap_panel.set_channels_metadata(meta.channels)
         self.spike_panel.set_channels_metadata(meta.channels)
@@ -531,9 +613,7 @@ class MainWindow(QMainWindow):
             sp_bytes = int(stats.get("spike_bytes", 0))
             wf_rate = (wf_bytes - int(prev.get("waveform_bytes", 0))) / dt
             sp_rate = (sp_bytes - int(prev.get("spike_bytes", 0))) / dt
-            expected = len(self._worker.active_channels) * float(
-                self._state.sample_rate_hz
-            ) * 2.0
+            expected = len(self._worker.active_channels) * float(self._state.sample_rate_hz) * 2.0
             record = {
                 "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "waveform_Bps": round(wf_rate, 1),
@@ -703,6 +783,7 @@ class MainWindow(QMainWindow):
             return
         self._listen_mode = False
         self._listen_timer.stop()
+        self._new_display_source()
         self.setWindowTitle(f"Intan {meta.num_channels} 通道实时 Spike 分选监控系统")
         self.heatmap_panel.set_channels_metadata(meta.channels)
         self.spike_panel.set_channels_metadata(meta.channels)
@@ -802,11 +883,16 @@ class MainWindow(QMainWindow):
 
     def _confirm_export(self, text: str) -> bool:
         if len(text) < 700 and text.count("\n") < 12:
-            return QMessageBox.question(
-                self, "确认导出", text,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            ) == QMessageBox.StandardButton.Yes
+            return (
+                QMessageBox.question(
+                    self,
+                    "确认导出",
+                    text,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                == QMessageBox.StandardButton.Yes
+            )
         # 多分段或全阵列通道表要可滚动，不能把确认按钮挤出屏幕。
         dialog = QDialog(self)
         dialog.setWindowTitle("确认导出")
@@ -829,7 +915,7 @@ class MainWindow(QMainWindow):
         try:
             report = self._state.statistics_copy()
             if not report.epochs and not report.pending:
-                self._show_toast("暂无可导出的数据", success=False)
+                self.statusBar().showMessage("暂无可导出的数据", 4000)
                 return
             if not self._confirm_export(describe_export(report)):
                 return
@@ -849,18 +935,25 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self.export_finished.emit("", str(exc))
             else:
-                self.export_finished.emit(f"已导出 {len(report.epochs)} 段至 {path}", "")
+                self.export_finished.emit(str(path), f"已导出 {len(report.epochs)} 段")
 
         self._export_thread = threading.Thread(target=write, name="SessionExport")
         self._export_thread.start()
 
-    def _on_export_finished(self, text: str, error: str) -> None:
+    def _on_export_finished(self, folder: str, message: str) -> None:
         self.export_btn.setEnabled(True)
         self.export_btn.setText("导出")
-        if error:
-            self._report_error("导出失败", error)
-        else:
-            self._show_toast(text, duration_ms=5000)
+        if not folder:
+            self._report_error("导出失败", message)
+            return
+        self.export_path = Path(folder)
+        self.folder_btn.setToolTip(folder)
+        self.folder_btn.show()
+        self.statusBar().showMessage(f"{message} · {self.export_path.name}", 8000)
+
+    def _open_export(self) -> None:
+        if self.export_path is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.export_path)))
 
     def _on_clear_data_clicked(self) -> None:
         if self._op_inflight:
@@ -884,8 +977,7 @@ class MainWindow(QMainWindow):
         self._last_calibrating = False
         self.spike_panel.reset_data()
         self.snaps_panel.reset_data()
-        rates = self._state.get_firing_rates()
-        self.heatmap_panel.update_heatmap(rates, self.worker.active_channels, {})
+        self._refresh_rate_summary()
         self._refresh_auto_threshold_label()
         if auto_threshold and self.worker.controls is not None:
             hint = toast = "已清除当前数据，按 RHX 读回值启动自动阈值重估"
@@ -896,9 +988,7 @@ class MainWindow(QMainWindow):
                 f"（初始 {self._manual_threshold_uv:.0f} µV）"
             )
         else:
-            hint = (
-                f"已清除当前数据；保留当前手动阈值 {self._manual_threshold_uv:.0f} µV"
-            )
+            hint = f"已清除当前数据；保留当前手动阈值 {self._manual_threshold_uv:.0f} µV"
             toast = f"已清除当前数据，保留阈值 {self._manual_threshold_uv:.0f} µV"
         self.heatmap_panel.set_filter_hint(hint)
         self._show_toast(toast)
@@ -926,22 +1016,10 @@ class MainWindow(QMainWindow):
             )
 
     def _show_toast(self, text: str, success: bool = True, duration_ms: int = 1800) -> None:
-        """在主窗口顶部居中显示无按钮、自动消失的提示。"""
-        bg = "#DFF6DD" if success else "#FDE7E9"
-        fg = "#123B12" if success else "#7A1A1A"
-        self._toast.setStyleSheet(
-            f"background-color: {bg}; color: {fg}; border-radius: 6px;"
-            " padding: 6px 14px; font-weight: 600;"
-        )
+        """Keep operation feedback below the plots without covering the controls."""
         self._toast.setText(text)
-        self._toast.adjustSize()
-        width = min(max(self._toast.width() + 28, 260), max(220, self.width() - 40))
-        height = max(32, self._toast.height() + 8)
-        self._toast.resize(width, height)
-        self._toast.move((self.width() - width) // 2, 8)
-        self._toast.show()
-        self._toast.raise_()
         self._toast_timer.start(int(duration_ms))
+        self.statusBar().showMessage(text if success else f"提示 · {text}", int(duration_ms))
 
     def _sync_threshold_controls(self) -> None:
         enabled, multiplier = self._worker.auto_threshold_settings
@@ -984,7 +1062,8 @@ class MainWindow(QMainWindow):
         self._show_threshold_status("")
         warning = self._worker.rx_stats().get("threshold_warning")
         self._show_toast(warning or f"本地阈值：{value:.0f} µV", success=not warning)
-        self.snaps_panel.set_threshold_uv(value)
+        ch = self.snaps_panel.focused_channel
+        self.snaps_panel.set_threshold_uv(self._state.get_channel_threshold(ch, value))
 
     def _set_threshold_display(self, value: float) -> None:
         self.threshold_spin.blockSignals(True)
@@ -1051,18 +1130,85 @@ class MainWindow(QMainWindow):
             text += f" · {len(missing)} 道未确认"
         self._show_threshold_status(text)
 
+    def _new_display_source(self) -> None:
+        dev = self.source_combo.currentData() == "devtools"
+        source = self.source_combo.currentText().split(" · ")
+        if dev and len(source) > 1:
+            mode = "只读文件" if source[0] == "回放" else "可调观察"
+            self._source_name = f"{source[0]} · {source[1]} · {mode}"
+        else:
+            self._source_name = f"RHX · {self.access_combo.currentText()} · 录盘未知"
+        self._stopped_at = ""
+        self._last_heatmap_t = 0
+        self.snaps_panel.reset_data()
+        self.snaps_panel.set_channel(
+            self._worker.active_channels[0] if self._worker.active_channels else 0
+        )
+        self._refresh_overrides()
+
+    def _change_preprocessing(self, key: str, checked: bool) -> None:
+        self._worker.set_preprocessing(**{key: checked})
+        self._last_heatmap_t = 0
+        self.statusBar().showMessage("预处理已变更，开始新段。之前的结果仍可导出。", 5000)
+
+    def _adjust_threshold(self, delta: float) -> None:
+        ch = self.snaps_panel.focused_channel
+        value = self._state.get_channel_threshold(ch) + delta
+        self._set_override(ch, min(-5, max(-500, value)))
+
+    def _set_override(self, channel: int | None, value: float | None = None) -> None:
+        try:
+            self._worker.override_threshold(channel, value)
+        except (ValueError, RuntimeError) as exc:
+            self.statusBar().showMessage(str(exc), 5000)
+        self._refresh_overrides()
+        self._refresh_snaps()
+
+    def _refresh_overrides(self) -> None:
+        overrides = self._worker.threshold_overrides
+        self.overrides_btn.setEnabled(bool(overrides))
+        short = [self._state.get_channel_name(ch) for ch in sorted(overrides)]
+        name = short[0] if len(short) == 1 else f"{len(short)} 道"
+        self.overrides_btn.setText(f"独立 {name}" + (" · 全部跟随" if overrides else ""))
+        lines = [
+            f"{self._state.get_channel_name(ch)}  {value:.1f} µV"
+            for ch, value in sorted(overrides.items())
+        ]
+        self.overrides_btn.setToolTip(
+            "点击全部恢复跟随，开始新段。独立设置如下\n" + "\n".join(lines)
+        )
+
+    def _open_snaps(self, channel: int) -> None:
+        self.snaps_panel.set_channel(channel)
+        self.right_tabs.setCurrentWidget(self.snaps_panel)
+        self._refresh_snaps()
+
+    def _join_snaps(self) -> None:
+        ch = self.snaps_panel.focused_channel
+        active = self._worker.active_channels
+        if ch not in active:
+            self._apply_active_channels([*active, ch][-self._grid_size :])
+        self._refresh_snaps()
+
+    def _refresh_snaps(self) -> None:
+        panel = self.snaps_panel
+        ch = panel.focused_channel
+        outputs = self._worker.read_only_outputs()
+        panel.output_missing = outputs is not None and ch not in outputs
+        active = self._worker.active_channels
+        old = self._state.get_channel_name(active[0]) if len(active) >= self._grid_size else ""
+        panel.join_btn.setToolTip(f"已满，加入后移出 {old}" if old else "加入当前观察组")
+        panel.independent = ch in self._worker.threshold_overrides
+        panel.refresh_from_state(self._state, self._rates, self._epoch)
+
     def _on_right_tab_changed(self, _index: int) -> None:
         if self.right_tabs.currentWidget() is self.snaps_panel:
-            self.snaps_panel.refresh_from_state(
-                self._state, self._state.get_firing_rates()
-            )
+            self._refresh_snaps()
 
     def _on_artifact_rejection_toggled(self, checked: bool) -> None:
         self._worker.set_artifact_rejection(bool(checked))
         self.heatmap_panel.set_filter_hint(
-            "已开启同步伪迹抑制（±0.3 ms / ≥50% 通道）"
-            if checked
-            else "已关闭同步伪迹抑制"
+            "已开启同步伪迹抑制（±0.3 ms / ≥50% 通道）" if checked else "已关闭同步伪迹抑制"
         )
 
     def _on_grid_size_changed(self) -> None:
@@ -1075,7 +1221,8 @@ class MainWindow(QMainWindow):
         if len(current) < new_size:
             seen = set(current)
             expanded = list(current)
-            for ch in range(total):
+            outputs = self._worker.read_only_outputs()
+            for ch in sorted(outputs) if outputs is not None else range(total):
                 if ch not in seen:
                     expanded.append(ch)
                     seen.add(ch)
@@ -1093,12 +1240,23 @@ class MainWindow(QMainWindow):
         if controls := self._worker.controls:
             controls.submit("channels", partial(self._worker.set_active_channels, selected))
             return
+        outputs = self._worker.read_only_outputs()
+        missing = set(selected) - outputs if outputs is not None else set()
+        if missing:
+            self.heatmap_panel.set_filter_hint(
+                f"{self._state.get_channel_name(min(missing))} "
+                "需要在 RHX 里打开这一路的输出（高通波形）",
+                is_warning=True,
+            )
+            return
         try:
             self._worker.set_active_channels(selected)
         except Exception as exc:
             self._report_error("切换通道失败", str(exc))
             return
         self.spike_panel.set_channels(self._worker.active_channels)
+        self.heatmap_panel._active_channels = self._worker.active_channels
+        self._last_heatmap_t = 0
         self._sync_controls_state()
 
     def _on_top_n_requested(self, top_n: int) -> None:
@@ -1112,29 +1270,38 @@ class MainWindow(QMainWindow):
             self._grid_size = target_size
             self.heatmap_panel.set_grid_size(target_size)
 
-        rates = self._state.get_firing_rates()
+        outputs = self._worker.read_only_outputs()
         excluded = self._state.excluded_channels()
+        order = self._ranking
+        if not order and self._epoch is None:
+            rates = self._state.get_firing_rates()
+            order = select_top_active_channels(rates, top_n=len(rates))
         top_channels = [
-            ch for ch in select_top_active_channels(rates, top_n=len(rates)) if ch not in excluded
+            ch for ch in order if ch not in excluded and (outputs is None or ch in outputs)
         ][:target_size]
         if not top_channels:
             self.heatmap_panel.set_filter_hint("当前暂无可用通道数据", is_error=True)
             return
         self._apply_active_channels(top_channels)
         self.heatmap_panel.set_filter_hint(
-            f"已锁定全阵列最活跃 Top {len(top_channels)} 通道："
+            f"本段已选前 {len(top_channels)} 道："
             f"{top_channels[:6]}{'...' if len(top_channels) > 6 else ''}"
         )
 
     def _on_sorted_only_requested(self) -> None:
-        templates_map = self._state.get_templates_map()
-        observed_map = self._state.get_observed_units_map()
         excluded = self._state.excluded_channels()
-        sorted_channels = select_sorted_channels(
-            {k: v for k, v in templates_map.items() if k not in excluded},
-            {k: v for k, v in observed_map.items() if k not in excluded},
-            max_count=self._grid_size,
-        )
+        if self._epoch is not None:
+            sorted_channels = sorted(self._group_counts.keys() - excluded)
+        else:
+            sorted_channels = select_sorted_channels(
+                {k: v for k, v in self._state.get_templates_map().items() if k not in excluded},
+                {
+                    k: v
+                    for k, v in self._state.get_observed_units_map().items()
+                    if k not in excluded
+                },
+                max_count=len(self._state.channels),
+            )
         if not sorted_channels:
             self.heatmap_panel.set_filter_hint(
                 "暂未发现已分选出单元的通道（请先校准分选或选择支持聚类的算法）",
@@ -1143,18 +1310,19 @@ class MainWindow(QMainWindow):
             return
         self._apply_active_channels(sorted_channels)
         self.heatmap_panel.set_filter_hint(
-            f"仅看已分选单元通道（共 {len(sorted_channels)} 个）："
-            f"{sorted_channels[:8]}{'...' if len(sorted_channels) > 8 else ''}"
+            f"已分选 · 显示 {len(self._worker.active_channels)} / 符合 {len(sorted_channels)} 道"
         )
 
     def _on_reset_channels_requested(self) -> None:
         total = self._state.get_status_snapshot().total_channels
-        default_channels = list(range(min(self._grid_size, total)))
+        outputs = self._worker.read_only_outputs()
+        candidates = sorted(outputs) if outputs is not None else range(total)
+        default_channels = list(candidates)[:self._grid_size]
+        if not default_channels:
+            return
         self._apply_active_channels(default_channels)
         self.heatmap_panel.search_input.clear()
-        self.heatmap_panel.set_filter_hint(
-            f"已重置为默认连续通道（0–{default_channels[-1]}）"
-        )
+        self.heatmap_panel.set_filter_hint(f"已重置为前 {len(default_channels)} 道可用输出")
 
     def _open_channel_detail(self, channel_index: int) -> None:
         existing = self._detail_dialogs.get(channel_index)
@@ -1167,11 +1335,19 @@ class MainWindow(QMainWindow):
         dialog.finished.connect(lambda _res, ch=channel_index: self._detail_dialogs.pop(ch, None))
         self._detail_dialogs[channel_index] = dialog
         dialog.show()
+        self._refresh_open_dialogs()
 
     def _refresh_open_dialogs(self) -> None:
         for ch_idx in list(self._detail_dialogs):
             dlg = self._detail_dialogs.get(ch_idx)
             if dlg is not None and dlg.isVisible():
+                if 0 <= ch_idx < len(self._rates):
+                    rate = self._rates[ch_idx]
+                    value = format_firing_rate(rate)
+                    dlg.display_summary = (
+                        f"本段{self.spike_panel.rate_source} {value} | "
+                        f"{self._group_counts.get(ch_idx, 0)} 组"
+                    )
                 dlg.refresh()
 
     def _sync_controls_state(self) -> None:
@@ -1201,6 +1377,8 @@ class MainWindow(QMainWindow):
         if not running and status.last_error:
             detail = status.last_error
         text = f"{state} · {detail}" if detail else state
+        if self._source_name and not connected and not self._stopped_at:
+            self._stopped_at = time.strftime("%H:%M:%S")
         self.connection_label.setText(text)
         self.connection_label.setToolTip(text)
         active = running or self._listen_mode or bool(stats.get("stream_error"))
@@ -1223,23 +1401,120 @@ class MainWindow(QMainWindow):
         self.clear_btn.setEnabled(not clearing)
         self.multiplier_combo.setEnabled(not clearing and self.auto_threshold_check.isChecked())
         self.threshold_spin.setEnabled(not clearing and not self.auto_threshold_check.isChecked())
+        self._show_reception(state)
+
+    def _show_reception(self, state: str) -> None:
+        prefix = self._source_name or "等待连接"
+        if self._stopped_at:
+            prefix = f"上次数据源已停止 {self._stopped_at}  ·  {prefix}"
+        elif self._source_name:
+            prefix += f"  ·  {state}"
+        text = f"{prefix}    {self._receipt}"
+        if text != self.source_label.text():
+            self.source_label.setText(text)
+            self.source_label.setToolTip(text)
+            color = ACCENT_WARNING if self._stopped_at else TEXT_MUTED
+            self.source_label.setStyleSheet(f"color: {color}; font-weight: 600;")
 
     def _refresh_rate_summary(self) -> None:
-        s = self._state.active_summary()
-        columns = []
-        for title, scope in (("全部道", "all"), ("仅好道", "good")):
-            rate = s[f"{scope}_rate_hz"]
-            label = "—" if rate is None else f"{rate:.2f} Hz"
-            n = s[f"{scope}_candidates"]
-            seconds = s[f"{scope}_channel_seconds"]
-            columns.append(
-                f"<td width='50%'><b>{title} {label}</b><br>{n} 峰<br>÷ {seconds:.2f} 通道秒</td>"
-            )
-        self._rate_cut = (s["clock_id"], s["as_of_sample"])
-        self._rate_text = (
-            f"本地检出 · 阻抗已查 {s['checked']} 道，开短路 {s['bad']} 道"
-            f"<table width='100%'><tr>{''.join(columns)}</tr></table>"
+        """Use a single sample cut for coverage, group quality, heatmap and ranking."""
+        self._display_revision = self._state.display_revision
+        try:
+            e = self._epoch = self._state.display_epoch()
+        except OSError as exc:
+            self._state.set_error(f"统计历史不可用：{exc}")
+            return
+        channels = self._state.channels
+        rows = e.channels if e else ()
+        s = e.summary() if e else {}
+        computed = [r for r in rows if r.effective_samples]
+        current = sum(r.status in ("观察中", "无事件") for r in computed)
+        gaps = e.end_sample - e.start_sample - e.effective_samples - e.skipped_samples if e else 0
+        received = sum(r.rhx_samples is not None or r.rhx_events > 0 for r in rows)
+        self._receipt = (
+            f"分段 {e.epoch_id} · 截至样点 {e.end_sample}    波形 {e.waveform_checked} 路"
+            f" · 独立事件 {received} 路    缺口 {gaps} 点 · 跳过 {e.skipped_samples} 点"
+            if e
+            else "等待本段波形"
         )
+        if e and any(k.startswith("spike_") and n for k, n in e.losses):
+            self._receipt += " · 事件有缺失"
+        self.coverage_label.setText(
+            f"本段算过 {len(computed)} 路    未算 {len(channels) - len(computed)} 路    "
+            f"{'结束时' if e and e.sealed else '在算'} {current} 路"
+            if self._source_name or e
+            else "连接后显示本段计算范围"
+        )
+        names = [channels[r.channel_index].native_name for r in computed]
+        self.coverage_label.setToolTip(
+            "本段有有效样点的通道（含已停算的历史）\n"
+            + "\n".join("、".join(names[i:i + 8]) for i in range(0, len(names), 8))
+        )
+        grades = e.grade_counts if e else {}
+        self.groups_btn.setText(
+            f"{len(e.units) if e else 0} 组   ·   合格 {grades.get('SUA', 0)}   ▾"
+        )
+        self.grade_label.setText(
+            "    ".join(f"{name} {grades.get(code, 0)}" for code, name in GRADE_NAMES.items())
+        )
+        rate = s.get("good_rate_hz")
+        label = "—" if rate is None else f"{rate:.2f} Hz"
+        self.rate_label.setText(
+            f"好道平均 {label}   （{s.get('good_candidates', 0)} 峰 ÷ "
+            f"{s.get('good_channel_seconds', 0):.2f} 通道秒）    "
+            f"检出 {s.get('local_candidates', 0)} 峰 · 未分组 {s.get('unassigned', 0)}"
+        )
+        panel = self.heatmap_panel
+        self._rate_cut = (e.clock_id, e.end_sample) if e else (0, None)
+        self._rate_text = (
+            f"全部道 {s['all_candidates']} 峰 / {s['all_channel_seconds']:.2f} 通道秒"
+            f"<br>阻抗异常 {e.impedance_abnormal}/{e.impedance_checked}"
+            f"   波形异常 {e.waveform_abnormal}/{e.waveform_checked}<br>"
+            if e
+            else "本段统计按有效通道秒计算 · "
+        )
+        statuses = {
+            r.channel_index: "已结束" if e.sealed and r.status == "观察中" else r.status
+            for r in rows
+        }
+        bad = {
+            r.channel_index
+            for r in rows
+            if r.impedance_class in ("open", "short") or r.persistent_waveform_fault
+        }
+        counts: dict[int, int] = {}
+        for unit in e.units if e else ():
+            counts[unit.channel_index] = counts.get(unit.channel_index, 0) + 1
+        self._group_counts = counts
+        # 有独立事件覆盖时全榜按事件口，无覆盖则整榜按本地。不给缺测填零。
+        by_source = any(r.rhx_rate_hz is not None for r in rows)
+        rates = np.full(len(channels), np.nan)
+        for row in rows:
+            value = row.rhx_rate_hz if by_source else row.local_rate_hz
+            if value is not None:
+                rates[row.channel_index] = value
+        self._rates = rates
+        excluded = bad | {
+            r.channel_index for r in rows
+            if r.status in ("已屏蔽", "已停止计算") and not r.rhx_samples
+        }
+        self._ranking = [
+            ch
+            for ch in select_top_active_channels(rates, len(rates))
+            if ch not in excluded and np.isfinite(rates[ch])
+        ]
+        panel.update_heatmap(
+            rates,
+            self._state.get_active_channels(),
+            counts,
+            excluded,
+            statuses,
+            bad,
+            self._ranking,
+            "事件" if by_source else "本地",
+        )
+        self.spike_panel.epoch = e
+        self.spike_panel.rate_source = "事件" if by_source else "本地"
 
         self._show_rate_cut(self._worker.rx_stats())
 
@@ -1276,25 +1551,21 @@ class MainWindow(QMainWindow):
                 )
         self._last_tick_t = now
 
-        rates = self._state.get_firing_rates()
         active = self._state.get_active_channels()
-        unit_counts = self._state.get_channel_unit_counts()
         if self.spike_panel.active_channels != sorted(active):
             self.spike_panel.set_channels(active)
             if self._worker.controls is not None and not self._op_inflight:
                 self._refresh_auto_threshold_label()
 
-        current_tab = self.right_tabs.currentWidget()
-        if current_tab is self.row_view_page:
-            if now - self._last_heatmap_t >= 0.10:
-                self.heatmap_panel.update_heatmap(
-                    rates, active, unit_counts, self._state.excluded_channels()
-                )
-                self._last_heatmap_t = now
-                self._refresh_rate_summary()
-            self.spike_panel.refresh_from_state(self._state, rates, paced=True)
-        elif current_tab is self.snaps_panel:
-            self.snaps_panel.refresh_from_state(self._state, rates)
+        if self._display_revision != self._state.display_revision or (
+            not self.spike_panel.dragging and now - self._last_heatmap_t >= 0.8
+        ):
+            self._refresh_rate_summary()
+            self._last_heatmap_t = now
+        if self.right_tabs.currentWidget() is self.snaps_panel:
+            self._refresh_snaps()
+        else:
+            self.spike_panel.refresh_from_state(self._state, self._rates, paced=True)
         self._refresh_open_dialogs()
 
         status = self._state.get_status_snapshot()
@@ -1313,7 +1584,7 @@ class MainWindow(QMainWindow):
         self.dropped_label.setText(losses)
         self.artifact_label.setText(f"伪迹抑制: {status.suppressed_artifact_count}")
         self.active_ch_label.setText(
-            f"激活通道: {status.active_channel_count} / {status.total_channels}"
+            f"行视图: {status.active_channel_count} / {status.total_channels}"
         )
 
         requires_calibration = self._current_requires_calibration()

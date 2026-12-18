@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..core.statistics import SessionSnapshot, SessionStatisticsEngine
+from ..core.statistics import EpochSnapshot, SessionSnapshot, SessionStatisticsEngine
 from ..core.types import (
     AcquisitionMetadata,
     ChannelConfig,
@@ -235,7 +235,7 @@ def parse_channel_query(
 
 def format_firing_rate(rate_hz: float) -> str:
     """Distinguish missing coverage from a measured zero on all channel displays."""
-    return f"{rate_hz:.1f} Hz" if np.isfinite(rate_hz) else "未知"
+    return f"{rate_hz:.2f} Hz" if np.isfinite(rate_hz) else "未知"
 
 
 def select_top_active_channels(firing_rates_hz: np.ndarray, top_n: int) -> list[int]:
@@ -516,6 +516,7 @@ class UIStateStore:
         self._templates_by_channel: dict[int, list[UnitTemplate]] = {}
         self._template_version: int = 0
         self._channel_thresholds: dict[int, float] = {}
+        self._display_revision = 0
         self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
@@ -551,6 +552,17 @@ class UIStateStore:
         with self._lock:
             return self._statistics.excluded_channels()
 
+    @property
+    def display_revision(self) -> int:
+        """Invalidate cached results immediately on a new source, segment or final cut."""
+        with self._lock:
+            return self._display_revision
+
+    def display_epoch(self) -> EpochSnapshot | None:
+        """Return just the displayed result, never an old epoch after clearing."""
+        with self._lock:
+            return self._statistics.display_epoch()
+
     def statistics_copy(self) -> SessionSnapshot:
         """Capture all sealed segments and the latest fully committed batch."""
         with self._lock:
@@ -562,12 +574,17 @@ class UIStateStore:
     ) -> None:
         """Seal the current evidence before any detector or display reset."""
         with self._lock:
+            self._display_revision += 1
             self._statistics.new_epoch(
                 algorithm or self._status.sorter_name,
                 reason,
                 clock_id,
                 replay_pass,
             )
+            if reason not in ("stop", "end", "rewind", "clear"):
+                # 段内峰数与分组预览同步换段，连续波形流和已封存的统计不动。
+                self._channel_buffers.clear()
+                self._template_version += 1
             if reason == "rewind":
                 self._clear_display()
                 upcoming = self._future_arrivals.pop(self._statistics.current.clock_id, None)
@@ -625,6 +642,7 @@ class UIStateStore:
     def set_metadata(self, metadata: AcquisitionMetadata) -> None:
         with self._lock:
             self._future_arrivals.clear()
+            self._display_revision += 1
             self._num_channels = metadata.num_channels
             self._sample_rate_hz = metadata.sample_rate_hz
             if metadata.channels:
@@ -843,6 +861,25 @@ class UIStateStore:
             if appended:
                 self._trace_version += 1
 
+    def spectral_window(self, channel: int) -> tuple[np.ndarray, np.ndarray]:
+        """Copy the common, contiguous tail of voltage and local detections, before decimation."""
+        with self._lock:
+            spans = self._statistics.display_spans(channel)
+            last = self._statistics.displayed_result()
+            end = last.end_sample if last else self._statistics.current.end
+            chunks = self._trace_chunks.get(channel)
+            if not spans or spans[-1][1] != end or not chunks:
+                return np.empty(0), np.empty(0)
+            start = max(spans[-1][0], end - round(self._sample_rate_hz))
+            buf = self._channel_buffers.get(channel)
+            spikes = buf.detail_snippets if buf else ()
+            if len(spikes) == MAX_DETAIL_SNIPPETS:
+                start = max(start, spikes[0].timestamp + 1)
+            voltage = np.concatenate(list(chunks))[-(end - start):]
+            start = end - len(voltage)
+            ticks = [s.timestamp - start for s in spikes if start <= s.timestamp < end]
+            return voltage, np.asarray(ticks)
+
     def get_channel_trace_snapshot(
         self, channel_index: int, max_points: int = 2400
     ) -> FocusedTraceSnapshot:
@@ -990,7 +1027,10 @@ class UIStateStore:
                         counts[ch] = len(buf.observed_units)
             return counts
 
-    def get_channel_snapshot(self, channel_index: int) -> ChannelRenderSnapshot:
+    def get_channel_snapshot(
+        self, channel_index: int, *, detail: bool = False
+    ) -> ChannelRenderSnapshot:
+        """Use the larger bounded preview for rare units in the single-channel viewer."""
         with self._lock:
             buf = self._channel_buffers.get(channel_index)
             templates = list(self._templates_by_channel.get(channel_index, []))
@@ -1022,7 +1062,7 @@ class UIStateStore:
 
             raw_waveforms: list[np.ndarray] = []
             unit_waveforms: dict[int, list[np.ndarray]] = defaultdict(list)
-            for snip in buf.grid_snippets:
+            for snip in buf.detail_snippets if detail else buf.grid_snippets:
                 raw_waveforms.append(snip.waveform_uv)
                 unit_waveforms[snip.unit_id].append(snip.waveform_uv)
 

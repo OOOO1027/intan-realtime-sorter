@@ -25,6 +25,8 @@ from .theme import (
     PLOT_MUTED,
     TEXT_MUTED,
     get_unit_color_rgba,
+    unit_glyph,
+    unit_symbol,
 )
 
 
@@ -40,6 +42,7 @@ class ChannelDetailDialog(QDialog):
         super().__init__(parent)
         self._channel_index = channel_index
         self._state = state
+        self.display_summary: str | None = None
         self._selected_unit_id: int | None = None  # None 表示全部已分选单元（无则含未分选）
 
         self.setWindowTitle(f"通道详情分析 — Ch {channel_index:03d}")
@@ -64,6 +67,7 @@ class ChannelDetailDialog(QDialog):
 
         top_bar.addWidget(QLabel("ISI 目标单元："))
         self.unit_combo = QComboBox()
+        self.unit_combo.setToolTip("ISI 是同组相邻两次放电的时间间隔。")
         self.unit_combo.addItem("全部单元", None)
         self.unit_combo.currentIndexChanged.connect(self._on_unit_changed)
         top_bar.addWidget(self.unit_combo)
@@ -148,7 +152,7 @@ class ChannelDetailDialog(QDialog):
         self.unit_combo.clear()
         self.unit_combo.addItem("全部单元", None)
         for uid in available_units:
-            label = "未分选 (Unit 0)" if uid == 0 else f"Unit {uid}"
+            label = "未分选 (Unit 0)" if uid == 0 else f"{unit_glyph(uid)} U{uid}"
             self.unit_combo.addItem(label, uid)
         idx = self.unit_combo.findData(current_data)
         self.unit_combo.setCurrentIndex(idx if idx >= 0 else 0)
@@ -165,19 +169,26 @@ class ChannelDetailDialog(QDialog):
         self._sync_unit_combo(sorted_units)
 
         unit_count = len({t.unit_id for t in snap.templates} | {u for u in sorted_units if u > 0})
-        self.summary_label.setText(
-            f"{snap.channel_name} (Ch {snap.channel_index}) | "
-            f"发放率: {format_firing_rate(snap.firing_rate_hz)} | 单元数: {unit_count}"
+        summary = self.display_summary or (
+            f"本段发放率 {format_firing_rate(snap.firing_rate_hz)} | {unit_count} 组"
         )
+        self.summary_label.setText(f"{snap.channel_name} (Ch {snap.channel_index}) | {summary}")
 
         # 1. 更新 2D 特征聚类散点图
         spots: list[dict] = []
         for uid, coords in sorted(snap.feature_coords_by_unit.items()):
-            color = get_unit_color_rgba(uid, 200)
+            color = get_unit_color_rgba(uid)
             brush = pg.mkBrush(*color)
             pen = pg.mkPen(None)
             for pt in coords:
-                spots.append({"pos": (float(pt[0]), float(pt[1])), "brush": brush, "pen": pen})
+                spots.append(
+                    {
+                        "pos": (float(pt[0]), float(pt[1])),
+                        "brush": brush,
+                        "pen": pen,
+                        "symbol": unit_symbol(uid),
+                    }
+                )
 
         center_spots: list[dict] = []
         for tpl in snap.templates:

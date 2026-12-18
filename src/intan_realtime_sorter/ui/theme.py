@@ -40,6 +40,35 @@ UNIT_COLORS: tuple[str, ...] = (
 )
 
 
+UNIT_SYMBOLS = ("x", "o", "s", "t1", "d", "t", "+", "star", "h")
+UNIT_GLYPHS = tuple("×○□△◇▽＋☆⬡")
+
+
+def slot(uid: int) -> int:
+    """Map an identifier to a display slot only."""
+    return 1 + (uid - 1) % 8 if uid > 0 else 0
+
+
+def unit_symbol(uid: int) -> str:
+    """Return the scatter marker."""
+    return UNIT_SYMBOLS[slot(uid)]
+
+
+def unit_glyph(uid: int) -> str:
+    """Return the corresponding text marker."""
+    return UNIT_GLYPHS[slot(uid)]
+
+
+GRADE_NAMES = {
+    "SUA": "良好分离",
+    "MUA": "多单元",
+    "NOISE": "噪声",
+    "INSUFFICIENT": "样本不足",
+    "PENDING": "待评",
+    "BAD_CHANNEL": "坏道组",
+}
+
+
 def get_unit_color_hex(unit_id: int) -> str:
     """根据神经元编号返回十六进制颜色字符串。"""
     if unit_id <= 0:
@@ -77,6 +106,14 @@ def build_heatmap_lut() -> np.ndarray:
     for ch in range(4):
         lut[:, ch] = np.clip(np.interp(grid, positions, stops[:, ch + 1]), 0, 255).astype(np.uint8)
     return lut
+
+
+def cell_ink(rgb: np.ndarray) -> str:
+    """Choose the higher-contrast text color using linear relative luminance."""
+    s = np.asarray(rgb, dtype=float) / 255
+    linear = np.where(s <= 0.04045, s / 12.92, ((s + 0.055) / 1.055) ** 2.4)
+    y = linear @ [0.2126, 0.7152, 0.0722]
+    return "#000000" if (y + 0.05) ** 2 >= 0.0525 else "#FFFFFF"
 
 
 def combo_style_rules() -> str:

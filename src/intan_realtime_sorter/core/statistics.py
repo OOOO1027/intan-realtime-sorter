@@ -1067,6 +1067,12 @@ class SessionStatisticsEngine:
             self._pending.flush()
             self._writer.finish()
 
+    def display_epoch(self) -> EpochSnapshot | None:
+        """Capture just the live counters or reuse the final sealed result."""
+        if self.current.start is None:
+            return self.displayed_result()
+        return self._capture(sealed=False)
+
     def snapshot(self) -> SessionSnapshot:
         """Return detached immutable tables, sharing only already sealed rows."""
         epochs = tuple(self._sealed)
