@@ -362,6 +362,7 @@ class HeatmapOverviewPanel(QFrame):
         self.port_combo.blockSignals(False)
         self.port_combo.setVisible(self.port_combo.count() > 2)
         self._selected = 0
+        self._canvas.set_hover(-1)
         self._rebuild_grid_axes()
         self.search_input.setPlaceholderText(
             f"通道号/名称（0–{self._num_channels - 1}），如 0,5,17"
@@ -434,6 +435,8 @@ class HeatmapOverviewPanel(QFrame):
         self.scale.setText(f"本段{metric}　0 {colors} {self._canvas._max_rate:.1f} Hz")
         rows = []
         for ch in ranking[:5]:
+            if not 0 <= ch < min(len(self._channels), len(rates_hz)):
+                continue
             count = self._count_text(ch)
             rows.append(
                 f"<td align='center'><b>{self._channels[ch].native_name}</b>"
@@ -476,6 +479,8 @@ class HeatmapOverviewPanel(QFrame):
         self.channelsSelected.emit(selected)
 
     def _on_channel_hovered(self, channel: int) -> None:
+        if not 0 <= channel < len(self._channels):
+            channel = -1
         self._canvas.set_hover(channel)
         if not self._channels:
             return

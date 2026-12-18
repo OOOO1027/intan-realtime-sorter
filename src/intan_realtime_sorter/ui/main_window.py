@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
 
 from ..core.export import describe_export, export_session_bundle
 from ..core.statistics import EpochSnapshot
+from ..core.types import AcquisitionMetadata, ChannelConfig
 from ..io import BaseDataSource, RHXClient
 from ..sorting import list_sorters
 from ..sorting.catalog import (
@@ -81,6 +83,12 @@ def _default_source_factory(source_key: str) -> BaseDataSource:
     if source_key == "rhx":
         return RHXClient()
     raise ValueError(f"未知数据源类型：{source_key}")
+
+
+def _summarize(epoch: EpochSnapshot) -> tuple[dict, dict[int, int]]:
+    # 分级第一次读明细时才量噪声。只在后台算一遍，不在每帧每行扫描所有组。
+    summary = epoch.summary()
+    return summary, {ch: len(units) for ch, units in epoch.units_by_channel.items()}
 
 
 class MainWindow(QMainWindow):
@@ -134,6 +142,10 @@ class MainWindow(QMainWindow):
         self._rate_cut = (0, None)
         self._display_revision = -1
         self._epoch: EpochSnapshot | None = None
+        self._grades = ThreadPoolExecutor(max_workers=1, thread_name_prefix="DisplayGrades")
+        self._pending_summary: tuple[
+            int, list[ChannelConfig], EpochSnapshot, Future[tuple[dict, dict[int, int]]]
+        ] | None = None
         self._rates = np.full(1024, np.nan)
         self._ranking: list[int] = []
         self._group_counts: dict[int, int] = {}
@@ -544,7 +556,8 @@ class MainWindow(QMainWindow):
             source = self._make_source(
                 source_key, self.access_combo.currentIndex() == 0, self._recv_buffer_bytes
             )
-            meta = self._worker.connect(source)
+            defer = bool(self._source_name)
+            meta = self._worker.connect(source, defer_display=defer)
         except NotImplementedError as exc:
             self._connection_error = str(exc)
             self._report_error("数据源暂未实现", str(exc), show_popup=not silent)
@@ -559,6 +572,13 @@ class MainWindow(QMainWindow):
             self._sync_controls_state()
             return False
 
+        if not defer:
+            self._show_source(meta)
+        return True
+
+    def _show_source(self, meta: AcquisitionMetadata) -> None:
+        for dialog in list(self._detail_dialogs.values()):
+            dialog.close()
         self._new_display_source()
         self.setWindowTitle(f"Intan {meta.num_channels} 通道实时 Spike 分选监控系统")
         self.heatmap_panel.set_channels_metadata(meta.channels)
@@ -570,7 +590,6 @@ class MainWindow(QMainWindow):
         self._start_rx_monitor()
         self._show_toast(f"命令已连 {meta.source_name}（{meta.num_channels} 通道）")
         self._sync_controls_state()
-        return True
 
     def _start_rx_monitor(self) -> None:
         # 逐秒 RX 速率日志仅用于开发诊断；release 默认不产生该日志。
@@ -651,6 +670,7 @@ class MainWindow(QMainWindow):
         self._sync_threshold_controls()
         if cleared:
             self._finish_clear_data()
+        self._refresh_overrides()
         self._connection_error = self._worker.disconnect_notice
         message = self._connection_error or "已断开数据源连接"
         self.heatmap_panel.set_filter_hint(message, is_error=bool(self._connection_error))
@@ -659,7 +679,8 @@ class MainWindow(QMainWindow):
 
     def start_acquisition(self, silent: bool = False) -> bool:
         try:
-            self._worker.start_acquisition()
+            if meta := self._worker.start_acquisition():
+                self._show_source(meta)
         except Exception as exc:
             self._worker.disconnect()
             self._connection_error = str(exc)
@@ -728,7 +749,7 @@ class MainWindow(QMainWindow):
             source = self._make_source(source_key, read_only, buffer_bytes)
             if self._closing.is_set():
                 return
-            meta = self._worker.connect(source)
+            meta = self._worker.connect(source, defer_display=True)
             if self._closing.is_set():
                 return
             self._worker.start_acquisition()
@@ -783,17 +804,7 @@ class MainWindow(QMainWindow):
             return
         self._listen_mode = False
         self._listen_timer.stop()
-        self._new_display_source()
-        self.setWindowTitle(f"Intan {meta.num_channels} 通道实时 Spike 分选监控系统")
-        self.heatmap_panel.set_channels_metadata(meta.channels)
-        self.spike_panel.set_channels_metadata(meta.channels)
-        self._apply_active_channels(self._worker.active_channels[: self._grid_size])
-        self._start_rx_monitor()
-        self.heatmap_panel.set_filter_hint(
-            f"命令已连 {meta.source_name}（{meta.num_channels} 道 @ {meta.sample_rate_hz:.0f} Hz）"
-        )
-        self._show_toast(f"命令已连 {meta.source_name}（{meta.num_channels} 通道）")
-        self._sync_controls_state()
+        self._show_source(meta)
 
     def _on_disconnect_finished(self, gen: int, ok: bool, message: str, cleared: bool) -> None:
         if gen != self._op_generation:
@@ -805,6 +816,7 @@ class MainWindow(QMainWindow):
         self._sync_threshold_controls()
         if cleared:
             self._finish_clear_data()
+        self._refresh_overrides()
         self._connection_error = message
         self.heatmap_panel.set_filter_hint(message or "已断开数据源连接", is_error=not ok)
         self._show_toast(message or "已断开数据源连接", success=ok)
@@ -1044,6 +1056,7 @@ class MainWindow(QMainWindow):
                 self._refresh_auto_threshold_label()
             else:
                 self._sync_threshold_controls()
+                self._refresh_overrides()
                 if action == "clear" and not error:
                     self._finish_clear_data()
                 warning = self._worker.rx_stats().get("threshold_warning")
@@ -1140,6 +1153,10 @@ class MainWindow(QMainWindow):
             self._source_name = f"RHX · {self.access_combo.currentText()} · 录盘未知"
         self._stopped_at = ""
         self._last_heatmap_t = 0
+        self._receipt = ""
+        self._epoch = self.spike_panel.epoch = None
+        self._ranking = []
+        self._rates = np.full(len(self._state.channels), np.nan)
         self.snaps_panel.reset_data()
         self.snaps_panel.set_channel(
             self._worker.active_channels[0] if self._worker.active_channels else 0
@@ -1153,20 +1170,35 @@ class MainWindow(QMainWindow):
 
     def _adjust_threshold(self, delta: float) -> None:
         ch = self.snaps_panel.focused_channel
-        value = self._state.get_channel_threshold(ch) + delta
+        value = self._state.get_channel_threshold(ch, self._worker.global_threshold_uv) + delta
         self._set_override(ch, min(-5, max(-500, value)))
 
     def _set_override(self, channel: int | None, value: float | None = None) -> None:
+        if not self._can_edit_override():
+            return
+        if controls := self._worker.controls:
+            controls.submit("override", partial(self._worker.override_threshold, channel, value))
+            self._refresh_overrides()
+            self._refresh_snaps()
+            return
         try:
             self._worker.override_threshold(channel, value)
         except (ValueError, RuntimeError) as exc:
             self.statusBar().showMessage(str(exc), 5000)
         self._refresh_overrides()
+        self._refresh_rate_summary()
         self._refresh_snaps()
+
+    def _can_edit_override(self) -> bool:
+        controls = self._worker.controls
+        return (
+            not self._op_inflight and self._worker.can_override
+            and not (controls and (controls.is_busy("override") or controls.is_busy("clear")))
+        )
 
     def _refresh_overrides(self) -> None:
         overrides = self._worker.threshold_overrides
-        self.overrides_btn.setEnabled(bool(overrides))
+        self.overrides_btn.setEnabled(bool(overrides) and self._can_edit_override())
         short = [self._state.get_channel_name(ch) for ch in sorted(overrides)]
         name = short[0] if len(short) == 1 else f"{len(short)} 道"
         self.overrides_btn.setText(f"独立 {name}" + (" · 全部跟随" if overrides else ""))
@@ -1199,7 +1231,11 @@ class MainWindow(QMainWindow):
         old = self._state.get_channel_name(active[0]) if len(active) >= self._grid_size else ""
         panel.join_btn.setToolTip(f"已满，加入后移出 {old}" if old else "加入当前观察组")
         panel.independent = ch in self._worker.threshold_overrides
-        panel.refresh_from_state(self._state, self._rates, self._epoch)
+        panel.can_edit = self._can_edit_override()
+        panel.refresh_from_state(
+            self._state, self._rates, self._epoch, self.spike_panel.rate_source,
+            self._worker.global_threshold_uv,
+        )
 
     def _on_right_tab_changed(self, _index: int) -> None:
         if self.right_tabs.currentWidget() is self.snaps_panel:
@@ -1223,7 +1259,7 @@ class MainWindow(QMainWindow):
             expanded = list(current)
             outputs = self._worker.read_only_outputs()
             for ch in sorted(outputs) if outputs is not None else range(total):
-                if ch not in seen:
+                if ch not in seen and self._state.channel_enabled(ch):
                     expanded.append(ch)
                     seen.add(ch)
                 if len(expanded) >= new_size:
@@ -1237,6 +1273,13 @@ class MainWindow(QMainWindow):
         selected = [int(ch) for ch in channel_indices][: self._grid_size]
         if self._op_inflight or not selected:
             return
+        for ch in selected:
+            if not self._state.channel_enabled(ch):
+                self.heatmap_panel.set_filter_hint(
+                    f"{self._state.get_channel_name(ch)} 在 RHX 中已禁用，请先启用该道",
+                    is_warning=True,
+                )
+                return
         if controls := self._worker.controls:
             controls.submit("channels", partial(self._worker.set_active_channels, selected))
             return
@@ -1317,7 +1360,9 @@ class MainWindow(QMainWindow):
         total = self._state.get_status_snapshot().total_channels
         outputs = self._worker.read_only_outputs()
         candidates = sorted(outputs) if outputs is not None else range(total)
-        default_channels = list(candidates)[:self._grid_size]
+        default_channels = [
+            ch for ch in candidates if self._state.channel_enabled(ch)
+        ][:self._grid_size]
         if not default_channels:
             return
         self._apply_active_channels(default_channels)
@@ -1377,6 +1422,8 @@ class MainWindow(QMainWindow):
         if not running and status.last_error:
             detail = status.last_error
         text = f"{state} · {detail}" if detail else state
+        if stats.get("stream_error"):
+            self.heatmap_panel.set_filter_hint(str(stats["stream_error"]), is_error=True)
         if self._source_name and not connected and not self._stopped_at:
             self._stopped_at = time.strftime("%H:%M:%S")
         self.connection_label.setText(text)
@@ -1401,6 +1448,8 @@ class MainWindow(QMainWindow):
         self.clear_btn.setEnabled(not clearing)
         self.multiplier_combo.setEnabled(not clearing and self.auto_threshold_check.isChecked())
         self.threshold_spin.setEnabled(not clearing and not self.auto_threshold_check.isChecked())
+        if self.overrides_btn.isEnabled() and not self._can_edit_override():
+            self.overrides_btn.setEnabled(False)
         self._show_reception(state)
 
     def _show_reception(self, state: str) -> None:
@@ -1418,15 +1467,32 @@ class MainWindow(QMainWindow):
 
     def _refresh_rate_summary(self) -> None:
         """Use a single sample cut for coverage, group quality, heatmap and ranking."""
-        self._display_revision = self._state.display_revision
+        if self._op_inflight:
+            return
         try:
-            e = self._epoch = self._state.display_epoch()
+            revision, channels, e = self._state.display_cut()
         except OSError as exc:
             self._state.set_error(f"统计历史不可用：{exc}")
             return
-        channels = self._state.channels
+        if e and not e.sealed and e.units and self._worker.is_running:
+            # 至多一个任务。换段立即清旧显示，后台读完旧段也不能覆盖新段。
+            if self._display_revision != revision:
+                self._show_summary(revision, channels, None, {}, {})
+            if self._pending_summary is None:
+                self._pending_summary = (revision, channels, e, self._grades.submit(_summarize, e))
+            return
+        summary, counts = _summarize(e) if e else ({}, {})
+        self._show_summary(revision, channels, e, summary, counts)
+
+    def _show_summary(
+        self, revision: int, channels: list[ChannelConfig], e: EpochSnapshot | None,
+        s: dict, counts: dict[int, int],
+    ) -> None:
+        if revision != self._state.display_revision:
+            return
+        self._display_revision = revision
+        self._epoch = e
         rows = e.channels if e else ()
-        s = e.summary() if e else {}
         computed = [r for r in rows if r.effective_samples]
         current = sum(r.status in ("观察中", "无事件") for r in computed)
         gaps = e.end_sample - e.start_sample - e.effective_samples - e.skipped_samples if e else 0
@@ -1450,7 +1516,7 @@ class MainWindow(QMainWindow):
             "本段有有效样点的通道（含已停算的历史）\n"
             + "\n".join("、".join(names[i:i + 8]) for i in range(0, len(names), 8))
         )
-        grades = e.grade_counts if e else {}
+        grades = {code: s.get(f"groups_{code.lower()}", 0) for code in GRADE_NAMES}
         self.groups_btn.setText(
             f"{len(e.units) if e else 0} 组   ·   合格 {grades.get('SUA', 0)}   ▾"
         )
@@ -1468,8 +1534,9 @@ class MainWindow(QMainWindow):
         self._rate_cut = (e.clock_id, e.end_sample) if e else (0, None)
         self._rate_text = (
             f"全部道 {s['all_candidates']} 峰 / {s['all_channel_seconds']:.2f} 通道秒"
-            f"<br>阻抗异常 {e.impedance_abnormal}/{e.impedance_checked}"
-            f"   波形异常 {e.waveform_abnormal}/{e.waveform_checked}<br>"
+            f"   统计截至样点 {e.end_sample}\n"
+            f"阻抗异常 {e.impedance_abnormal}/{e.impedance_checked}"
+            f"   波形异常 {e.waveform_abnormal}/{e.waveform_checked}   "
             if e
             else "本段统计按有效通道秒计算 · "
         )
@@ -1482,9 +1549,6 @@ class MainWindow(QMainWindow):
             for r in rows
             if r.impedance_class in ("open", "short") or r.persistent_waveform_fault
         }
-        counts: dict[int, int] = {}
-        for unit in e.units if e else ():
-            counts[unit.channel_index] = counts.get(unit.channel_index, 0) + 1
         self._group_counts = counts
         # 有独立事件覆盖时全榜按事件口，无覆盖则整榜按本地。不给缺测填零。
         by_source = any(r.rhx_rate_hz is not None for r in rows)
@@ -1494,7 +1558,7 @@ class MainWindow(QMainWindow):
             if value is not None:
                 rates[row.channel_index] = value
         self._rates = rates
-        excluded = bad | {
+        excluded = bad | {c.channel_index for c in channels if not c.enabled} | {
             r.channel_index for r in rows
             if r.status in ("已屏蔽", "已停止计算") and not r.rhx_samples
         }
@@ -1535,12 +1599,19 @@ class MainWindow(QMainWindow):
         else:
             ms = (received - sample) * 1000 / self._state.sample_rate_hz
             gap = f"距已收数据 {ms:.1f} ms"
-        self.heatmap_panel.rate_summary.setText(
-            f"{self._rate_text}统计截至样点 {sample}<br>{gap}"
-        )
+        self.heatmap_panel.rate_summary.setText(f"{self._rate_text}{gap}")
 
     def _on_ui_tick(self) -> None:
+        if self._op_inflight:
+            return
         self._receive_controls()
+        if self._pending_summary and self._pending_summary[-1].done():
+            revision, channels, epoch, task = self._pending_summary
+            self._pending_summary = None
+            if revision == self._state.display_revision:
+                self._show_summary(revision, channels, epoch, *task.result())
+            else:
+                self._last_heatmap_t = 0
         now = time.perf_counter()
         if self._last_tick_t is not None:
             dt = now - self._last_tick_t
@@ -1697,6 +1768,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._closing.set()
+        self._grades.shutdown(wait=True, cancel_futures=True)
         self._ui_timer.stop()
         self._listen_timer.stop()
         self._listen_mode = False

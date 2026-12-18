@@ -558,10 +558,21 @@ class UIStateStore:
         with self._lock:
             return self._display_revision
 
+    @property
+    def display_finished(self) -> bool:
+        """Return whether the last sealed segment still occupies the display."""
+        with self._lock:
+            return self._statistics.displayed_result() is not None
+
     def display_epoch(self) -> EpochSnapshot | None:
         """Return just the displayed result, never an old epoch after clearing."""
         with self._lock:
             return self._statistics.display_epoch()
+
+    def display_cut(self) -> tuple[int, list[ChannelConfig], EpochSnapshot | None]:
+        """Pair names and sample evidence before a source can replace either."""
+        with self._lock:
+            return self._display_revision, self.channels, self.display_epoch()
 
     def statistics_copy(self) -> SessionSnapshot:
         """Capture all sealed segments and the latest fully committed batch."""
@@ -875,6 +886,8 @@ class UIStateStore:
             spikes = buf.detail_snippets if buf else ()
             if len(spikes) == MAX_DETAIL_SNIPPETS:
                 start = max(start, spikes[0].timestamp + 1)
+            if start >= end:
+                return np.empty(0), np.empty(0)
             voltage = np.concatenate(list(chunks))[-(end - start):]
             start = end - len(voltage)
             ticks = [s.timestamp - start for s in spikes if start <= s.timestamp < end]
@@ -966,6 +979,13 @@ class UIStateStore:
         with self._lock:
             self._status.suppressed_artifact_count = max(0, int(count))
 
+    def channel_enabled(self, channel_index: int) -> bool:
+        """Return the amplifier's Enabled flag independently of its HIGH output."""
+        with self._lock:
+            return (
+                0 <= channel_index < len(self._channels) and self._channels[channel_index].enabled
+            )
+
     def get_channel_name(self, channel_index: int) -> str:
         with self._lock:
             if 0 <= channel_index < len(self._channels):
@@ -1044,8 +1064,7 @@ class UIStateStore:
                 else:
                     good = sum(
                         u.grade_code == "SUA"
-                        for u in last.units
-                        if u.channel_index == channel_index
+                        for u in last.units_by_channel.get(channel_index, ())
                     )
                     label = f"{row.local_candidates} 峰 · 未分组 {row.unassigned} · 良好分离 {good}"
             if buf is None:

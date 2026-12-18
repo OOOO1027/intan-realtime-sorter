@@ -369,7 +369,7 @@ class ChannelSpikeRow(QWidget):
         result = snapshot.result_label
         if epoch and self.channel_index < len(epoch.channels):
             channel = epoch.channels[self.channel_index]
-            groups = [u for u in epoch.units if u.channel_index == self.channel_index]
+            groups = epoch.units_by_channel.get(self.channel_index, ())
             count = len(groups)
             good = sum(u.grade_code == "SUA" for u in groups)
             result = (

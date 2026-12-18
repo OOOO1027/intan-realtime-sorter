@@ -65,6 +65,8 @@ class TDTSnapsWorkbench(QFrame):
         self._curve_nonempty: dict[str, bool] = {}
 
         self.output_missing = False
+        self.can_edit = False
+        self.disabled = False
         self.independent = False
         self._selected: int | None = None
         self._titles: dict[int, str] = {}
@@ -645,7 +647,9 @@ class TDTSnapsWorkbench(QFrame):
 
     def _set_empty_hint(self, is_active: bool, sealed: bool) -> None:
         """右侧无单元窗时的占位说明：区分“未激活”和“已激活但暂无 Spike”。"""
-        if self.output_missing:
+        if self.disabled:
+            text = "此通道在 RHX 中已禁用，请先启用该道并打开高通波形输出"
+        elif self.output_missing:
             text = "需要在 RHX 里打开这一路的输出（高通波形）"
         elif is_active:
             text = "本段未检出本地尖峰" if sealed else "已加入观察，等待 Spike（尖峰）数据"
@@ -690,11 +694,7 @@ class TDTSnapsWorkbench(QFrame):
         groups = {}
         if row:
             joint = epoch.grouping != "单通道独立"
-            groups = {
-                u.unit_id: u
-                for u in epoch.units
-                if (u.channel_index // 4 == ch // 4 if joint else u.channel_index == ch)
-            }
+            groups = {u.unit_id: u for u in epoch.units_by_channel.get(ch, ())}
         for uid in self.snap_headers:
             if uid == 0:
                 n = row.unassigned if row else 0
@@ -750,6 +750,8 @@ class TDTSnapsWorkbench(QFrame):
         state: UIStateStore,
         rates_hz: np.ndarray,
         epoch: EpochSnapshot | None = None,
+        metric: str = "本地",
+        default_threshold: float = -50.0,
     ) -> None:
         """Refresh the independent viewer and keep preview size separate from epoch totals."""
         self._sync_channel_items(state)
@@ -777,38 +779,36 @@ class TDTSnapsWorkbench(QFrame):
         selected = ch in state.get_active_channels()
         active = selected or bool(trace_snap.samples_uv.size)
         connected = state.get_status_snapshot().connected
-        missing = self.output_missing
+        self.disabled = not state.channel_enabled(ch)
+        missing = self.output_missing or self.disabled
         self.join_btn.setVisible(connected and not selected and not missing)
         self._set_empty_hint(active, bool(epoch and epoch.sealed))
         if row and row.status == "已屏蔽" and not missing:
             self._snap_empty_label.setText("已屏蔽 · 可在预处理菜单核对坏道设置")
             self._empty_hint = ""
-        threshold = state.get_channel_threshold(ch)
+        threshold = state.get_channel_threshold(ch, default_threshold)
         if threshold != self._threshold_uv:
             self.set_threshold_uv(threshold)
         mode = "本道独立" if self.independent else "跟随"
         self.threshold_label.setText(f"{mode} {threshold:.1f} µV")
-        self.minus_btn.setEnabled(active and connected and not missing)
-        self.plus_btn.setEnabled(active and connected and not missing)
-        self.follow_btn.setEnabled(active and connected and self.independent)
+        editable = self.can_edit and active and connected and not missing
+        self.minus_btn.setEnabled(editable)
+        self.plus_btn.setEnabled(editable)
+        self.follow_btn.setEnabled(editable and self.independent)
         status = "未激活" if not active else row.status if row else "等待数据"
         if status == "无事件":
             status = "本地无峰"
         if epoch and epoch.sealed and status == "观察中":
             status = "已结束"
         if missing:
-            status = "RHX 未开输出"
-        metric = "事件" if row and row.rhx_rate_hz is not None else "本地"
+            status = "RHX 已禁用" if self.disabled else "RHX 未开输出"
         self._info_label.setText(f"本段{metric} {value}  ·  {status}")
         now = time.monotonic()
         if now - self._last_spectrum_t >= 0.5 or epoch is not self._last_epoch:
             self._refresh_spectra(state, ch)
             self._last_spectrum_t = now
 
-        if snap.version == self._last_channel_version:
-            if epoch is not self._last_epoch:
-                self._update_titles(epoch, ch)
-                self._last_epoch = epoch
+        if snap.version == self._last_channel_version and epoch is self._last_epoch:
             return
 
         detail = state.get_channel_detail_snapshot(ch)
@@ -816,7 +816,7 @@ class TDTSnapsWorkbench(QFrame):
         wanted.update(detail.timestamps_by_unit)
         wanted.update(detail.feature_coords_by_unit)
         if row:
-            wanted.update(u.unit_id for u in epoch.units if u.channel_index == ch)
+            wanted.update(u.unit_id for u in epoch.units_by_channel.get(ch, ()))
 
         self._ensure_units(wanted)
         self._last_channel_version = snap.version

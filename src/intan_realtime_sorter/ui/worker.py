@@ -53,6 +53,7 @@ class AcquisitionWorker:
         self._source: BaseDataSource | None = None
         self.controls: ControlQueue | None = None
         self._metadata: AcquisitionMetadata | None = None
+        self._pending_source: tuple[AcquisitionMetadata, list[int]] | None = None
         self.disconnect_notice = ""
         self._active_channels: list[int] = list(state.get_active_channels())
         self._global_threshold_uv = (
@@ -206,66 +207,74 @@ class AcquisitionWorker:
         with self._control_lock:
             return dict(self._auto_threshold_values)
 
-    def connect(self, source: BaseDataSource) -> AcquisitionMetadata:
-        """连接数据源并同步采样率、通道列表与阈值配置。"""
+    def connect(
+        self, source: BaseDataSource, *, defer_display: bool = False
+    ) -> AcquisitionMetadata:
+        """Prepare the source, optionally keeping the previous display until startup."""
         if self._source is not None:
             self.disconnect()
         with self._control_lock:
             self.disconnect_notice = ""
             meta = source.connect()
             self._source = source
-            self._metadata = meta
-            self._clock_id = 0
-            self._replay_pass = 1
-            self._last_end = self._prior_end = None
-            self._ended = False
-            self._auto_threshold_values.clear()
-            self._needs_initial_estimate = True
-            self._overrides.clear()
-            self._state.set_metadata(meta)
-            self._all_waveforms = getattr(source, "analyze_all", False)
-            read = getattr(source, "get_channel_impedances", None)
-            self._pre.classes = self._state.set_signal_metadata(
-                read() if read else {}, self._all_waveforms
+            enabled = [c.channel_index for c in meta.channels if c.enabled]
+            if not meta.channels:
+                enabled = list(range(meta.num_channels))
+            valid = [ch for ch in self._active_channels if ch in enabled] or enabled[:16]
+            observed = (
+                list(range(meta.num_channels)) if getattr(source, "analyze_all", False) else valid
             )
-            self._restart_preprocessing()
-
-            valid_active = [ch for ch in self._active_channels if 0 <= ch < meta.num_channels]
-            if not valid_active:
-                valid_active = list(range(min(16, meta.num_channels)))
-            if self._all_waveforms and self._pre.mask_bad_channels:
-                excluded = self._state.excluded_channels()
-                choices = dict.fromkeys([*valid_active, *range(meta.num_channels)])
-                usable = [ch for ch in choices if ch not in excluded]
-                valid_active = usable[: len(valid_active)] or valid_active
-            self._active_channels = valid_active
-            self._state.set_active_channels(valid_active)
-            valid_active = self._observed_channels()
-
             try:
-                source.set_active_waveform_channels(valid_active)
+                source.set_active_waveform_channels(observed)
             except NotImplementedError:
                 pass
-
-            writable = isinstance(source, RHXClient) and not source.config.read_only
-            if writable and self._auto_threshold_enabled:
+            if isinstance(source, RHXClient) and not source.config.read_only and (
+                self._auto_threshold_enabled
+            ):
                 # 首次有效估计前沿用设备原值，不能先把整组改成手动初值。
                 source._read_added_thresholds(
-                    [ch for ch in valid_active if source.last_threshold(ch) is None]
+                    [ch for ch in observed if source.last_threshold(ch) is None]
                 )
             else:
-                self._apply_threshold_to_source_locked(valid_active, self._global_threshold_uv)
-            self._state.set_channel_thresholds(self._local_thresholds(valid_active))
-
-            for model in self._models():
-                model.reset()
-                self._configure_model(model)
-
-            if writable:
-                self.controls = ControlQueue()
-            self._state.set_connection_state(connected=True, running=False)
-            self._state.set_error("")
+                self._apply_threshold_to_source_locked(observed, self._global_threshold_uv)
+            if defer_display:
+                self._pending_source = (meta, valid)
+            else:
+                self._publish_source(meta, valid)
             return meta
+
+    def _publish_source(self, meta: AcquisitionMetadata, valid: list[int]) -> None:
+        source = self._source
+        self._pending_source = None
+        self._metadata = meta
+        self._clock_id = 0
+        self._replay_pass = 1
+        self._last_end = self._prior_end = None
+        self._ended = False
+        self._auto_threshold_values.clear()
+        self._needs_initial_estimate = True
+        self._overrides.clear()
+        self._all_waveforms = getattr(source, "analyze_all", False)
+        read = getattr(source, "get_channel_impedances", None)
+        impedances = read() if read else {}
+        self._state.set_metadata(meta)
+        self._pre.classes = self._state.set_signal_metadata(impedances, self._all_waveforms)
+        self._restart_preprocessing()
+        if self._all_waveforms and self._pre.mask_bad_channels:
+            excluded = self._state.excluded_channels()
+            choices = dict.fromkeys([*valid, *range(meta.num_channels)])
+            usable = [ch for ch in choices if ch not in excluded]
+            valid = usable[: len(valid)] or valid
+        self._active_channels = valid
+        self._state.set_active_channels(valid)
+        self._state.set_channel_thresholds(self._local_thresholds(self._observed_channels()))
+        for model in self._models():
+            model.reset()
+            self._configure_model(model)
+        if isinstance(source, RHXClient) and not source.config.read_only:
+            self.controls = ControlQueue()
+        self._state.set_connection_state(connected=True, running=False)
+        self._state.set_error("")
 
     def disconnect(self) -> None:
         """Stop dispatch and disconnect without overwriting operator changes."""
@@ -277,6 +286,8 @@ class AcquisitionWorker:
         with self._control_lock:
             source, self._source = self._source, None
             self.controls = None
+            self._pending_source = None
+            self._overrides.clear()
             self._auto_threshold_values.clear()
             self._state.set_connection_state(connected=False, running=False)
         if source is not None:
@@ -300,18 +311,23 @@ class AcquisitionWorker:
             if callable(close):
                 close()
 
-    def start_acquisition(self) -> None:
+    def start_acquisition(self) -> AcquisitionMetadata | None:
         """启动底层采集并拉起后台轮询/分选工作线程。"""
         with self._control_lock:
             if self._source is None or not self._source.is_connected():
                 raise RuntimeError("请先连接数据源，再开始采集。")
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._source.set_active_waveform_channels(self._observed_channels())
+            pending = self._pending_source
+            if pending is None:
+                self._source.set_active_waveform_channels(self._observed_channels())
+            self._source.start_acquisition()
+            # 设备已确认输出后才能替换上一次的波形、组和可导出的记录。
+            if pending is not None:
+                self._publish_source(*pending)
             self._ended = False
             for model in self._models():
                 begin_segment(model, detection_context(model))
-            self._source.start_acquisition()
             self._sync_source_channels(self._source)
             self._restart_preprocessing()
             self._stop_event.clear()
@@ -323,6 +339,7 @@ class AcquisitionWorker:
             self._state.set_connection_state(connected=True, running=False)
             self._state.set_error("")
             self._thread.start()
+            return pending[0] if pending else None
 
     def stop_acquisition(self) -> None:
         """停止后台轮询工作线程并通知数据源停流。"""
@@ -427,6 +444,9 @@ class AcquisitionWorker:
         for ch in cleaned:
             if not 0 <= ch < total:
                 raise ValueError(f"通道索引 {ch} 超出范围 [0, {total - 1}]")
+            if (self._metadata and self._metadata.channels
+                    and not self._metadata.channels[ch].enabled):
+                raise ValueError(f"{self._state.get_channel_name(ch)} 在 RHX 中已禁用")
         if not cleaned:
             raise ValueError("激活通道列表不能为空")
 
@@ -549,8 +569,9 @@ class AcquisitionWorker:
             source = self._source
             if not getattr(getattr(source, "config", None), "read_only", False):
                 return None
-            flags = getattr(source, "_band_flags", {})
-            return {ch for ch, bands in flags.items() if bands.get("high")} if flags else None
+            if not isinstance(source, RHXClient) or source._layout is None:
+                return None
+            return set(source._available_high(source._band_flags))
 
     def rx_stats(self) -> dict:
         with self._control_lock:
@@ -649,27 +670,53 @@ class AcquisitionWorker:
         with self._control_lock:
             return self._overrides.copy()
 
+    @property
+    def can_override(self) -> bool:
+        """Allow initial configuration and live changes, never a change to a closed cut."""
+        with self._control_lock:
+            return (
+                self.is_connected and self._pending_source is None
+                and not self._ended and not self._state.display_finished
+            )
+
     def override_threshold(self, channel: int | None, value: float | None = None) -> None:
         """Set an independent threshold or restore one/all channels at a batch boundary."""
-        with self._control_lock, self._sorter_lock:
-            if channel is not None and channel not in self._observed_channels():
+        with self._control_lock:
+            if not self.can_override:
+                return
+            observed = set(self._observed_channels())
+            if channel is not None and channel not in observed:
                 raise ValueError("请先加入观察")
             if value is not None and (channel is None or not -500 <= value <= -5):
                 raise ValueError("本道阈值范围为 −500 到 −5 µV")
             changed = list(self._overrides) if channel is None else [channel]
             if not changed or (channel is not None and self._overrides.get(channel) == value):
                 return
+            requested = {
+                ch: value if value is not None else self._following_threshold(ch)
+                for ch in changed if ch in observed
+            }
+        writable = self.controls is not None
+        with self._write_thresholds(requested if writable else None):
+            if not self.can_override:
+                return
             self._threshold_boundary("channel_threshold")
+            confirmed = self._local_thresholds(changed) if writable else None
             for ch in changed:
                 if value is None:
                     self._overrides.pop(ch, None)
                 else:
-                    self._overrides[ch] = value
-            self._sync_thresholds(changed)
-            observed = set(self._observed_channels())
-            self._apply_threshold_to_source_locked(
-                [ch for ch in changed if ch in observed], self._global_threshold_uv
-            )
+                    self._overrides[ch] = confirmed[ch] if confirmed is not None else value
+            if confirmed is None:
+                self._sync_thresholds(changed)
+                self._apply_threshold_to_source_locked(list(requested), self._global_threshold_uv)
+            else:
+                self._sync_local_thresholds(confirmed)
+
+    def _following_threshold(self, ch: int) -> float:
+        if self._auto_threshold_enabled:
+            return self._auto_threshold_values.get(ch, self._global_threshold_uv)
+        return self._global_threshold_uv
 
     def _sync_thresholds(self, channels: Sequence[int]) -> None:
         self._sync_local_thresholds({

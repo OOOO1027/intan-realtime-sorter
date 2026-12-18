@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Literal
 
-Action = Literal["channels", "threshold", "clear", "rolling"]
+Action = Literal["channels", "threshold", "override", "clear", "rolling"]
 
 
 class ControlQueue:

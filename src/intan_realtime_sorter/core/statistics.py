@@ -149,6 +149,29 @@ class EpochSnapshot:
     sample_rate_hz: float
     active_groups: int
 
+    _unit_index: Mapping[int, tuple[UnitSummary, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
+    def units_by_channel(self) -> Mapping[int, tuple[UnitSummary, ...]]:
+        """Index this cut once, sharing joint groups across their four-channel scope."""
+        if self._unit_index is not None:
+            return self._unit_index
+        width = 1 if self.grouping == "单通道独立" else 4
+        groups = defaultdict(list)
+        for unit in self.units:
+            groups[unit.channel_index // width].append(unit)
+        rows = {}
+        for index, units in groups.items():
+            group = tuple(units)
+            start = index * width
+            for ch in range(start, min(start + width, len(self.channels))):
+                rows[ch] = group
+        result = MappingProxyType(rows)
+        object.__setattr__(self, "_unit_index", result)
+        return result
+
     @property
     def grade_counts(self) -> dict[str, int]:
         """Return all six disjoint destinations of positive labels."""
