@@ -36,7 +36,11 @@ def timing(
     # 先减绝对起点，再做整数运算，非整点宽的窗也不累积舍入误差。
     numer, denom = float(fs).as_integer_ratio()
     scale = 500 * denom
-    windows = ((ts - origin) * scale) // numer
+    # 小数采样率的分母可达 2**41，乘法中间值必须用 Python 整数。
+    origin = int(origin)
+    windows = np.fromiter(
+        (((int(t) - origin) * scale) // numer for t in ts), dtype=np.int64, count=len(ts)
+    )
     occupied = valid = violations = pairs = samples = count = 0
     for start, end in spans:
         samples += end - start
@@ -45,8 +49,8 @@ def timing(
         intervals = np.diff(ts[left:right])
         violations += int(np.count_nonzero(intervals * 500 < fs))
         pairs += len(intervals)
-        first = ((start - origin - 1) * scale) // numer + 1
-        stop = ((end - origin) * scale) // numer
+        first = ((int(start) - origin - 1) * scale) // numer + 1
+        stop = ((int(end) - origin) * scale) // numer
         valid += max(0, stop - first)
         ids = windows[left:right]
         occupied += len(np.unique(ids[(ids >= first) & (ids < stop)]))
