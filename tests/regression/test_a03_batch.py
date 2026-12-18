@@ -321,3 +321,16 @@ def test_switch_matches_continuous_troughs_across_cut(action: str) -> None:
     finally:
         release.set()
         worker.disconnect()
+
+
+def test_discontinuous_block_clears_carried_segment_start() -> None:
+    """Reusing the detector after a cut must not suppress peaks on an earlier clock."""
+    from intan_realtime_sorter.sorting import create_sorter
+    from intan_realtime_sorter.sorting.online_sorter import begin_segment, detection_context
+
+    model = create_sorter("threshold_only")
+    model.configure(30000, -50)
+    assert [s.timestamp for s in model.process_block(_block(2048))] == [2098]
+    begin_segment(model, detection_context(model))
+    assert [s.timestamp for s in model.process_block(_block(0))] == [50]
+    assert [s.timestamp for s in model.process_block(_block(128))] == [178]

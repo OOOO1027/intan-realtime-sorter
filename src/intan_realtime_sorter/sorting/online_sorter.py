@@ -397,8 +397,11 @@ class _StreamingBlockDetector:
             combined = np.concatenate([self._tail, block.samples_uv], axis=1)
             combined_ts_start = self._tail_ts_start
             min_cross_idx = max(self.pre_samples, self._next_cross_ts - combined_ts_start)
+            if self._segment_start is not None and combined_ts_start >= self._segment_start:
+                self._segment_start = None
         else:
             self._next_allowed_ts.clear()
+            self._segment_start = None
             combined = block.samples_uv
             combined_ts_start = int(block.timestamp_start)
             min_cross_idx = self.pre_samples

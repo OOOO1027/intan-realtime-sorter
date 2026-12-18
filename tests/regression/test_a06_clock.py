@@ -126,3 +126,33 @@ def test_ambiguous_event_is_explicit_in_window_and_export(qapp, tmp_path: Path) 
         assert row["reason"] and row["clock_id"] == ""
     finally:
         window.close()
+
+
+def test_late_event_in_first_poll_of_new_clock_reaches_open_epoch() -> None:
+    """Route an old tag before sealing, while keeping newer and unknown tags separate."""
+    state = UIStateStore(1)
+    worker = AcquisitionWorker(state)
+    source = _ManualSource()
+    worker.connect(source)
+    try:
+        worker._ingest([(0, _block(0))], [], source, False)
+        worker._ingest(
+            [(1, _block(0))],
+            [(1, SpikeEvent(50, 0, 7)), (None, SpikeEvent(50, 0, 2)), (0, SpikeEvent(50, 0, 4))],
+            source,
+            False,
+        )
+        report = state.statistics_copy()
+        assert report.epochs[0].sealed
+        assert [
+            [e.unit_or_spike_id for e in epoch.events if e.source == "rhx"]
+            for epoch in report.epochs
+        ] == [[4], [7]]
+        assert [p.spike_id for p in report.pending] == [2]
+        assert state.get_firing_rates()[0] == 0.5
+        worker._ingest([], [(0, SpikeEvent(50, 0, 5))], source, False)
+        after = state.statistics_copy()
+        assert after.epochs[0] == report.epochs[0]
+        assert [p.spike_id for p in after.pending] == [2, 5]
+    finally:
+        worker.disconnect()

@@ -133,7 +133,9 @@ class _Epoch:
     skipped_batches: int = 0
     sums: dict[tuple[int, int], np.ndarray] = field(default_factory=dict)
     counts: Counter = field(default_factory=Counter)
-    traces: deque[WaveformBlock] = field(default_factory=deque)
+    traces: dict[int, deque[tuple[int, np.ndarray]]] = field(
+        default_factory=lambda: defaultdict(deque)
+    )
     input_peaks: int = 0
     losses: Counter = field(default_factory=Counter)
 
@@ -200,15 +202,18 @@ class SessionStatisticsEngine:
             for ch in block.channel_indices.tolist():
                 e.coverage.setdefault(ch, [])
             return
-        # 跳过的尾批不改变上次测量；只有下一段有效电压到达时才结束前一段连续波形。
-        if e.spans and start != e.spans[-1][1]:
-            e.traces.clear()
+        # 每道只在自己的连续电压中取末两秒。离开时保留，带缺口回来时重新累积。
         _extend(e.spans, start, end)
-        for ch in block.channel_indices.tolist():
+        window = round(2 * self.fs)
+        for ch, row in zip(block.channel_indices.tolist(), block.samples_uv):
             _extend(e.coverage[ch], start, end)
-        e.traces.append(block)
-        while len(e.traces) > 1 and e.traces[1].timestamp_start <= end - 2 * self.fs:
-            e.traces.popleft()
+            trace = e.traces[ch]
+            if trace and trace[-1][0] != start:
+                trace.clear()
+            while trace and trace[0][0] <= end - window:
+                trace.popleft()
+            # 单独保存这一行，换出一道时不占着同批所有通道的数组。
+            trace.append((end, row[-window:].copy()))
 
     def record_snippets(
         self, snippets: Sequence[SpikeSnippet], template_channels: Sequence[int | None] | None
@@ -257,21 +262,14 @@ class SessionStatisticsEngine:
         if not e.sums:
             return ()
         # 沿用分支的末两秒连续波形测量。没有依据时只记待评，不推断单元合格。
-        chunks = defaultdict(list)
-        for block in reversed(e.traces):
-            ids = block.channel_indices.tolist()
-            if chunks and ids != list(chunks):
-                break
-            for ch, row in zip(ids, block.samples_uv):
-                chunks[ch].append(row)
         rows = []
         measurements = {}
         for (ch, uid), total in sorted(e.sums.items()):
             threshold = thresholds.get(ch, -50.0)
             if ch not in measurements:
                 sigma = sym = None
-                if ch in chunks:
-                    x = np.concatenate(chunks[ch][::-1])[-round(2 * self.fs) :]
+                if trace := e.traces.get(ch):
+                    x = np.concatenate([row for _, row in trace])[-round(2 * self.fs) :]
                     sigma = float(estimate_noise_std_uv(x))
                     sym = _symmetry(x, self.fs, abs(threshold))
                 measurements[ch] = sigma, sym

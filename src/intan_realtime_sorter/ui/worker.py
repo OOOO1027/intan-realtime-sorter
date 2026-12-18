@@ -639,6 +639,11 @@ class AcquisitionWorker:
             self._state.commit_batch([], [], events, None, stats)
         for clock, group in groupby(blocks, key=lambda pair: pair[0]):
             if clock != self._clock_id:
+                # 新时钟的首批波形可能和仍可归入旧段的事件同轮到达。
+                previous = [pair for pair in events if pair[0] == self._clock_id]
+                if previous:
+                    self._state.commit_batch([], [], previous, None, {})
+                    events = [pair for pair in events if pair[0] != self._clock_id]
                 self._clock_id = clock
                 self._replay_pass = getattr(source, "replay_pass", 1)
                 self._state.new_epoch("rewind", clock_id=clock, replay_pass=self._replay_pass)
