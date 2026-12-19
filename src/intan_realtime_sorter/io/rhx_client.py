@@ -184,8 +184,10 @@ def adc_counts_to_uv(
     adc_to_uv_scale: float = 0.195,
 ) -> np.ndarray:
     """将 Intan RHX TCP 流中的 uint16 原始 ADC 计数转换为 float32 微伏（µV）。"""
-    centered = raw_counts.astype(np.float32) - np.float32(adc_zero_offset)
-    return (centered * np.float32(adc_to_uv_scale)).astype(np.float32)
+    uv = raw_counts.astype(np.float32)
+    uv -= np.float32(adc_zero_offset)
+    uv *= np.float32(adc_to_uv_scale)
+    return uv
 
 
 def waveform_block_dtype(
@@ -1864,10 +1866,10 @@ class RHXClient(BaseDataSource):
                 continue
             if len(buffer) < block_bytes:
                 return
-            plausible, ticks, counts, raw = self._decode_waveform_block(
+            ticks, cuts, high, raw = self._decode_waveform_block(
                 buffer, block_bytes, dtype, layout
             )
-            if not plausible:
+            if cuts is None:
                 # 布局切换、半截数据或其它来源的字干扰：丢弃当前魔数后重新对齐。
                 self._waveform_resync_streak += 1
                 self._resync_waveform(buffer)
@@ -1879,7 +1881,7 @@ class RHXClient(BaseDataSource):
                 if epoch != self._layout_epoch:
                     buffer.clear()
                     return
-                self._publish_runs(ticks, counts, layout, raw)
+                self._publish_runs(ticks, cuts, high, layout, raw)
             del buffer[:block_bytes]
 
     def _expand_tick(self, tick: int, reference: int) -> tuple[int, bool]:
@@ -1917,11 +1919,10 @@ class RHXClient(BaseDataSource):
         self._clock_id += 1
 
     def _publish_runs(
-        self, ticks: np.ndarray, counts: np.ndarray | None, layout: _WaveformLayout,
-        raw: np.ndarray | None = None,
+        self, ticks: np.ndarray, cuts: np.ndarray, high: np.ndarray | None,
+        layout: _WaveformLayout, raw: np.ndarray | None,
     ) -> None:
         # 只遍历连续区间，块内跳号不允许错误外推到后续样点。
-        cuts = np.flatnonzero(np.diff(ticks) != 1) + 1
         for lo, hi in zip([0, *cuts], [*cuts, len(ticks)]):
             start = int(ticks[lo])
             if self._next_sample is not None:
@@ -1945,15 +1946,13 @@ class RHXClient(BaseDataSource):
             self._layout_transition = False
             self._next_sample = start + int(hi - lo)
             self._sample_time = time.monotonic()
-            if counts is not None:
+            if high is not None:
                 target = self._pending_blocks if self._connected else self._waveform_buffer
                 if self._connected and target.size == target.capacity:
                     # 先取出将被覆盖的块，按其实际长度记缺口（时间戳跳号会切出短块）。
                     self._discard_pending(1)
                     self._pending_dropped_blocks += 1
-                uv = adc_counts_to_uv(
-                    counts[:, lo:hi], self.config.adc_zero_offset, self.config.adc_to_uv_scale
-                )
+                uv = np.ascontiguousarray(high[:, lo:hi])
                 target.push(
                     _ClockedBlock(
                         start,
@@ -1961,9 +1960,7 @@ class RHXClient(BaseDataSource):
                         np.array(layout.active_channels, dtype=np.int32),
                         uv,
                         clock_id=self._clock_id,
-                        raw_samples_uv=uv if raw is None else adc_counts_to_uv(
-                            raw[:, lo:hi], self.config.adc_zero_offset, self.config.adc_to_uv_scale
-                        ),
+                        raw_samples_uv=uv if raw is None else np.ascontiguousarray(raw[:, lo:hi]),
                         wide_channels=layout.wide_channels,
                         rail_uv=self._rail_uv,
                     )
@@ -1987,26 +1984,26 @@ class RHXClient(BaseDataSource):
         if len(gaps) > 256:
             del gaps[:-256]
 
-    @staticmethod
     def _decode_waveform_block(
-        buffer: bytearray, block_bytes: int, dtype: np.dtype, layout: _WaveformLayout
-    ) -> tuple[bool, np.ndarray, np.ndarray | None, np.ndarray | None]:
-        """在 ``memoryview`` 上零拷贝解包单个数据块，返回的对象不引用原缓冲。"""
-        view = memoryview(buffer)
-        record = np.frombuffer(view[:block_bytes], dtype=dtype, count=1)
+        self, buffer: bytearray, block_bytes: int, dtype: np.dtype, layout: _WaveformLayout
+    ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """解包并在取发布锁前转换电压。返回的数组均不引用原缓冲。"""
+        record = np.frombuffer(memoryview(buffer)[:block_bytes], dtype=dtype, count=1)
         frames = record["frames"][0]
-        timestamps = frames["timestamp"].copy()
-        # 大量无序或不合理增量通常表示字宽错误；小的正向缺口按连续段上报。
-        if not _timestamps_plausible(timestamps):
-            return False, timestamps, None, None
+        ticks = frames["timestamp"].copy()
+        # uint32 差值自然回绕。仍要求至少 95% 的相邻帧连续，复用跳点切段。
+        cuts = np.flatnonzero(np.diff(ticks) != 1) + 1
+        if len(cuts) * 20 > len(ticks) - 1:
+            return ticks, None, None, None
         if not layout.high_slots.size:
-            return True, timestamps, None, None
-        # ascontiguousarray 会产生独立副本，函数返回后缓冲即可安全缩容。
-        counts = np.ascontiguousarray(frames["words"][:, layout.high_slots].T)
+            return ticks, cuts, None, None
+        words = frames["words"]
+        zero, scale = self.config.adc_zero_offset, self.config.adc_to_uv_scale
+        high = adc_counts_to_uv(words[:, layout.high_slots].T, zero, scale)
         raw = None
         if layout.raw_slots is not None:
-            raw = np.ascontiguousarray(frames["words"][:, layout.raw_slots].T)
-        return True, timestamps, counts, raw
+            raw = adc_counts_to_uv(words[:, layout.raw_slots].T, zero, scale)
+        return ticks, cuts, high, raw
 
     def _resync_waveform(self, buffer: bytearray) -> None:
         """丢掉当前对齐错误的字节，定位下一个波形魔数（保留 3 字节以防魔数被切断）。"""
@@ -2048,6 +2045,27 @@ class RHXClient(BaseDataSource):
         clock = None if timestamp < self._previous_end else self._clock_id
         return clock, timestamp
 
+    def _stamp_batch(
+        self, events: list[tuple[int, int, int]]
+    ) -> list[tuple[int | None, SpikeEvent]]:
+        # 时间戳是元组首项。两路都在首个半圈内时，有符号差不会跨圈。
+        # 整批连同此前事件最大值都不可能触发 128 点回退，才可共用时钟。
+        if events and not self._spike_rewound and self._spike_before_wave_reset is None:
+            lo = min(events)[0]
+            hi = max(self._max_spike_sample, max(events)[0])
+            if (
+                lo >= self._previous_end
+                and hi < lo + RHX_FRAMES_PER_BLOCK
+                and max(hi, self._next_sample or 0) < 2**31
+            ):
+                self._max_spike_sample = hi
+                return [(self._clock_id, SpikeEvent(*event)) for event in events]
+        batch = []
+        for tick, channel_index, spike_id in events:
+            clock, timestamp = self._stamp_spike(tick)
+            batch.append((clock, SpikeEvent(timestamp, channel_index, spike_id)))
+        return batch
+
     def _consume_spikes(self, buffer: bytearray) -> None:
         """按 14 字节定长块向量化解包，命中未知通道名时跳过并告警。"""
         while len(buffer) >= RHX_SPIKE_CHUNK_BYTES:
@@ -2061,12 +2079,8 @@ class RHXClient(BaseDataSource):
                 self._resync_spikes(buffer)
                 continue
             # 一次最多处理 128 条，避免大包长时间挡住波形时钟推进。
-            batch = []
             with self._publish_lock:
-                for tick, channel_index, spike_id in events:
-                    clock, timestamp = self._stamp_spike(tick)
-                    batch.append((clock, SpikeEvent(timestamp, channel_index, spike_id)))
-                self._spike_buffer.push_many(batch)
+                self._spike_buffer.push_many(self._stamp_batch(events))
             del buffer[:consumed]
 
     def _decode_spike_chunks(
@@ -2120,16 +2134,3 @@ class RHXClient(BaseDataSource):
             f"{stream}流字节对齐失配，已丢弃累计 {dropped_bytes} 字节并重新同步"
             "（若持续出现，请固定 RHX 的 Data Output 设置后重新连接）"
         )
-
-
-def _timestamps_plausible(timestamps: np.ndarray) -> bool:
-    """校验 128 个逐帧时间戳是否基本逐点 +1（uint32 回绕也算连续）。
-
-    只允许极少数帧因 RHX 侧 FIFO 不连续而跳号：错误布局下时间戳来自采样字本身，
-    相邻差几乎不可能同时命中 ``+1``，因此 95% 的阈值足以区分“布局正确但偶尔丢点”
-    与“布局对不上”。
-    """
-    if timestamps.shape[0] < 2:
-        return True
-    deltas = np.diff(timestamps.astype(np.int64)) % (1 << 32)
-    return bool(np.mean(deltas == 1) >= 0.95)
