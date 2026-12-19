@@ -43,3 +43,16 @@ def test_b18_snaps_rebound_button_selects_current_unit(window: MainWindow) -> No
     button.click()
     assert panel._selected == 3
     assert panel.pca_scatters[3].opts["symbol"] == "t1"
+
+
+def test_b18_compact_bar_keeps_mode_and_filename(window: MainWindow, qapp: object) -> None:
+    """Keep the full mode and a timestamped demo file visible with extra controls."""
+    w = window
+    w.source_combo.setItemText(0, "回放 · 1_240101_120000.rhd")
+    for index in range(w.sorter_combo.count()):
+        w.sorter_combo.setCurrentIndex(index)
+        w.resize(1366, 768)
+        qapp.processEvents()
+        assert w.width() == 1366
+        for combo in (w.source_combo, w.mode_combo, w.sorter_combo):
+            assert combo.width() >= combo.sizeHint().width(), combo.currentText()

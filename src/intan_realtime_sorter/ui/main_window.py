@@ -241,6 +241,8 @@ class MainWindow(QMainWindow):
         # 1. 顶部单行控制栏
         control_bar = QFrame()
         control_bar.setObjectName("ControlBar")
+        # 给回放文件名和校准按钮留空间，保持一行控件。
+        control_bar.setStyleSheet("QComboBox, QDoubleSpinBox, QSpinBox { padding: 3px 4px; }")
         ctrl_vbox = QVBoxLayout(control_bar)
         ctrl_vbox.setContentsMargins(5, 6, 5, 6)
         ctrl_vbox.setSpacing(6)
