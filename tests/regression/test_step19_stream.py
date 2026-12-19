@@ -150,3 +150,55 @@ def test_voltage_conversion_before_publication(monkeypatch: pytest.MonkeyPatch) 
     client._consume_waveform(bytearray(data.tobytes()))
     assert client.poll_waveform_blocks() == []
     assert client._next_sample == 2**32 + 98
+
+
+def test_realtime_limits_restore_on_last_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore the caller's settings on failure and after overlapping client sessions."""
+    import gc
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    import threadpoolctl
+
+    class Pool:
+        threads = 8
+
+        def select(self, *, prefix: str) -> "Pool":
+            assert prefix == "vcomp"
+            return self
+
+        def limit(self, *, limits: int) -> "Pool":
+            assert self.threads == 8
+            self.threads = limits
+            return self
+
+        def restore_original_limits(self) -> None:
+            self.threads = 8
+
+    pool = Pool()
+    monkeypatch.setattr(threadpoolctl, "ThreadpoolController", lambda: pool)
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.setattr(rhx_client, "sys", SimpleNamespace(platform="win32"), raising=False)
+    old = gc.get_threshold()
+    with ExitStack() as cleanup:
+        cleanup.callback(gc.set_threshold, *old)
+        gc.set_threshold(700, 10, 10)
+        first = cleanup.enter_context(ExitStack())
+        first.enter_context(rhx_client._receiver_limits())
+        assert pool.threads == 1 and gc.get_threshold() == (16384, 10, 10)
+        with pytest.raises(ValueError, match="layout"):
+            with rhx_client._receiver_limits():
+                first.close()
+                assert pool.threads == 1 and gc.get_threshold()[0] == 16384
+                raise ValueError("layout")
+        assert gc.get_threshold() == (700, 10, 10)
+        assert pool.threads == 8
+        # 采集前显式配置的资源上限、采集中用户另设的新值都要保留。
+        monkeypatch.setenv("OMP_NUM_THREADS", "8")
+        gc.set_threshold(900, 5, 2)
+        with rhx_client._receiver_limits():
+            assert gc.get_threshold() == (900, 5, 2) and pool.threads == 8
+        gc.set_threshold(700, 10, 10)
+        with rhx_client._receiver_limits():
+            gc.set_threshold(2500, 8, 2)
+        assert gc.get_threshold() == (2500, 8, 2)
