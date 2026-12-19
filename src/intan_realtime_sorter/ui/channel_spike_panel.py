@@ -362,7 +362,10 @@ class ChannelSpikeRow(QWidget):
             self._last_feature_t = 0
             self._version = -1
         snapshot = state.get_channel_snapshot(self.channel_index)
-        units = sorted(set(snapshot.unit_waveforms) | {t.unit_id for t in snapshot.templates})
+        units = sorted(
+            set(snapshot.unit_totals) | set(snapshot.unit_waveforms)
+            | {t.unit_id for t in snapshot.templates}
+        )
         if not units:
             units = [0]
         self._ensure_units(units)
@@ -372,14 +375,19 @@ class ChannelSpikeRow(QWidget):
             pane.set_threshold(threshold_uv)
         count = snapshot.unit_count
         result = snapshot.result_label
+        # 波形和各组总数同取一次快照。分级仍用最近结算的联合组。
+        total = sum(snapshot.unit_totals.values())
+        unassigned = snapshot.unit_totals.get(0, 0)
+        if total:
+            result = f"{total} 峰 · 未分组 {unassigned}"
         if epoch and self.channel_index < len(epoch.channels):
             channel = epoch.channels[self.channel_index]
             groups = epoch.units_by_channel.get(self.channel_index, ())
             count = len(groups)
             good = sum(u.grade_code == "SUA" for u in groups)
             result = (
-                f"{channel.local_candidates} 峰 · 未分组 {channel.unassigned} · 良好分离 {good}"
-                if channel.status == "观察中"
+                f"{total} 峰 · 未分组 {unassigned} · 良好分离 {good}"
+                if total or channel.status == "观察中"
                 else "本地无峰" if channel.status == "无事件" else channel.status
             )
         title = self._header_text(rate_hz, count).replace(" | ", f" | 本段{metric} ", 1)

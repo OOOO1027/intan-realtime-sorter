@@ -25,9 +25,11 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -45,7 +47,8 @@ from PySide6.QtWidgets import (
 from ..core.export import describe_export, export_session_bundle
 from ..core.statistics import EpochSnapshot
 from ..core.types import AcquisitionMetadata, ChannelConfig
-from ..io import BaseDataSource, RHXClient
+from ..io import BaseDataSource, RHXClient, RHXConnectionConfig
+from ..io.rhx_client import RHXProtocolError
 from ..sorting import list_sorters
 from ..sorting.catalog import (
     ALGORITHM_CATALOG,
@@ -56,6 +59,7 @@ from ..sorting.catalog import (
     plugin_name_for,
 )
 from .app_settings import load_settings, save_settings, settings_path
+from .app_settings import rhx_endpoint as validate_endpoint
 from .channel_detail_dialog import ChannelDetailDialog
 from .channel_spike_panel import ChannelSpikePanel
 from .heatmap_panel import HeatmapOverviewPanel
@@ -76,12 +80,6 @@ from .theme import (
     build_light_stylesheet,
 )
 from .worker import AcquisitionWorker
-
-
-def _default_source_factory(source_key: str) -> BaseDataSource:
-    if source_key == "rhx":
-        return RHXClient()
-    raise ValueError(f"未知数据源类型：{source_key}")
 
 
 def _summarize(epoch: EpochSnapshot) -> tuple[dict, dict[int, int]]:
@@ -114,9 +112,10 @@ class MainWindow(QMainWindow):
         calib_duration_s: float = 2.5,
         max_clusters: int = 4,
         parent: QWidget | None = None,
+        rhx_endpoint: dict | None = None,
     ) -> None:
         super().__init__(parent)
-        self._source_factory = source_factory or _default_source_factory
+        self._source_factory = source_factory
         self._calib_duration_s = float(calib_duration_s)
         self._grid_size = 32 if int(default_grid_size) == 32 else 16
         self._state = UIStateStore(num_channels=1024, sample_rate_hz=30000.0)
@@ -177,6 +176,13 @@ class MainWindow(QMainWindow):
         self._rx_monitor_stop = threading.Event()
         self._rx_monitor_thread: threading.Thread | None = None
         self._settings = load_settings()
+        saved = self._settings.get("rhx_endpoint", {})
+        try:
+            self._endpoint = validate_endpoint(saved if isinstance(saved, dict) else {})
+        except ValueError:
+            self._endpoint = validate_endpoint({})
+        if rhx_endpoint is not None:
+            self._endpoint = validate_endpoint(rhx_endpoint)
         try:
             recv_mb = float(self._settings.get("recv_buffer_mb", 4.0))
         except (TypeError, ValueError):
@@ -275,6 +281,11 @@ class MainWindow(QMainWindow):
         self.recv_buffer_spin.setToolTip("MB 表示兆字节。连接前修改网络接收缓冲区，下次连接生效")
         self.recv_buffer_spin.valueChanged.connect(self._on_recv_buffer_changed)
         row1.addWidget(self.recv_buffer_spin)
+        self.network_btn = QPushButton("网络")
+        self.network_btn.setStyleSheet("padding: 4px 6px;")
+        self.network_btn.clicked.connect(self._edit_endpoint)
+        self._show_endpoint()
+        row1.addWidget(self.network_btn)
 
         self.acquire_btn = QPushButton("连接")
         self.acquire_btn.setObjectName("PrimaryButton")
@@ -392,6 +403,15 @@ class MainWindow(QMainWindow):
 
         ctrl_vbox.addLayout(row1)
         root_layout.addWidget(control_bar)
+        self.network_notice = QLabel()
+        self.network_notice.setWordWrap(True)
+        self.network_notice.setTextFormat(Qt.PlainText)
+        self.network_notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.network_notice.setStyleSheet(
+            "background: #533904; color: #FFF1C2; padding: 6px 10px; font-weight: bold;"
+        )
+        self.network_notice.hide()
+        root_layout.addWidget(self.network_notice)
 
         self.source_label = QLabel()
         self.source_label.setTextFormat(Qt.PlainText)
@@ -569,8 +589,69 @@ class MainWindow(QMainWindow):
         if show_popup and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             QMessageBox.warning(self, title, message)
 
+    def _show_endpoint(self) -> None:
+        self.network_btn.setToolTip(
+            "RHX 地址 {host} · 命令 {command_port} · 波形 {waveform_port} · 事件 {spike_port}"
+            .format(**self._endpoint)
+        )
+
+    def _edit_endpoint(self) -> None:
+        dialog = QDialog(self)
+        dialog.setObjectName("network_dialog")
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.setWindowTitle("RHX 网络设置")
+        form = QFormLayout(dialog)
+        host = QLineEdit(self._endpoint["host"])
+        host.setMinimumWidth(230)
+        form.addRow("地址或主机名", host)
+        ports = {}
+        for key, label in (
+            ("command_port", "命令端口"),
+            ("waveform_port", "波形端口 · HIGH"),
+            ("spike_port", "事件端口 · SPK"),
+        ):
+            spin = QSpinBox()
+            spin.setObjectName(key)
+            spin.setRange(1, 65535)
+            spin.setValue(self._endpoint[key])
+            ports[key] = spin
+            form.addRow(label, spin)
+        error = QLabel()
+        error.hide()
+        form.addRow(error)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        form.addRow(buttons)
+
+        def save() -> None:
+            try:
+                values = {k: spin.value() for k, spin in ports.items()}
+                endpoint = validate_endpoint({"host": host.text(), **values})
+            except ValueError as exc:
+                error.setText(str(exc))
+                error.show()
+                return
+            settings = {**self._settings, "rhx_endpoint": endpoint}
+            if not save_settings(settings):
+                error.setText("无法保存网络设置，请检查设置目录。")
+                error.show()
+                return
+            self._settings, self._endpoint = settings, endpoint
+            self._show_endpoint()
+            dialog.accept()
+
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(save)
+        dialog.open()
+
     def _make_source(self, key: str, read_only: bool, buffer_bytes: int) -> BaseDataSource:
-        source = self._source_factory(key)
+        if self._source_factory is not None:
+            source = self._source_factory(key)
+        elif key == "rhx":
+            source = RHXClient(RHXConnectionConfig(**self._endpoint))
+        else:
+            raise ValueError(f"未知数据源类型：{key}")
         if isinstance(source, RHXClient):
             source.config.read_only = read_only
         if hasattr(source, "set_recv_buffer_bytes"):
@@ -749,6 +830,8 @@ class MainWindow(QMainWindow):
         self.heatmap_panel.set_filter_hint("正在连接" if label == "连接中…" else label)
         self._set_connection_controls_enabled(False)
         self.access_combo.setEnabled(False)
+        self.network_btn.setEnabled(False)
+        self.network_notice.hide()
         self.acquire_btn.setEnabled(False)
         self.acquire_btn.setText(label)
         self.clear_btn.setEnabled(False)
@@ -787,6 +870,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         """后台执行连接 + 启动采集；不触碰任何 Qt 控件。"""
         meta = None
+        failure = None
         error = ""
         try:
             if ready is not None and self._worker.is_connected:
@@ -799,6 +883,7 @@ class MainWindow(QMainWindow):
                 self._worker.start_acquisition()
         except Exception as exc:
             meta = None
+            failure = type(exc)
             error = str(exc)
             try:
                 self._worker.disconnect()
@@ -806,7 +891,7 @@ class MainWindow(QMainWindow):
                     error += "；" + self._worker.disconnect_notice
             except Exception as cleanup:
                 error += f"；断开失败：{cleanup}"
-        self.connect_finished.emit(gen, meta is not None, meta, error)
+        self.connect_finished.emit(gen, meta is not None, meta or failure, error)
 
     def _start_disconnect_task(self) -> None:
         if self._op_inflight:
@@ -850,7 +935,12 @@ class MainWindow(QMainWindow):
         self._connection_error = message
         self._ready_source = None
         if not ok or meta is None:
-            self.heatmap_panel.set_filter_hint(f"连接或启动失败：{message}", is_error=True)
+            if meta is RHXProtocolError:
+                self._listen_mode = False
+                self._listen_timer.stop()
+                self.heatmap_panel.set_filter_hint("请检查 RHX 网络设置", is_error=True)
+            else:
+                self.heatmap_panel.set_filter_hint(f"连接或启动失败：{message}", is_error=True)
             if self._listen_mode:
                 self._listen_timer.start(1000)
             self._sync_controls_state()
@@ -1594,11 +1684,21 @@ class MainWindow(QMainWindow):
                 text = f"{state} · {self._threshold_notice(warning, state)}"
             else:
                 tooltip += f"\n{warning}"
+        notice = (
+            stats.get("stream_error") or stats.get("lag_warning") or stats.get("port_hint")
+            or self._connection_error
+        )
+        self.network_notice.setText(notice or "")
+        self.network_notice.setVisible(bool(notice))
+        if self._connection_error and len(self._connection_error) > 60:
+            text = f"{state} · 连接失败"
         self.connection_label.setText(text)
         self.connection_label.setToolTip(tooltip)
         self.auto_threshold_label.setToolTip(warning or "")
         active = running or self._listen_mode or bool(stats.get("stream_error"))
         self.access_combo.setEnabled(not active and not connected)
+        self.network_btn.setVisible(self.source_combo.currentData() == "rhx")
+        self.network_btn.setEnabled(not active and not connected)
         self.source_combo.setEnabled(not active)
         self.acquire_btn.setEnabled(True)
         self.acquire_btn.setText("断开" if active else "开始" if self._ready_source else "连接")
@@ -1919,19 +2019,20 @@ class MainWindow(QMainWindow):
             return
 
         problems: list[str] = []
+        wave_port, spike_port = stats.get("waveform_port", 5001), stats.get("spike_port", 5002)
         if wf_bytes > 0:
             age = float(stats.get("waveform_age_s", -1.0))
             if not stats.get("waveform_reader_alive", False):
-                problems.append("5001 波形 reader 已停止")
+                problems.append(f"{wave_port} 波形 reader 已停止")
             elif age > 2.0:
-                problems.append(f"5001 波形 {age:.1f}s 无数据")
+                problems.append(f"{wave_port} 波形 {age:.1f}s 无数据")
         if sp_bytes > 0:
             age = float(stats.get("spike_age_s", -1.0))
             if not stats.get("spike_reader_alive", False):
-                problems.append("5002 Spike reader 已停止")
+                problems.append(f"{spike_port} Spike reader 已停止")
             elif problems and age > 2.0:
                 # 事件是稀疏的，仅作为波形故障的背景，不独立触发告警。
-                problems.append(f"5002 已 {age:.1f}s 无事件，连接仍开")
+                problems.append(f"{spike_port} 已 {age:.1f}s 无事件，连接仍开")
 
         if problems:
             loop_w = float(stats.get("waveform_loop_age_s", -1.0))
@@ -2010,6 +2111,7 @@ def launch_gui(
     auto_start: bool = False,
     max_clusters: int = 4,
     smoke_test: bool = False,
+    rhx_endpoint: dict | None = None,
 ) -> int:
     """配置 pyqtgraph 与 PySide6 应用并启动主监控窗口。"""
     # 更细的 GIL 切换粒度，降低接收线程被长任务饿死的概率。
@@ -2030,6 +2132,7 @@ def launch_gui(
         default_grid_size=default_grid_size,
         auto_connect=auto_connect,
         auto_start=auto_start,
+        rhx_endpoint=rhx_endpoint,
         max_clusters=max_clusters,
     )
     # 防止在外部已创建 QApplication 的场景下局部引用被提前垃圾回收
