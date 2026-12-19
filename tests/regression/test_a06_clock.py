@@ -19,7 +19,7 @@ def test_two_identical_intervals_leave_untagged_events_pending() -> None:
     source.blocks = [_block(0), _block(0)]
     source.events = [SpikeEvent(50, 0), SpikeEvent(50, 0)]
     state = UIStateStore(1)
-    worker = AcquisitionWorker(state)
+    worker = AcquisitionWorker(state, global_threshold_uv=-50)
     try:
         worker.connect(source)
         worker.start_acquisition()
@@ -57,7 +57,7 @@ def test_rewind_does_not_overlay_previous_waveform_or_rate() -> None:
     """The new clock must not show the previous pass's trace and old event rate."""
     source = _ManualSource()
     state = UIStateStore(1)
-    worker = AcquisitionWorker(state)
+    worker = AcquisitionWorker(state, global_threshold_uv=-50)
     source.blocks = [_block(0)]
     source.events = [SpikeEvent(50, 0)]
     try:

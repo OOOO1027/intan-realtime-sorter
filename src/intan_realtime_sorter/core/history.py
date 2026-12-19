@@ -19,6 +19,7 @@ class Event(NamedTuple):
     channel_index: int
     unit_or_spike_id: int
     template_channel_index: int | None
+    u0_reason: str = ""
 
 
 class PendingEvent(NamedTuple):
@@ -32,7 +33,11 @@ class PendingEvent(NamedTuple):
 _Row = TypeVar("_Row", Event, PendingEvent)
 _CHUNK = 4096
 # 类型、采样时刻、通道、标签、模板通道或时钟段。-1 表示未定。
-_RECORD = Struct("<Bqiii")
+_RECORD = Struct("<BqiiiB")
+_REASONS = (
+    "", "学习中", "置信度低", "模板不匹配", "未校准", "仅检峰", "距离过大",
+    "无有效组", "特征维度不符", "算法未说明",
+)
 _KINDS = (
     "rhx", "local", "时钟归属不明", "已封存或早于本段", "结束时未匹配波形", "等待波形",
     "阈值写入过渡",
@@ -56,10 +61,14 @@ class _File:
             data = bytearray()
             for row in rows:
                 if isinstance(row, Event):
-                    key, t, ch, uid, extra = row
+                    key, t, ch, uid, extra, reason = row
                 else:
                     extra, t, ch, uid, key = row
-                data.extend(pack(_KINDS.index(key), t, ch, uid, -1 if extra is None else extra))
+                    reason = ""
+                data.extend(pack(
+                    _KINDS.index(key), t, ch, uid, -1 if extra is None else extra,
+                    _REASONS.index(reason),
+                ))
             with self._lock:
                 if self._stream is None:
                     self._stream = tempfile.TemporaryFile()
@@ -80,10 +89,10 @@ class _File:
             data = self._stream.read(n * _RECORD.size)
         if len(data) != n * _RECORD.size:
             raise OSError("事件历史文件读取不完整")
-        for code, t, ch, uid, value in _RECORD.iter_unpack(data):
+        for code, t, ch, uid, value, reason in _RECORD.iter_unpack(data):
             extra = None if value < 0 else value
             if code < 2:
-                yield Event(_KINDS[code], t, ch, uid, extra)
+                yield Event(_KINDS[code], t, ch, uid, extra, _REASONS[reason])
             else:
                 yield PendingEvent(extra, t, ch, uid, _KINDS[code])
 

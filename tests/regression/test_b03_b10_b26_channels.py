@@ -24,7 +24,7 @@ def _samples() -> WaveformBlock:
     x = np.random.default_rng(512).normal(0, 4, (5, 30000)).astype(np.float32)
     x[0, 100] = -120
     x[1, 100::3000] = -120
-    x[4, :500] = 6200
+    x[4, :500] = 6390
     return WaveformBlock(0, 30000, np.array([0, 1, 3, 4, 5], np.int32), x)
 
 
@@ -52,7 +52,7 @@ def test_bad_channel_does_not_pollute_good_rate_even_unmasked(tmp_path: Path) ->
 
 def test_mask_silence_and_absence_are_different() -> None:
     """An unwatched shorted channel differs from an observed but excluded open one."""
-    w = AcquisitionWorker(UIStateStore(6), "threshold_only")
+    w = AcquisitionWorker(UIStateStore(6), "threshold_only", global_threshold_uv=-50)
     src = _source()
     try:
         w.connect(src)
@@ -76,7 +76,7 @@ def test_mask_silence_and_absence_are_different() -> None:
 
 def test_screening_uses_independent_denominators() -> None:
     """Impedances cover five channels and waveforms a different five."""
-    w = AcquisitionWorker(UIStateStore(6), "threshold_only")
+    w = AcquisitionWorker(UIStateStore(6), "threshold_only", global_threshold_uv=-50)
     src = _source()
     try:
         w.connect(src)
@@ -178,12 +178,14 @@ def test_replay_keeps_offscreen_channels_available_for_search(qapp: object, tmp_
         )
     (tmp_path / "info.rhd").write_bytes(head)
     x = np.random.default_rng(456).normal(0, 20, (30000, n))
-    x[100::300, 23] -= 2400
+    x[200::300, 23] -= 2400
     x[:, 0] *= 20
     x.astype("<i2").tofile(tmp_path / "amplifier.dat")
     win = create_window(["--replay", str(tmp_path)])
     try:
-        assert win.connect_source() and win.start_acquisition()
+        assert win.connect_source()
+        win.worker.set_global_threshold(-50)
+        assert win.start_acquisition()
         assert win.worker.active_channels == list(range(1, 17))
         assert _wait_until(lambda: not win.worker.is_running, timeout=5)
         win._on_ui_tick()
@@ -196,24 +198,26 @@ def test_replay_keeps_offscreen_channels_available_for_search(qapp: object, tmp_
         assert epoch.channels[23].local_candidates == 100
         assert epoch.channels[0].effective_samples == 0
         assert "通道秒" in win.heatmap_panel.rate_summary.text()
-        assert win.state.get_firing_rates()[23] == 100
+        assert epoch.channels[23].effective_samples == 29850
+        assert win.state.get_firing_rates()[23] == pytest.approx(100 * 30000 / 29850)
     finally:
         win.close()
 
 
 def test_short_rail_mask_preserves_good_seconds_on_both_sides() -> None:
     """Transient clipping is a voltage flag, only the clipped interval loses exposure."""
-    w = AcquisitionWorker(UIStateStore(1), "threshold_only")
+    w = AcquisitionWorker(UIStateStore(1), "threshold_only", global_threshold_uv=-50)
     src = SyntheticDemoSource(1, "pure_noise")
     try:
         w.connect(src)
-        for start in (0, 128, 256):
-            x = _block(start, 128)
-            x.samples_uv[0, 55:57] = -6300 if start == 128 else -100
-            w._ingest([(0, x)], [], src, False)
+        blocks = [_block(start, 512) for start in (0, 512, 1024)]
+        for i, x in enumerate(blocks):
+            x.samples_uv[0, 255:257] = -6390 if i == 1 else -100
+        w._ingest([(0, x) for x in blocks], [], src, False)
         e = w.state.statistics_copy().epochs[0]
-        assert e.waveform_abnormal == 1 and e.channels[0].effective_samples == 256
-        assert e.summary()["good_channel_seconds"] == 256 / 30000
+        assert dict(e.coverage)[0] == ((0, 467), (1069, 1536))
+        assert e.waveform_abnormal == 1 and e.channels[0].effective_samples == 934
+        assert e.summary()["good_channel_seconds"] == 934 / 30000
         assert e.summary()["good_candidates"] == 2
     finally:
         w.disconnect()

@@ -377,6 +377,9 @@ class StatusSnapshot:
     total_unit_count: int = 0
     calibrated_template_count: int = 0
     suppressed_artifact_count: int = 0
+    suppressed_intervals: int = 0
+    suppressed_seconds: float = 0.0
+    warmup_remaining: int = 0
     last_error: str = ""
 
 
@@ -614,6 +617,12 @@ class UIStateStore:
                 stats["received_clock_id"], stats["received_sample"]
             )
 
+    def record_settings(self, source: str, settings: str) -> None:
+        """Bind immutable JSON to the first voltage batch of a segment."""
+        with self._lock:
+            self._statistics.source = source
+            self._statistics.current.settings = settings
+
     def commit_batch(
         self,
         blocks: Sequence[WaveformBlock],
@@ -793,10 +802,16 @@ class UIStateStore:
         template_channels: Sequence[int | None] | None = None,
     ) -> None:
         """Store waveform evidence and update the bounded display buffers."""
-        if not snippets:
-            return
         with self._lock:
-            self._statistics.record_snippets(snippets, template_channels)
+            e = self._statistics.current
+            if not snippets and not e.settled:
+                return
+            accepted = self._statistics.record_snippets(snippets, template_channels)
+            self._store_confirmed([*e.settled, *accepted])
+            e.settled.clear()
+
+    def _store_confirmed(self, snippets: Sequence[SpikeSnippet]) -> None:
+        if snippets:
             for snip in snippets:
                 buf = self._channel_buffers.get(snip.channel_index)
                 if buf is None:
@@ -1262,6 +1277,9 @@ class UIStateStore:
                 calibrated_channel_count=s.calibrated_channel_count,
                 total_unit_count=self._statistics.active_group_count(),
                 calibrated_template_count=s.calibrated_template_count,
-                suppressed_artifact_count=s.suppressed_artifact_count,
+                suppressed_artifact_count=(last or e).suppressed_peaks,
+                suppressed_intervals=(last or e).suppressed_count,
+                suppressed_seconds=(last or e).suppressed_samples / self._sample_rate_hz,
+                warmup_remaining=(last or e).warmup_remaining,
                 last_error=s.last_error,
             )

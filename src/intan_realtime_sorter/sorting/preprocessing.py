@@ -9,6 +9,7 @@ import numpy as np
 from scipy import signal
 
 from ..core.types import WaveformBlock
+from .validity import Interval, settling_samples, voltage
 
 
 def classify_channel_impedance(mag_ohm: float, phase_deg: float) -> str:
@@ -23,12 +24,11 @@ def classify_channel_impedance(mag_ohm: float, phase_deg: float) -> str:
 
 
 def _saturation(block: WaveformBlock, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
-    rails = np.abs(block.samples_uv[:, start:end]) >= 6000
-    raw_rails = getattr(block, "raw_rails", None)
-    if raw_rails is not None:
-        rails |= raw_rails[:, start:end]
-    counts = np.count_nonzero(rails, axis=1)
-    return counts, counts > 0.01 * (end - start)
+    rails = np.abs(voltage(block)) >= getattr(block, "rail_uv", 6390.0)
+    counts = np.count_nonzero(rails[:, start:end], axis=1)
+    # 判定单位是原处理块，测噪声在块中途换秒时不能改变分母。
+    total = counts if end - start == rails.shape[1] else np.count_nonzero(rails, axis=1)
+    return counts, total * 1000 >= rails.shape[1]
 
 
 class CommonAverageReference:
@@ -121,6 +121,14 @@ class ProcessedBlock:
     harmonics: tuple[float, ...]
     updates: dict[int, float]
     masked_bad_channels: frozenset[int] = frozenset()
+    intervals: tuple[Interval, ...] = ()
+    warmup_remaining: int = 0
+    wide_channels: tuple[int, ...] | None = None
+
+
+class _CheckedBlock(WaveformBlock):
+    # 原始电压已检查，不能在分选器里再按滤波后的过阈峰剔除一次。
+    raw_checked = True
 
 
 class OnlinePreprocessor:
@@ -145,8 +153,25 @@ class OnlinePreprocessor:
         self._next: int | None = None
         self._preview: tuple[WaveformBlock, OnlinePreprocessor, list[ProcessedBlock]] | None = None
         self.notch = HarmonicNotchFilter(sample_rate)
+        self.automatic = False
+        self.manual: set[int] = set()
+        self.raw_jumps: tuple[Interval, ...] = ()
+        self._warm_until = 0
+        self._estimated: set[int] = set()
         self._used = 0
         self._parts: list[tuple[np.ndarray, np.ndarray]] = []
+
+    @property
+    def abnormal_channels(self) -> set[int]:
+        """Return persistent waveform faults for raw synchrony checks."""
+        if not self._ids:
+            return set()
+        return {self._ids[i] for i in np.flatnonzero(self._abnormal)}
+
+    def reset_estimates(self) -> None:
+        """Wait for the next valid estimate when automatic detection is rearmed."""
+        self._estimated.clear()
+        self._preview = None
 
     def _reset(self, ids: tuple[int, ...]) -> None:
         self._ids = ids
@@ -167,7 +192,9 @@ class OnlinePreprocessor:
         # 只借用副本的输出。直到同一包正式进入分选，才接纳测谱、参考与阈值状态。
         self._preview = None
         trial = copy(self)
+        trial.raw_jumps = ()
         trial._parts = self._parts.copy()
+        trial._estimated = self._estimated.copy()
         trial._artifact = self._artifact.copy()
         trial._abnormal = self._abnormal.copy()
         trial.notch = copy(self.notch)
@@ -181,15 +208,22 @@ class OnlinePreprocessor:
     def process(self, block: WaveformBlock) -> list[ProcessedBlock]:
         """Return each validity interval separately, including splits inside a packet."""
         preview, self._preview = self._preview, None
-        if preview is not None and preview[0] is block:
+        if (preview is not None and preview[0] is block and not self.raw_jumps
+                and preview[1].manual == self.manual
+                and preview[1].automatic == self.automatic):
             _, trial, parts = preview
             self._next, self._used, self._parts = trial._next, trial._used, trial._parts
             self._artifact, self._abnormal = trial._artifact, trial._abnormal
             self.notch = trial.notch
+            self._estimated, self._warm_until = trial._estimated, trial._warm_until
             return parts
         ids = tuple(block.channel_indices.tolist())
         if self._ids != ids or self._next != block.timestamp_start:
             self._reset(ids)
+            self._warm_until = block.timestamp_start
+            self._estimated = set()
+        if reset := getattr(block, "filter_reset_samples", 0):
+            self._warm_until = max(self._warm_until, block.timestamp_start + reset)
         out = []
         start = 0
         while start < block.samples_uv.shape[1]:
@@ -214,9 +248,21 @@ class OnlinePreprocessor:
         ref_ids = ()
         notch = self.notch
         harmonics = tuple(notch.harmonics)
-        clean = notch.process(
-            np.where(saturated[:, None], 0, x) if saturated.any() else x, channels
-        )
+        a, b = block.timestamp_start + start, block.timestamp_start + end
+        intervals = [
+            Interval("饱和", self._ids[i], a, b) for i in np.flatnonzero(saturated)
+        ]
+        waiting = set()
+        if self.automatic:
+            waiting = set(self._ids) - self._estimated - self.manual
+            waiting.difference_update(channels[masked_bad].tolist())
+        if a < self._warm_until:
+            intervals.append(Interval("预热", None, a, min(b, self._warm_until)))
+        if waiting and b > self._warm_until:
+            intervals.extend(
+                Interval("预热", ch, max(a, self._warm_until), b) for ch in sorted(waiting)
+            )
+        clean = notch.process(x, channels)
         if self.car and reference.sum() >= 3:
             ref_ids = tuple(sorted(channels[reference].tolist()))
             clean = CommonAverageReference.process(clean, ~reference)
@@ -224,21 +270,29 @@ class OnlinePreprocessor:
         updates = {}
         magnitude = np.abs(x)
         self._artifact |= (np.max(magnitude, axis=1) >= 500) | saturated
-        # 多道同步大脉冲即使被中位数参考抵消，也不用于重估噪声。
+        if any(w.start_sample < b and w.end_sample > a for w in self.raw_jumps):
+            self._artifact[:] = True
+        # 保留原有噪声保护，剔峰单独按原始跳变窗口判定。
         if len(x) >= 8:
             hits = np.count_nonzero((magnitude >= 100) & ~excluded[:, None], axis=0)
-            if np.any(hits >= max(6, 0.5 * np.count_nonzero(~excluded))):
+            if np.any(hits >= max(8, 0.5 * np.count_nonzero(~excluded))):
                 self._artifact[:] = True
         self._parts.append((x, clean))
         self._used += end - start
         if self._used == self.window:
             updates = self._measure(channels)
             faults |= self._abnormal
-        if invalid.any():
+            self._estimated.update(updates)
+            if set(notch.harmonics).difference(harmonics):
+                self._warm_until = max(self._warm_until, b + settling_samples(notch._sos))
+        remaining = max(0, self._warm_until - b)
+        if waiting.difference(self._estimated):
+            remaining = max(remaining, self.window - self._used)
+        if masked_bad.any():
             clean = clean.copy()
-            clean[invalid] = 0
+            clean[masked_bad] = 0
         return ProcessedBlock(
-            WaveformBlock(block.timestamp_start + start, self.fs, channels, clean),
+            _CheckedBlock(a, self.fs, channels, clean),
             frozenset(channels[invalid].tolist()),
             {self._ids[i]: int(counts[i]) for i in np.flatnonzero(counts)},
             frozenset(channels[faults | saturated].tolist()),
@@ -247,6 +301,7 @@ class OnlinePreprocessor:
             harmonics,
             updates,
             frozenset(channels[masked_bad].tolist()),
+            tuple(intervals), remaining, getattr(block, "wide_channels", None),
         )
 
     def _measure(self, channels: np.ndarray) -> dict[int, float]:

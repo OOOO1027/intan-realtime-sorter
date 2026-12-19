@@ -12,6 +12,7 @@ from ..core.channel_map import SPATIAL_RADIUS_UM
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
 from .clustering import select_cluster_labels
+from .decision import Decision, unassigned
 from .online_sorter import (
     _StreamingBlockDetector,
     compute_isi_violation_rate,
@@ -193,7 +194,7 @@ class _SpatialGroupModel:
         if not snippets:
             return []
         if not self.is_calibrated:
-            return list(snippets)
+            return [unassigned(s, "未校准") for s in snippets]
 
         assert self._pca_mean is not None
         assert self._pca_components_T is not None
@@ -222,11 +223,12 @@ class _SpatialGroupModel:
             else:
                 uid = 0
             results.append(
-                SpikeSnippet(
+                Decision(
                     timestamp=snip.timestamp,
                     channel_index=snip.channel_index,
                     waveform_uv=snip.waveform_uv,
                     unit_id=uid,
+                    u0_reason="" if uid else "模板不匹配",
                     feature_coords=projected[idx].astype(np.float32, copy=True),
                 )
             )
@@ -538,7 +540,7 @@ class SpatialMultiChannelSorter(BaseSpikeSorter):
             if model is not None and model.is_calibrated:
                 results.extend(model.predict(winners, feats))
             else:
-                results.extend(winners)
+                results.extend(unassigned(s, "未校准") for s in winners)
 
         results.sort(key=lambda s: (s.timestamp, s.channel_index))
         return results

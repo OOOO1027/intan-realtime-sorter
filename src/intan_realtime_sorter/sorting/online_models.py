@@ -20,6 +20,7 @@ from sklearn.mixture import BayesianGaussianMixture, GaussianMixture
 
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
+from .decision import Decision
 from .online_sorter import _StreamingBlockDetector
 from .registry import register_sorter
 from .spatial_sorter import SpatialMultiChannelSorter
@@ -46,6 +47,10 @@ class _OnlineFits:
     """One worker, one outstanding request bit per model, round-robin dispatch."""
 
     fit_on_peak_count = False
+    learning_parameters = {
+        "window": _WINDOW, "min_samples": _MIN_SAMPLES, "refit_every": _REFIT_EVERY,
+        "pca_dim": _PCA_DIM, "confidence": _CONFIDENCE,
+    }
 
     def _init_fits(self, models: dict[int, _RollingModel]) -> None:
         self._fit_models = models
@@ -411,7 +416,7 @@ class _RollingModel:
         finally:
             self._inflight = False
 
-    def predict(self, feature: np.ndarray) -> tuple[int, np.ndarray | None]:
+    def predict(self, feature: np.ndarray) -> tuple[int, np.ndarray | None, str]:
         with self._lock:
             pca_mean = self._pca_mean
             pca_components = self._pca_components
@@ -423,23 +428,23 @@ class _RollingModel:
             reject = self._reject_radius
             ready = self._model is not None
         if not ready or pca_mean is None or pca_components is None:
-            return 0, None
+            return 0, None, "学习中"
         vec = np.asarray(feature, dtype=np.float32).ravel()
         if vec.shape[0] != pca_mean.shape[0]:
-            return 0, None
+            return 0, None, "特征维度不符"
         projected = ((vec - pca_mean) @ pca_components.T).astype(np.float32)
 
         if self.method == "kmeans":
             if centers is None:
-                return 0, projected
+                return 0, projected, "学习中"
             dists = np.linalg.norm(centers - projected[None, :], axis=1)
             idx = int(np.argmin(dists))
             if float(dists[idx]) > reject:
-                return 0, projected
-            return int(comp_uid.get(idx, 0)), projected
+                return 0, projected, "距离过大"
+            return int(comp_uid.get(idx, 0)), projected, "" if comp_uid.get(idx) else "无有效组"
 
         if means is None or variances is None or weights is None:
-            return 0, projected
+            return 0, projected, "学习中"
         var = np.maximum(variances, np.float32(1e-6))
         logp = -0.5 * np.sum(
             (projected[None, :] - means) ** 2 / var + np.log(2.0 * np.pi * var), axis=1
@@ -449,8 +454,8 @@ class _RollingModel:
         proba /= np.sum(proba)
         idx = int(np.argmax(proba))
         if float(proba[idx]) < self.confidence:
-            return 0, projected
-        return int(comp_uid.get(idx, 0)), projected
+            return 0, projected, "置信度低"
+        return int(comp_uid.get(idx, 0)), projected, "" if comp_uid.get(idx) else "无有效组"
 
 
 class _OnlineSorterBase(_OnlineFits, BaseSpikeSorter):
@@ -536,14 +541,14 @@ class OnlineGMMSorter(_OnlineSorterBase):
         for snip in raw:
             ch = int(snip.channel_index)
             model = self._model_for(ch, self._max_units)
-            uid, coords = model.predict(snip.waveform_uv)
+            uid, coords, reason = model.predict(snip.waveform_uv)
             out.append(
-                SpikeSnippet(
+                Decision(
                     timestamp=snip.timestamp,
                     channel_index=ch,
                     waveform_uv=snip.waveform_uv,
                     unit_id=uid,
-                    feature_coords=coords,
+                    feature_coords=coords, u0_reason=reason,
                 )
             )
             self._learn(ch, model, snip.waveform_uv)
@@ -591,14 +596,14 @@ class _OnlineSpatialBase(_OnlineFits, SpatialMultiChannelSorter):
         for gid, (winners, feats) in extracted.items():
             model = self._model_for(gid, self._max_units_per_group)
             for snip, feat in zip(winners, feats):
-                uid, coords = model.predict(feat)
+                uid, coords, reason = model.predict(feat)
                 out.append(
-                    SpikeSnippet(
+                    Decision(
                         timestamp=snip.timestamp,
                         channel_index=snip.channel_index,
                         waveform_uv=snip.waveform_uv,
                         unit_id=uid,
-                        feature_coords=coords,
+                        feature_coords=coords, u0_reason=reason,
                     )
                 )
                 self._learn(gid, model, feat)

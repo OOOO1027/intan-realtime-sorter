@@ -55,7 +55,7 @@ def test_negative_peak_after_counting_boundary() -> None:
 @pytest.mark.parametrize("peaks", [1, 0])
 @pytest.mark.parametrize("sealed", [False, True])
 def test_clipped_tail_keeps_valid_voltage_rate(peaks: int, sealed: bool) -> None:
-    """Two clipped samples remove the last 80 samples, not the preceding second."""
+    """Clipping removes the final packet and the overlapping 10 ms guard."""
     state = UIStateStore(1)
     state.set_signal_metadata({0: (200000, -35)}, False)
     worker = AcquisitionWorker(state, "threshold_only", global_threshold_uv=-50)
@@ -65,16 +65,17 @@ def test_clipped_tail_keeps_valid_voltage_rate(peaks: int, sealed: bool) -> None
         block.samples_uv[:] = rng.normal(0, 5, block.samples_uv.shape)
     if peaks:
         first.samples_uv[0, 100] = -120
-    last.samples_uv[0, 80:82] = -6300
+    last.samples_uv[0, 80:82] = -6390
     worker._ingest([(0, first), (0, last)], [], _ManualSource(), False)
     if sealed:
         state.new_epoch("end")
     row = state.statistics_copy().epochs[0].channels[0]
     assert row.saturated_samples == 2 and row.waveform_abnormal
     assert row.good and not row.persistent_waveform_fault
-    assert row.effective_samples == FS and row.local_candidates == row.local_rate_hz == peaks
+    assert row.effective_samples == 29732 and row.local_candidates == peaks
+    assert row.local_rate_hz == pytest.approx(peaks * FS / 29732)
     assert row.status == ("观察中" if peaks else "无事件")
-    assert state.get_firing_rates()[0] == peaks
+    assert state.get_firing_rates()[0] == pytest.approx(peaks * FS / 29732)
     assert 0 not in state.excluded_channels()
 
 
@@ -83,7 +84,7 @@ def test_clipped_voltage_keeps_independent_events() -> None:
     state = UIStateStore(1)
     classes = state.set_signal_metadata({0: (200000, -35)}, False)
     block = _block(0, 300)
-    block.samples_uv[0, :4] = 6300
+    block.samples_uv[0, :4] = 6390
     parts = OnlinePreprocessor(FS, classes).process(block)
     state.commit_batch([parts[0].block], [], [(0, SpikeEvent(50, 0))], None, {}, processed=parts)
     for stage in ("live", "end"):
@@ -104,7 +105,7 @@ def test_persistent_fault_stays_out_of_rankings(mask: bool, clipped: bool) -> No
     pre = OnlinePreprocessor(FS, classes, mask_bad_channels=mask)
     block = _block(0, FS + 128)
     if clipped:
-        block.samples_uv[0, -2:] = 6300
+        block.samples_uv[0, -2:] = 6390
     parts = pre.process(block)
     state.commit_batch([p.block for p in parts], [_peak(20)], [], None, {}, processed=parts)
     for stage in ("live", "stop"):

@@ -28,6 +28,7 @@ from ..sorting.quality import (
     polarity_counts,
     polarity_window,
 )
+from ..sorting.validity import Interval
 from .channel_map import ChannelLayout
 from .history import Event, History, HistoryWriter, PendingEvent
 from .types import ChannelConfig, SpikeEvent, SpikeSnippet, WaveformBlock
@@ -38,6 +39,12 @@ class Skip(NamedTuple):
     start_sample: int
     end_sample: int
     discarded_peaks: int
+    reason: str
+
+
+class Discard(NamedTuple):
+    timestamp_sample: int
+    channel_index: int
     reason: str
 
 
@@ -151,6 +158,16 @@ class EpochSnapshot:
     sample_rate_hz: float
     active_groups: int
     layout: ChannelLayout = ChannelLayout()
+    settings: str = "{}"
+    u0_counts: tuple[tuple[int, str, int], ...] = ()
+    intervals: tuple[Interval, ...] = ()
+    discards: tuple[Discard, ...] = ()
+    warmup_remaining: int = 0
+    suppressed_count: int = 0
+    suppressed_samples: int = 0
+    suppressed_peaks: int = 0
+    voltage_inputs: tuple[tuple[int, tuple[int, ...], tuple[int, ...]], ...] = ()
+    valid_samples: int | None = None
 
     _unit_index: Mapping[int, tuple[UnitSummary, ...]] | None = field(
         default=None, init=False, repr=False, compare=False
@@ -227,6 +244,8 @@ class EpochSnapshot:
     @property
     def effective_samples(self) -> int:
         """Return processed samples, excluding both source gaps and skipped batches."""
+        if self.valid_samples is not None:
+            return self.valid_samples
         return sum(b - a for a, b in self.spans)
 
     @property
@@ -250,6 +269,7 @@ class SessionSnapshot:
     epochs: tuple[EpochSnapshot, ...]
     pending: Sequence[PendingEvent]
     pending_channels: tuple[int, ...]
+    source: str = "{}"
 
 
 def _rate_totals(values: list[tuple[int, int, bool]], fs: float) -> dict:
@@ -541,6 +561,16 @@ class _Epoch:
     main: _Groups = field(default_factory=_Groups)
     single: _Groups = field(default_factory=_Groups)
     unassigned: Counter = field(default_factory=Counter)
+    u0: Counter = field(default_factory=Counter)
+    windows: dict[tuple[str, int | None, bool], list[Span]] = field(default_factory=dict)
+    discards: list[Discard] = field(default_factory=list)
+    warmup_remaining: int = 0
+    suppressed_count: int = 0
+    suppressed_samples: int = 0
+    suppressed_peaks: int = 0
+    valid_samples: int = 0
+    voltage_inputs: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = field(default_factory=list)
+    settled: list[SpikeSnippet] = field(default_factory=list)
     ahead: list[tuple[SpikeSnippet, int | None, bool]] = field(default_factory=list)
     skips: list[Skip] = field(default_factory=list)
     skipped_batches: int = 0
@@ -562,6 +592,7 @@ class _Epoch:
     input_peaks: int = 0
     losses: Counter = field(default_factory=Counter)
     layout: ChannelLayout = ChannelLayout()
+    settings: str = "{}"
 
     @property
     def as_of_sample(self) -> int | None:
@@ -572,6 +603,19 @@ class _Epoch:
     def joint(self) -> bool:
         """Return the ownership scope for a positive label."""
         return self.algorithm.endswith("_multichannel") or self.algorithm == "spatial_pca_gmm"
+
+    def exclusion(self, ch: int, sample: int) -> str:
+        """Attribute an overlap once, preferring direct ADC evidence."""
+        if self.windows:
+            for kind, target in (
+                ("近轨", ch), ("饱和", ch), ("预热", ch), ("预热", None), ("共模", None)
+            ):
+                spans = self.windows.get((kind, target, True))
+                if spans:
+                    i = bisect_right(spans, (sample, self.end)) - 1
+                    if i >= 0 and sample < spans[i][1]:
+                        return "近轨" if kind == "饱和" else kind
+        return ""
 
     def group_key(self, ch: int, uid: int, joint: bool) -> tuple[int, int]:
         """Separate repeated labels across independent models."""
@@ -589,6 +633,7 @@ class SessionStatisticsEngine:
     ) -> None:
         self.fs = float(sample_rate)
         self.names = tuple(c.native_name for c in channels)
+        self.source = "{}"
         self.session_id = session_id
         self._writer = HistoryWriter()
         self.current = _Epoch(
@@ -857,6 +902,23 @@ class SessionStatisticsEngine:
                 e.references.append((start, info.reference))
             if not e.harmonics or e.harmonics[-1][1] != info.harmonics:
                 e.harmonics.append((start, info.harmonics))
+        cuts: dict[int | None, list[Span]] = defaultdict(list)
+        if info is not None:
+            e.warmup_remaining = info.warmup_remaining
+            if info.wide_channels is not None:
+                layout = (tuple(ids), info.wide_channels)
+                if not e.voltage_inputs or e.voltage_inputs[-1][1:] != layout:
+                    e.voltage_inputs.append((start, *layout))
+            for w in info.intervals:
+                key = (w.reason, w.channel_index, w.excluded)
+                _extend(e.windows.setdefault(key, []), w.start_sample, w.end_sample)
+                if w.excluded:
+                    cuts[w.channel_index].append((w.start_sample, w.end_sample))
+                    if w.reason == "共模":
+                        e.suppressed_count = len(e.windows[key])
+                        e.suppressed_samples += w.end_sample - w.start_sample
+        valid: dict[int, list[Span]] = {}
+        entire = [(start, end)]
         for ch, row in zip(ids, block.samples_uv):
             # GUI 已换道时，仍在途的旧布局只延长历史记录，不让该道重回活跃榜。
             if self._selection is not None and ch not in self._selection:
@@ -867,14 +929,44 @@ class SessionStatisticsEngine:
                 e.coverage[ch] = Exposure(e.start, self.fs)
             if ch in invalid:
                 continue
-            e.coverage[ch].extend(start, end)
-            e.traces[ch].append(start, row, (thresholds or {}).get(ch, -50.0), self.fs)
-
-        if e.unions:
-            valid = set(ids).difference(invalid)
-            for members, exposure in e.unions.items():
-                if not valid.isdisjoint(members):
+            # 阈值用于检测和追溯放弃峰；电压质量和峰统计只用有效时段。
+            threshold = (thresholds or {}).get(ch, -50.0)
+            trace = e.traces[ch]
+            if not trace.history or trace.history[-1][1] != threshold:
+                trace.history.append((start, threshold))
+            pieces = entire
+            if cuts and (ch in cuts or None in cuts):
+                pieces = []
+                left = start
+                for a, b in sorted((*cuts.get(None, ()), *cuts.get(ch, ()))):
+                    if a > left:
+                        pieces.append((left, a))
+                    left = max(left, b)
+                if left < end:
+                    pieces.append((left, end))
+            if pieces:
+                valid[ch] = pieces
+            for a, b in pieces:
+                e.coverage[ch].extend(a, b)
+                trace.append(
+                    a, row if pieces is entire else row[a-start:b-start], threshold, self.fs
+                )
+        # 时钟有效时长用各道并集。发放率分母和整窗仍逐道计算。
+        if valid:
+            if not cuts:
+                e.valid_samples += end - start
+            else:
+                left = start
+                for a, b in sorted(chain.from_iterable(valid.values())):
+                    e.valid_samples += max(0, b - max(left, a))
+                    left = max(left, b)
+        for members, exposure in e.unions.items():
+            if not cuts:
+                if not valid.keys().isdisjoint(members):
                     exposure.extend(start, end)
+            else:
+                for a, b in sorted(span for i in members for span in valid.get(i, ())):
+                    exposure.extend(a, b)
         if e.ahead:
             self._settle_ahead()
 
@@ -882,6 +974,12 @@ class SessionStatisticsEngine:
         # 只放弃一个峰，不扣除已分析电压的时长，也不虚增跳过的批数。
         e = self.current
         e.input_peaks += 1
+        cause = e.exclusion(ch, sample)
+        if cause:
+            reason = f"明确放弃（{cause}）"
+            if cause == "共模":
+                e.suppressed_peaks += 1
+        e.discards.append(Discard(sample, ch, reason))
         detail = f"{self.names[ch]} 样点 {sample} {reason}"
         e.skips.append(Skip(0, e.end, e.end, 1, detail))
 
@@ -893,8 +991,10 @@ class SessionStatisticsEngine:
             spans = e.coverage[ch].spans if ch in e.coverage else ()
             if sample >= e.end and not seal:
                 e.ahead.append((snip, template, single))
-            elif spans and spans[-1][0] <= sample < spans[-1][1]:
-                self.record_snippets([snip], [template], single=single)
+            elif any(a <= sample < b for a, b in reversed(spans)):
+                accepted = self.record_snippets([snip], [template], single=single)
+                if not single:
+                    e.settled.extend(accepted)
             elif not single:
                 self._discard_peak(ch, sample, "预读谷底未获有效波形确认")
 
@@ -922,7 +1022,7 @@ class SessionStatisticsEngine:
         template_channels: Sequence[int | None] | None,
         *,
         single: bool = False,
-    ) -> None:
+    ) -> list[SpikeSnippet]:
         """Save source electrodes, template electrodes and waveform sums before reset."""
         e = self.current
         events = e.single_events if single else e.events
@@ -937,8 +1037,13 @@ class SessionStatisticsEngine:
                 # 整个峰一同等待，事件、组数和相邻间隔不能先后入账。
                 e.ahead.append((s, template, single))
                 continue
+            if e.exclusion(ch, int(s.timestamp)):
+                if not single:
+                    self._discard_peak(ch, int(s.timestamp), "")
+                continue
             confirmed.append(s)
-            events.append(Event("local", int(s.timestamp), ch, uid, template))
+            reason = "" if uid else getattr(s, "u0_reason", "") or "算法未说明"
+            events.append(Event("local", int(s.timestamp), ch, uid, template, reason))
             if ch not in e.coverage:
                 e.coverage[ch] = Exposure(e.start or 0, self.fs)
             if not single:
@@ -946,6 +1051,7 @@ class SessionStatisticsEngine:
                 e.local[ch] += 1
                 if not uid:
                     e.unassigned[ch] += 1
+                    e.u0[ch, reason] += 1
                 if ch not in e.channel_times:
                     e.channel_times[ch] = PeakCounts(e.coverage[ch])
             if uid > 0:
@@ -965,6 +1071,7 @@ class SessionStatisticsEngine:
             if uid > 0:
                 for counts in groups[e.group_key(ch, uid, joint)].times.values():
                     counts.add(ts)
+        return confirmed
 
     def _defer(self, rows: list[PendingEvent]) -> None:
         # 长时间只有 5002 时，按块记最早时钟与样点，电压尚未赶上就不读回。
@@ -1041,8 +1148,10 @@ class SessionStatisticsEngine:
                 status = "已停止计算"
             elif ch not in e.observed:
                 status = "未观察"
-            elif ch in e.masked or not samples:
+            elif ch in e.masked:
                 status = "已屏蔽"
+            elif not samples:
+                status = "预热" if e.warmup_remaining and ch not in e.rail_counts else "已屏蔽"
             else:
                 status = "观察中" if e.local[ch] else "无事件"
             result.append(
@@ -1084,9 +1193,9 @@ class SessionStatisticsEngine:
         coverage = {(ch,): (v.samples, v.valid) for ch, v in e.coverage.items()}
         coverage.update({ids: (v.samples, v.valid) for ids, v in e.unions.items()})
         # 封存会立即生成全部单元行，实时读数只需固定当前窗口，耗时的分级在锁外读行时算。
-        traces = e.traces
+        traces = {ch: t for ch, t in e.traces.items() if t.chunks}
         if not sealed and (e.main.facts or e.single.facts):
-            traces = {ch: trace.capture() for ch, trace in e.traces.items()}
+            traces = {ch: trace.capture() for ch, trace in traces.items()}
         measurements = _Measurements(traces, self.fs)
         thresholds = {ch: trace.history[-1][1] for ch, trace in e.traces.items()}
         bad = {ch for ch, kind in self.classes.items() if kind in ("short", "open")}
@@ -1129,6 +1238,15 @@ class SessionStatisticsEngine:
             self.fs,
             self.active_group_count(),
             e.layout,
+            e.settings,
+            tuple((ch, reason, n) for (ch, reason), n in e.u0.items()),
+            tuple(
+                Interval(kind, ch, a, b, excluded)
+                for (kind, ch, excluded), spans in e.windows.items() for a, b in spans
+            ),
+            tuple(e.discards), e.warmup_remaining, e.suppressed_count,
+            e.suppressed_samples, e.suppressed_peaks,
+            tuple(e.voltage_inputs), e.valid_samples,
         )
 
     def new_epoch(
@@ -1186,4 +1304,5 @@ class SessionStatisticsEngine:
                 extra=(*(batch for _, batch in self._deferred), tuple(self._waiting))
             ),
             tuple(ch for ch, n in self._unmatched.items() if n),
+            self.source,
         )

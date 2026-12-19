@@ -10,6 +10,7 @@ import numpy as np
 
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
+from .decision import Decision, unassigned
 from .online_sorter import (
     _select_gmm_labels,
     _StreamingBlockDetector,
@@ -263,7 +264,7 @@ class _ChannelTemplateMatcher:
         if not snippets:
             return []
         if not self.is_ready:
-            return list(snippets)
+            return [unassigned(s, "未校准") for s in snippets]
 
         assert self._basis_mean is not None
         assert self._basis_T is not None
@@ -300,11 +301,12 @@ class _ChannelTemplateMatcher:
         for idx, snip in enumerate(snippets):
             uid = int(self._unit_ids[nearest_idx[idx]]) if accepted[idx] else 0
             matched.append(
-                SpikeSnippet(
+                Decision(
                     timestamp=snip.timestamp,
                     channel_index=snip.channel_index,
                     waveform_uv=snip.waveform_uv,
                     unit_id=uid,
+                    u0_reason="" if uid else "模板不匹配",
                     feature_coords=projected[idx].astype(np.float32, copy=True),
                 )
             )
@@ -548,7 +550,7 @@ class HybridTemplateMatchSorter(BaseSpikeSorter):
             if matcher is not None and matcher.is_ready:
                 results.extend(matcher.match_batch(snips))
             else:
-                results.extend(snips)
+                results.extend(unassigned(s, "未校准") for s in snips)
 
         results.sort(key=lambda s: (s.timestamp, s.channel_index))
         return results

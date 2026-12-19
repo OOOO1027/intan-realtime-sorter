@@ -13,6 +13,7 @@ from sklearn.mixture import GaussianMixture
 
 from ..core.types import ProbeGeometry, SpikeSnippet, UnitTemplate, WaveformBlock
 from .base import BaseSpikeSorter
+from .decision import Decision, unassigned
 from .registry import register_sorter
 
 _MAD_NORM_FACTOR = np.float32(0.67448975)
@@ -494,7 +495,8 @@ class _StreamingBlockDetector:
         self._next_cross_ts = combined_ts_start + next_cross
         self._channel_indices = block.channel_indices.copy()
 
-        snippets = self._filter_coincident_artifacts(snippets, num_channels)
+        if not getattr(block, "raw_checked", False):
+            snippets = self._filter_coincident_artifacts(snippets, num_channels)
         return snippets, combined, combined_ts_start
 
 
@@ -723,16 +725,7 @@ class ChannelOnlineSorter:
         if not snippets:
             return []
         if not self.is_calibrated:
-            return [
-                SpikeSnippet(
-                    timestamp=s.timestamp,
-                    channel_index=s.channel_index,
-                    waveform_uv=s.waveform_uv,
-                    unit_id=0,
-                    feature_coords=s.feature_coords,
-                )
-                for s in snippets
-            ]
+            return [unassigned(s, "未校准") for s in snippets]
 
         assert self._pca_mean is not None
         assert self._pca_components_T is not None
@@ -756,11 +749,12 @@ class ChannelOnlineSorter:
         for idx, snippet in enumerate(snippets):
             uid = int(self._unit_ids[nearest_idx[idx]]) if accepted[idx] else 0
             assigned.append(
-                SpikeSnippet(
+                Decision(
                     timestamp=snippet.timestamp,
                     channel_index=snippet.channel_index,
                     waveform_uv=snippet.waveform_uv,
                     unit_id=uid,
+                    u0_reason="" if uid else "模板不匹配",
                     feature_coords=projected[idx].astype(np.float32, copy=True),
                 )
             )
@@ -955,7 +949,7 @@ class PCAGMMOnlineSorter(BaseSpikeSorter):
             if ch_sorter is not None and ch_sorter.is_calibrated:
                 results.extend(ch_sorter.predict_batch(snips))
             else:
-                results.extend(snips)
+                results.extend(unassigned(s, "未校准") for s in snips)
         results.sort(key=lambda s: (s.timestamp, s.channel_index))
         return results
 
@@ -1045,7 +1039,7 @@ class ThresholdOnlySorter(BaseSpikeSorter):
 
     def process_block(self, block: WaveformBlock) -> list[SpikeSnippet]:
         snippets, _, _ = self._detector.process_block(block, thresholds_uv=self._thresholds_uv)
-        return snippets
+        return [unassigned(s, "仅检峰") for s in snippets]
 
     def get_templates(self, channel_index: int | None = None) -> list[UnitTemplate]:
         return []

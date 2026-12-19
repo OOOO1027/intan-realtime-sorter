@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import csv
 import json
+import subprocess
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 
+from .. import __version__
+from ..sorting.validity import Interval
 from .channel_map import MAP_COLUMNS
 from .statistics import (
     ChannelSummary,
+    Discard,
     EpochSnapshot,
     Event,
     PendingEvent,
@@ -17,6 +22,25 @@ from .statistics import (
     Skip,
     UnitSummary,
 )
+
+
+def _commit() -> str | None:
+    try:
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).with_name("commit.txt").read_text("ascii").strip()
+        root = Path(__file__).resolve().parents[3]
+        if (root / ".git").exists():
+            return subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=2,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+# 程序启动时取一次，导出旧分段时不再读工作树。
+_COMMIT = _commit()
 
 
 def _channel_lists(report: SessionSnapshot, epoch: EpochSnapshot) -> tuple[list[str], list[str]]:
@@ -55,6 +79,8 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
     ids = ["session_id", "epoch_id", "clock_id", "replay_pass"]
     columns = {
         "events": Event._fields,
+        "intervals": Interval._fields,
+        "discards": Discard._fields,
         "channels": (
             "native_name", *ChannelSummary._fields, "exposure_intervals", *MAP_COLUMNS,
             "map_sha256", "joint_channels",
@@ -83,10 +109,13 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
             if "single_events" in writers:
                 writers["single_events"].writerows((*prefix, *row) for row in e.single_events)
                 writers["single_units"].writerows((*prefix, *row) for row in e.single_units)
+            writers["intervals"].writerows((*prefix, *row) for row in e.intervals)
+            writers["discards"].writerows((*prefix, *row) for row in e.discards)
             writers["events"].writerows((*prefix, *row) for row in e.events)
             writers["units"].writerows((*prefix, *row) for row in e.units)
             writers["skips"].writerows((*prefix, *row) for row in e.skips)
-            spans = sorted([*e.spans, *((s.start_sample, s.end_sample) for s in e.skips)])
+            spans = sorted([*e.spans, *((s.start_sample, s.end_sample) for s in e.skips
+                                        if s.start_sample < s.end_sample)])
             writers["gaps"].writerows(
                 (*prefix, a[1], b[0]) for a, b in zip(spans, spans[1:]) if a[1] < b[0]
             )
@@ -110,10 +139,23 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
                     )
                 )
             wave, events = _channel_lists(report, e)
+            common = [w for w in e.intervals if w.reason == "共模"]
             summaries.append(
                 dict(
                     zip(ids, prefix),
                     algorithm=e.algorithm,
+                    settings=json.loads(e.settings),
+                    observed_channels=wave,
+                    voltage_inputs=[
+                        {"sample": t, "channels": list(ids), "wide_channels": list(wide)}
+                        for t, ids, wide in e.voltage_inputs
+                    ],
+                    common_mode_count=len(common),
+                    common_mode_seconds=sum(w.end_sample-w.start_sample for w in common)/report.fs,
+                    suppressed_count=e.suppressed_count,
+                    suppressed_seconds=e.suppressed_samples / report.fs,
+                    suppressed_peaks=e.suppressed_peaks,
+                    u0_counts=list(e.u0_counts),
                     reason=e.reason,
                     sealed=e.sealed,
                     repeated=e.replay_pass > 1,
@@ -158,6 +200,11 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
             "local_candidates",
             "unassigned",
             "rhx_events",
+            "common_mode_count",
+            "common_mode_seconds",
+            "suppressed_count",
+            "suppressed_seconds",
+            "suppressed_peaks",
             "software_groups",
             "all_candidates",
             "good_candidates",
@@ -170,6 +217,8 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
         seconds = totals[f"{scope}_channel_seconds"]
         totals[f"{scope}_rate_hz"] = totals[f"{scope}_candidates"] / seconds if seconds else None
     manifest = dict(
+        software={"version": __version__, "commit": _COMMIT},
+        source=json.loads(report.source),
         rate_definition="按样点。全部候选含未屏蔽坏道，好道限阻抗正常且无持续波形异常。临时饱和只扣对应区间。各除以相应通道秒。",
         rhx_definition="独立事件按段内事件输出时长。事件丢失、输出变动或未确认覆盖时留空。",
         quality_definition=(

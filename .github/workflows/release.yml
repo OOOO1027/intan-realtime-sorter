@@ -32,6 +32,8 @@ jobs:
             --hidden-import sklearn.utils._typedefs `
             --hidden-import sklearn.neighbors._partition_nodes `
             scripts/pyinstaller_entry.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse HEAD | Set-Content dist/IntanRealtimeSorter/commit.txt -Encoding ascii
 
       - name: Smoke test Windows executable
         timeout-minutes: 2

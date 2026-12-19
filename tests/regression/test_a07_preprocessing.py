@@ -13,23 +13,27 @@ from intan_realtime_sorter.ui.state import UIStateStore
 from intan_realtime_sorter.ui.worker import AcquisitionWorker
 
 
-@pytest.mark.parametrize("index,want", [(32, ((0, 29952), (30000, 30080))), (80, ((0, 30000),))])
+@pytest.mark.parametrize("index,want", [(32, ((0, 29684),)), (80, ((0, 29732),))])
 def test_mask_follows_each_piece(index: int, want: tuple) -> None:
     """48 and 80 samples straddle the first notch refresh at sample 30000."""
-    worker = AcquisitionWorker(UIStateStore(1), "threshold_only")
+    worker = AcquisitionWorker(UIStateStore(1), "threshold_only", global_threshold_uv=-50)
     x, y = _block(0, 29952), _block(29952, 128)
     rng = np.random.default_rng(604)
     for b in [x, y]:
         b.samples_uv[:] = rng.normal(0, 6, b.samples_uv.shape)
-    y.samples_uv[0, index : index + 2] = -6300
+    y.samples_uv[0, index : index + 2] = -6390
     worker._ingest([(0, x), (0, y)], [], _ManualSource(), False)
     epoch = worker.state.statistics_copy().epochs[0]
     assert dict(epoch.coverage)[0] == want
     assert not epoch.events
     ch = epoch.channels[0]
     assert ch.saturated_samples == 2
-    assert ch.effective_samples == (30032 if index == 32 else 30000)
-    assert ch.valid_windows == 500
+    assert ch.effective_samples == 29952 + index - 300
+    assert ch.valid_windows == ch.effective_samples // 60
+    assert any(
+        w.reason == "饱和" and (w.start_sample, w.end_sample) == (29952, 30080)
+        for w in epoch.intervals
+    )
 
 
 def test_impedance_strict_boundaries() -> None:
@@ -94,7 +98,7 @@ def test_reference_membership_logged_and_masked_rows_never_contribute() -> None:
         for start in (0, 128, 256):
             x = np.repeat(np.array([3, 8, 15, 30, 900], np.float32)[:, None], 128, axis=1)
             if start == 128:
-                x[3, :2] = 6100
+                x[3, :2] = 6390
             b = WaveformBlock(start, 30000, np.arange(5, dtype=np.int32), x)
             worker._ingest([(0, b)], [], src, False)
         z = worker.state.get_channel_trace_snapshot(0).samples_uv

@@ -40,7 +40,9 @@ def test_default_end_in_window(qapp, tmp_path: Path) -> None:
     source = RHDReplaySource(_recording(tmp_path), speed=0, bandpass=False)
     win = MainWindow(source_factory=lambda _: source)
     try:
-        assert win.connect_source() and win.start_acquisition()
+        assert win.connect_source()
+        win.worker.set_global_threshold(-50)
+        assert win.start_acquisition()
         assert _wait_until(lambda: not win.worker.is_running, timeout=2)
         win._on_ui_tick()
         assert "已结束" in win.connection_label.text()
@@ -59,7 +61,7 @@ def test_repeat_is_separate_and_not_new_data(tmp_path: Path) -> None:
     from intan_realtime_sorter.core.export import export_session_bundle
 
     source = RHDReplaySource(_recording(tmp_path), speed=1, loop=True, bandpass=False)
-    worker = AcquisitionWorker(UIStateStore(1))
+    worker = AcquisitionWorker(UIStateStore(1), global_threshold_uv=-50)
     try:
         worker.connect(source)
         worker.start_acquisition()
@@ -109,7 +111,9 @@ def test_loop_checkbox_changes_source_without_reconnect(qapp, tmp_path: Path) ->
         (checkbox,) = [c for c in win.findChildren(QCheckBox) if "循环" in c.text()]
         assert not checkbox.isChecked()
         checkbox.setChecked(True)
-        assert win.connect_source() and win.start_acquisition()
+        assert win.connect_source()
+        win.worker.set_global_threshold(-50)
+        assert win.start_acquisition()
         assert _wait_until(lambda: win.worker.rx_stats()["replay_pass"] >= 2, timeout=2)
         win._on_ui_tick()
         assert "圈" in win.connection_label.text()

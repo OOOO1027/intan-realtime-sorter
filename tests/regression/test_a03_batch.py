@@ -134,7 +134,7 @@ def test_failed_batch_reports_skip_and_excludes_exposure() -> None:
 def test_calibration_fits_a_copy_and_switches_after_trigger() -> None:
     """The calibration input is processed once by the previous detector."""
     state = UIStateStore(1)
-    worker = AcquisitionWorker(state, "threshold_only")
+    worker = AcquisitionWorker(state, "threshold_only", global_threshold_uv=-50)
     source = _ManualSource()
     worker.connect(source)
     original = worker._sorter
@@ -212,8 +212,15 @@ def test_new_segment_can_use_real_pretrigger_samples(action: str) -> None:
         assert hasattr(worker.state, "statistics_copy"), "no segments for the boundary peaks"
         a, b = worker.state.statistics_copy().epochs
         assert [r.timestamp_sample for r in a.events] == [50]
-        assert [r.timestamp_sample for r in b.events] == [133]
-        assert b.start_sample == 128 and b.effective_samples == 128
+        assert b.start_sample == 128
+        if action == "auto":
+            assert not b.events and b.effective_samples == 0
+            assert [(r.timestamp_sample, r.reason) for r in b.discards] == [
+                (133, "明确放弃（预热）")
+            ]
+        else:
+            assert [r.timestamp_sample for r in b.events] == [133]
+            assert b.effective_samples == 128
     finally:
         worker.disconnect()
 
@@ -244,7 +251,7 @@ def test_failed_batch_export_includes_channel_and_batch_count(tmp_path: Path) ->
 
 def test_reset_does_not_drain_unread_source_data() -> None:
     """Clearing the screen is not a second consumer of pending packets."""
-    worker = AcquisitionWorker(UIStateStore(1))
+    worker = AcquisitionWorker(UIStateStore(1), global_threshold_uv=-50)
     source = _ManualSource()
     worker.connect(source)
     try:
@@ -318,8 +325,15 @@ def test_switch_matches_continuous_troughs_across_cut(action: str) -> None:
         first, second = worker.state.statistics_copy().epochs
         assert first.end_sample == second.start_sample == 128
         assert [r.timestamp_sample for r in first.events] == [50, 105]
-        assert [r.timestamp_sample for r in second.events] == [178]
-        assert first.effective_samples + second.effective_samples == 256
+        if action == "auto":
+            assert not second.events and second.effective_samples == 0
+            assert first.effective_samples == 128
+            assert [(r.timestamp_sample, r.reason) for r in second.discards] == [
+                (178, "明确放弃（预热）")
+            ]
+        else:
+            assert [r.timestamp_sample for r in second.events] == [178]
+            assert first.effective_samples + second.effective_samples == 256
     finally:
         release.set()
         worker.disconnect()

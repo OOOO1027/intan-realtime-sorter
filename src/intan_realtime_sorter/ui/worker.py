@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -26,6 +27,7 @@ from ..sorting.online_sorter import (
     set_lookahead,
 )
 from ..sorting.preprocessing import OnlinePreprocessor
+from ..sorting.validity import RawGuard
 from .control import ControlQueue
 from .state import UIStateStore
 
@@ -58,6 +60,7 @@ class AcquisitionWorker:
         # 校准与界面调参统一先取控制锁，再取分选锁。后台拟合只操作副本，不取这两把锁。
         self._sorter_lock = threading.RLock()
         # 读取不占控制锁；从首次派发到整批提交与所有控制操作互斥。
+        self._settings_pending = True
         self._clock_id = 0
         self._replay_pass = 1
         self._last_end: int | None = None
@@ -95,6 +98,7 @@ class AcquisitionWorker:
         self._overrides: dict[int, float] = {}
         self._all_waveforms = False
         self._pre = OnlinePreprocessor(state.sample_rate_hz, {})
+        self._guard = RawGuard(state.sample_rate_hz)
         self._reject_coincident_artifacts = False
 
         self._sorter: BaseSpikeSorter = self._make_sorter(sorter_name, self._max_clusters)
@@ -128,6 +132,7 @@ class AcquisitionWorker:
         return (self._sorter, self._single) if self._single else (self._sorter,)
 
     def _new_epoch(self, reason: str, algorithm: str | None = None, **options) -> None:
+        self._settings_pending = True
         self._state.new_epoch(
             reason, algorithm, crossings=discard_incomplete_crossings(self._sorter), **options
         )
@@ -139,6 +144,7 @@ class AcquisitionWorker:
 
     def _restart_preprocessing(self) -> None:
         self._latest_noise.clear()
+        self._guard = RawGuard(self._state.sample_rate_hz)
         self._pre = OnlinePreprocessor(
             self._state.sample_rate_hz,
             self._pre.classes,
@@ -212,7 +218,9 @@ class AcquisitionWorker:
     def set_artifact_rejection(self, enabled: bool) -> None:
         """开/关跨通道同步伪迹抑制。"""
         flag = bool(enabled)
-        with self._control_lock:
+        with self._control_lock, self._sorter_lock:
+            if flag != self._reject_coincident_artifacts and not self.thresholds_deferred:
+                self._new_epoch("artifact_rejection")
             self._reject_coincident_artifacts = flag
             for model in self._models():
                 self._apply_artifact_rejection_locked(model)
@@ -343,6 +351,7 @@ class AcquisitionWorker:
         source = self._source
         self._pending_source = None
         self._metadata = meta
+        self._settings_pending = True
         self._clock_id = 0
         self._replay_pass = 1
         self._last_end = self._prior_end = None
@@ -354,6 +363,8 @@ class AcquisitionWorker:
         impedances = read() if read else {}
         layout = self._channel_map.bind(meta)
         self._geometry = layout.geometry()
+        info = getattr(source, "get_source_info", None)
+        self._source_info = info() if info else {"kind": "unknown", "source": meta.source_name}
         self._state.set_metadata(meta, layout)
         self._pre.classes = self._state.set_signal_metadata(impedances, self._all_waveforms)
         self._restart_preprocessing()
@@ -680,6 +691,10 @@ class AcquisitionWorker:
             return float(source.playback_seconds())
         return -1.0
 
+    def detection_band(self) -> dict:
+        """Return the connection-time band without a command from the UI."""
+        return dict(getattr(self, "_source_info", {}).get("detection", {}))
+
     def read_only_outputs(self) -> set[int] | None:
         """Return enabled HIGH channels from the last RHX readback, without doing I/O."""
         with self._control_lock:
@@ -759,6 +774,7 @@ class AcquisitionWorker:
         if not deferred and self.controls is not None and self._auto_threshold_enabled:
             requested, estimated = self._auto_request(self._auto_threshold_multiplier)
         with self._write_thresholds(requested) as missing:
+            self._settings_pending = True
             self._state.clear_data(discard_incomplete_crossings(self._sorter))
             self._cancel_calibration()
             self._finish_fits(cancel=True)
@@ -916,6 +932,7 @@ class AcquisitionWorker:
 
     def _sync_after_threshold_edit(self, estimated: dict[int, float], missing: set[int]) -> None:
         self._auto_threshold_values.clear()
+        self._pre.reset_estimates()
         self._needs_initial_estimate = not estimated
         self._needs_calibration_estimate = False
         levels = self._local_thresholds(self._observed_channels())
@@ -1044,17 +1061,29 @@ class AcquisitionWorker:
                     events = []
                 # 预读一批真实波形。首尾不连续或已经到文件边界时绝不借用。
                 lookahead = None
+                future = []
                 read_error = None
                 if blocks and not getattr(source, "at_pass_end", False):
                     deadline = time.monotonic() + 0.02
                     while not self._stop_event.is_set():
                         try:
-                            upcoming = read(max_blocks=32)
+                            upcoming.extend(read(max_blocks=32 - len(upcoming)))
                         except Exception as exc:
                             # 先交完已取到的批次，再报下一次读取失败。
                             read_error = exc
                             break
-                        if upcoming or time.monotonic() >= deadline:
+                        if upcoming:
+                            future = (
+                                [b for clock, b in upcoming if clock == blocks[-1][0]]
+                                if clocked else upcoming
+                            )
+                            if (
+                                len(upcoming) >= 32 or len(future) != len(upcoming)
+                                or getattr(source, "at_pass_end", False)
+                                or sum(b.samples_uv.shape[1] for b in future) >= self._guard.radius
+                            ):
+                                break
+                        if time.monotonic() >= deadline:
                             break
                         self._stop_event.wait(0.001)
                     if upcoming:
@@ -1067,7 +1096,7 @@ class AcquisitionWorker:
                     if blocks and connection is None:
                         self._state.set_connection_state(connected=True, running=True)
                     if blocks or events:
-                        self._ingest(blocks, events, source, stopping, lookahead)
+                        self._ingest(blocks, events, source, stopping, lookahead, future)
                     if not blocks and (events or connection == "部分数据流中断"):
                         self._state.update_metrics(None, source.get_dropped_count())
                     if read_error is not None:
@@ -1128,6 +1157,7 @@ class AcquisitionWorker:
         source: BaseDataSource,
         stopping: bool,
         lookahead: WaveformBlock | None = None,
+        future: Sequence[WaveformBlock] = (),
     ) -> None:
         from itertools import groupby
 
@@ -1157,10 +1187,53 @@ class AcquisitionWorker:
                 self._state.set_calibration_status(False, 0, "时钟已重置")
             batch = [b for _, b in group]
             preview = lookahead if clock == blocks[-1][0] else None
-            self._process_batch(batch, events, stats, source, stopping, preview)
+            self._process_batch(
+                batch, events, stats, source, stopping, preview,
+                (future or [preview]) if preview else ()
+            )
             events = []
             last = batch[-1]
             self._last_end = last.timestamp_start + last.samples_uv.shape[1]
+
+    def _record_settings(self) -> None:
+        sorter = self._sorter
+        parameters = dict(getattr(sorter, "learning_parameters", {}))
+        for name in (
+            "max_units", "max_units_per_channel", "max_units_per_group", "pre_samples",
+            "post_samples", "refractory_ms", "peak_search_window", "min_abs_threshold_uv",
+            "max_group_size", "spatial_radius_um", "min_calib_spikes", "min_cosine_similarity",
+            "rejection_sigma", "min_rejection_distance", "cluster_method", "use_spikeinterface",
+            "max_abs_artifact_uv",
+        ):
+            if hasattr(sorter, "_" + name):
+                parameters[name] = getattr(sorter, "_" + name)
+        if hasattr(sorter, "cluster_method"):
+            parameters["cluster_method"] = sorter.cluster_method
+        threshold = (
+            {"mode": "automatic", "multiplier": self._auto_threshold_multiplier,
+             "window_samples": self._pre.window}
+            if self._auto_threshold_enabled else
+            {"mode": "manual", "manual_uv": self._global_threshold_uv}
+        )
+        settings = {
+            "sorter": sorter.name, "parameters": parameters,
+            "threshold": {**threshold, "overrides_uv": self._overrides},
+            "filter": {
+                "harmonic_notch": self._pre.harmonic_notch, "notch_width_hz": 4,
+                "reference": "good_channel_median" if self._pre.car else "none",
+                "mask_bad_channels": self._pre.mask_bad_channels,
+                "suppress_synchronous": self._reject_coincident_artifacts,
+                "rail_uv": getattr(self, "_source_info", {}).get("rail_uv", 6390.0),
+                "saturated_fraction": 0.001, "rail_padding_ms": 10,
+                "jump_uv_per_sample": 100, "bin_ms": 0.5,
+                "minimum_channels": 8, "minimum_fraction": 0.5,
+                "settling_fraction": 0.01,
+            },
+        }
+        self._state.record_settings(
+            json.dumps(getattr(self, "_source_info", {})), json.dumps(settings)
+        )
+        self._settings_pending = False
 
     def _process_batch(
         self,
@@ -1170,8 +1243,11 @@ class AcquisitionWorker:
         source: BaseDataSource,
         stopping: bool,
         lookahead: WaveformBlock | None = None,
+        future: Sequence[WaveformBlock] = (),
     ) -> None:
         started = time.perf_counter()
+        if self._settings_pending:
+            self._record_settings()
         snippets = []
         templates = None
         # 文件已读出的批次属于本圈。停止后只结清这些数据，不再读下一圈。
@@ -1180,9 +1256,26 @@ class AcquisitionWorker:
         parts, single = [], []
         if not stopping:
             try:
-                for raw in blocks:
+                self._pre.automatic = self._auto_threshold_enabled
+                self._pre.manual = set(self._overrides)
+                bad = {c for c, kind in self._pre.classes.items() if kind in ("open", "short")}
+                for n, raw in enumerate(blocks):
+                    windows = self._guard.inspect(
+                        raw, [*blocks[n+1:], *future], bad | self._pre.abnormal_channels,
+                        self._reject_coincident_artifacts,
+                    )
+                    self._pre.raw_jumps = tuple(w for w in windows if w.reason == "共模")
                     pieces = self._pre.process(raw)
                     for i, piece in enumerate(pieces):
+                        if windows:
+                            a = piece.block.timestamp_start
+                            b = a + piece.block.samples_uv.shape[1]
+                            clipped = tuple(
+                                w._replace(start_sample=max(a, w.start_sample),
+                                           end_sample=min(b, w.end_sample))
+                                for w in windows if w.start_sample < b and w.end_sample > a
+                            )
+                            piece = replace(piece, intervals=(*piece.intervals, *clipped))
                         if raw is blocks[-1] and i == len(pieces) - 1 and lookahead is not None:
                             preview = self._pre.preview(lookahead)
                             for model in self._models():
@@ -1208,8 +1301,6 @@ class AcquisitionWorker:
         )
         latency_ms = (time.perf_counter() - started) * 1000.0
         self._state.update_metrics(latency_ms, source.get_dropped_count())
-        suppressed = int(getattr(self._sorter, "suppressed_artifact_count", 0))
-        self._state.set_suppressed_artifact_count(suppressed)
         if skip:
             if not stopping:
                 # 本批电压不入账，已用于检峰的自动阈值仍从下一有效块沿用。

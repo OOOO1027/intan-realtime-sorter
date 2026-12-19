@@ -357,6 +357,7 @@ def test_menu_processes_open_channel_and_odd_harmonics(window: MainWindow) -> No
     """Measure real masked duration and odd harmonic amplitudes, with and without filters."""
     w = window
     w.worker._pre.classes = w.state.set_signal_metadata({0: (200000, -35), 1: (2e6, -75)}, False)
+    w.worker.set_global_threshold(-50)
     mask, notch = w.prep_btn.menu().actions()[:2]
     fs = 30000
     times = np.arange(fs) / fs
@@ -364,7 +365,7 @@ def test_menu_processes_open_channel_and_odd_harmonics(window: MainWindow) -> No
     signal = (lines + np.random.default_rng(2).normal(0, 3, fs)).astype(np.float32)
 
     def feed(start: int) -> tuple:
-        for offset in (0, fs):
+        for offset in (0, fs, 2 * fs):
             block = _block([0, 1], start + offset)
             block.samples_uv[:] = signal
             w.worker._ingest([(0, block)], [], w.worker._source, False)
@@ -377,7 +378,7 @@ def test_menu_processes_open_channel_and_odd_harmonics(window: MainWindow) -> No
     masked, clean = feed(0)
     mask.trigger()
     notch.trigger()
-    valid, raw = feed(2 * fs)
-    assert masked == 0 and valid == 2 * fs
+    valid, raw = feed(3 * fs)
+    assert masked == 0 and valid == 3 * fs
     np.testing.assert_allclose(raw, [20, 15], atol=0.15)
     assert np.all(clean < raw * 0.1)

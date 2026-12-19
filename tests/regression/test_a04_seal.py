@@ -66,7 +66,7 @@ def test_spatial_export_preserves_origin_and_template(tmp_path: Path) -> None:
     from test_a03_batch import _ManualSource
 
     state = UIStateStore(4)
-    worker = AcquisitionWorker(state, "spatial_pca_gmm", max_clusters=1)
+    worker = AcquisitionWorker(state, "spatial_pca_gmm", max_clusters=1, global_threshold_uv=-50)
     blocks = []
     wave = np.exp(-0.5 * ((np.arange(60) - 20) / 3) ** 2)
     rng = np.random.default_rng(349)

@@ -19,7 +19,7 @@ def test_saturated_channel_cannot_fill_top16(qapp: object, sealed: bool) -> None
     try:
         assert win.connect_source()
         x = np.empty((2, 30000), np.float32)
-        x[0, ::2], x[0, 1::2] = -6300, 6300
+        x[0, ::2], x[0, 1::2] = -6390, 6390
         x[1] = np.random.default_rng(13).normal(0, 5, 30000)
         block = WaveformBlock(0, 30000, np.arange(2, dtype=np.int32), x)
         pre = OnlinePreprocessor(30000, {0: "normal", 1: "normal"})

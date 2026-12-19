@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from scipy import signal
 
@@ -12,6 +14,7 @@ from intan_realtime_sorter.core.types import (
     SpikeEvent,
     WaveformBlock,
 )
+from intan_realtime_sorter.sorting.validity import settling_samples
 
 from .replay_source import _ClockedSource
 
@@ -29,6 +32,11 @@ def _build_synthetic_templates(rng: np.random.Generator) -> tuple[np.ndarray, np
     )
     jitter = rng.normal(0.0, 2.0, size=60).astype(np.float32)
     return (unit1 + jitter).astype(np.float32), (unit2 + jitter).astype(np.float32)
+
+
+@dataclass(slots=True)
+class _DemoBlock(WaveformBlock):
+    filter_reset_samples: int
 
 
 class SyntheticDemoSource(_ClockedSource):
@@ -54,6 +62,7 @@ class SyntheticDemoSource(_ClockedSource):
         if not 1 <= num_channels <= 1024 or block_size < 60:
             raise ValueError("Invalid channel count or block size")
         self.scenario = scenario
+        self.seed = seed
         self._fs = sample_rate_hz
         self._size = block_size
         self._n = num_channels
@@ -96,6 +105,7 @@ class SyntheticDemoSource(_ClockedSource):
         rng = self._rng
         ids = self._active
         n = self._size
+        reset = settling_samples(self._sos) if self._zi is None else 0
         x = self._filter(rng.normal(size=(len(ids), n)) * self._sigma[ids, None] * 2.32)
         t = np.arange(self._pos, self._pos + n)
         if self.scenario != "pure_noise":
@@ -114,7 +124,7 @@ class SyntheticDemoSource(_ClockedSource):
             bad = self._bad[ids]
             x[bad == 1] *= 7
             x[bad == 2] *= 0.02
-            x[bad == 3] = 6300.0
+            x[bad == 3] = 6390.0
             if self.scenario == "harmonic_50hz":
                 x += 12 * np.sin(2 * np.pi * np.arange(350, 951, 100)[:, None] * t / self._fs).sum(
                     axis=0
@@ -122,7 +132,16 @@ class SyntheticDemoSource(_ClockedSource):
             if self.scenario == "stim_artifact_and_bad_ch":
                 x[:, (t % round(self._fs * 0.1)) < 4] -= 120.0
         self._pos += n
-        return WaveformBlock(self._pos - n, self._fs, ids.copy(), x)
+        return _DemoBlock(self._pos - n, self._fs, ids.copy(), x, reset)
+
+    def get_source_info(self) -> dict:
+        """Identify the generated stream and its causal noise filter."""
+        return dict(
+            super().get_source_info(), kind="simulation", scenario=self.scenario, seed=self.seed,
+            detection={"provider": "generator", "band_hz": [300, 3000],
+                       "filter": "Butterworth noise", "order": 3, "sos_sections": len(self._sos),
+                       "settling_samples": settling_samples(self._sos)},
+        )
 
     def rx_stats(self) -> dict:
         """Expose independent full-array source coverage, including silent channels."""

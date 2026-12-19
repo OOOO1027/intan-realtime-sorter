@@ -132,7 +132,7 @@ def test_every_positive_group_has_one_destination(tmp_path: Path) -> None:
 def test_joint_results_keep_independent_detections(name: str, tmp_path: Path) -> None:
     """Two simultaneous independent injections cannot silently disappear."""
     st = UIStateStore(4)
-    worker = AcquisitionWorker(st, name)
+    worker = AcquisitionWorker(st, name, global_threshold_uv=-50)
     x = np.zeros((4, 128), np.float32)
     x[0, 50], x[3, 51] = -90, -130
     worker._ingest(

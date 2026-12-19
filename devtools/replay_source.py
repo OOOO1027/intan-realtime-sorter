@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import threading
 import time
@@ -149,7 +150,7 @@ class _ClockedSource(BaseDataSource):
         return blocks
 
 
-def _header(path: Path) -> tuple[float, list[str], dict, int, np.dtype]:
+def _header(path: Path) -> tuple[float, list[str], dict, int, np.dtype, dict]:
     with path.open("rb") as f:
 
         def read(fmt: str) -> tuple:
@@ -166,7 +167,16 @@ def _header(path: Path) -> tuple[float, list[str], dict, int, np.dtype]:
         magic, major, minor, fs = read("Ihhf")
         if magic != 0xC6912702 or major < 1 or not np.isfinite(fs) or fs <= 0:
             raise ValueError("Invalid RHD header")
-        read("h6fh2f")
+        dsp, cutoff, low, high, want_dsp, want_low, want_high, notch, _, _ = read("h6fh2f")
+        settings = {
+            "file_version": f"{major}.{minor}", "dsp_enabled": bool(dsp),
+            "dsp_cutoff_hz": cutoff, "lower_hz": low, "upper_hz": high,
+            "desired_dsp_cutoff_hz": want_dsp, "desired_lower_hz": want_low,
+            "desired_upper_hz": want_high, "notch_hz": {0: 0, 1: 50, 2: 60}.get(notch),
+        }
+        for key, value in settings.items():
+            if isinstance(value, float) and not np.isfinite(value):
+                settings[key] = None
         for _ in range(3):
             string()
         temp = read("h")[0] if (major, minor) >= (1, 1) else 0
@@ -202,7 +212,15 @@ def _header(path: Path) -> tuple[float, list[str], dict, int, np.dtype]:
                 ("extra", "<u2", (extra,)),
             ]
         )
-        return fs, names, impedances, f.tell(), dtype
+        return fs, names, impedances, f.tell(), dtype, settings
+
+
+def _identify(path: Path) -> dict:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return {"name": path.name, "bytes": path.stat().st_size, "sha256": digest.hexdigest()}
 
 
 def _map_samples(path: Path, dtype: str) -> np.ndarray:
@@ -215,7 +233,9 @@ def _map_samples(path: Path, dtype: str) -> np.ndarray:
 class _ReplayBlock(WaveformBlock):
     """Retain ADC clipping positions that disappear in the replay bandpass."""
 
-    raw_rails: np.ndarray | None
+    raw_samples_uv: np.ndarray
+    filter_reset_samples: int = 0
+    rail_uv: float = 32767 * 0.195
 
 
 class RHDReplaySource(_ClockedSource):
@@ -241,7 +261,8 @@ class RHDReplaySource(_ClockedSource):
         header = self.path / "info.rhd" if self.path.is_dir() else self.path
         if not header.stat().st_size:
             raise ValueError("空 RHD 文件，缺少文件头")
-        self._fs, names, self._impedances, offset, dtype = _header(header)
+        self._fs, names, self._impedances, offset, dtype, self._settings = _header(header)
+        inputs = [header]
         self._size = dtype["ts"].shape[0]
         c = len(names)
         folder = header.parent
@@ -260,19 +281,24 @@ class RHDReplaySource(_ClockedSource):
             self._length = len(blocks) * self._size
         else:
             if (folder / "amplifier.dat").is_file():
+                inputs.append(folder / "amplifier.dat")
                 self._amp = _map_samples(folder / "amplifier.dat", "<i2").reshape(-1, c).T
                 self._length = self._amp.shape[1]
             else:
                 if any("/" in name or "\\" in name for name in names):
                     raise ValueError("Invalid native name")
+                inputs.extend(folder / f"amp-{name}.dat" for name in names)
                 self._amp = [_map_samples(folder / f"amp-{name}.dat", "<i2") for name in names]
                 self._length = len(self._amp[0])
                 if any(len(row) != self._length for row in self._amp):
                     raise ValueError("Inconsistent amplifier lengths")
             clock = folder / "time.dat"
+            if clock.exists():
+                inputs.append(clock)
             self._time = _map_samples(clock, "<i4") if clock.exists() else None
             if self._time is not None and len(self._time) != self._length:
                 raise ValueError("Inconsistent clock length")
+        self._files = [_identify(path) for path in inputs]
         # 单向线性相位带通。匹配离线通带的幅频曲线，避免大负峰后相移产生第二个谷。
         self._delay = round(0.005 * self._fs) if self.bandpass else 0
         if self.bandpass:
@@ -354,6 +380,17 @@ class RHDReplaySource(_ClockedSource):
             super().get_source_info(),
             duration_s=self._length / self._fs,
             loop=self.loop,
+            kind="replay",
+            rail_uv=32767 * 0.195,
+            files=self._files,
+            rhx_settings=self._settings,
+            detection={
+                "provider": "local", "band_hz": [300, 3000] if self.bandpass else None,
+                "filter": "linear_phase_fir" if self.bandpass else None,
+                "design_butterworth_order": 4 if self.bandpass else None,
+                "taps": len(self._kernel) if self.bandpass else 0,
+                "delay_samples": self._delay,
+            },
             bandpass=self.bandpass,
             bandpass_delay_samples=self._delay,
             total_samples=self._length,
@@ -387,10 +424,12 @@ class RHDReplaySource(_ClockedSource):
         start, uv = self._packet(self._pos)
         n = uv.shape[1]
         end = self._pos + n
-        rails = np.abs(uv) >= 6000
+        raw = uv
+        reset = 0
         if self._delay and len(uv):
             # 等够固定延迟的输入才交回原时间戳。缺口、换道、文件首尾只用本段边值。
             if self._zi is None or self._expected != start:
+                reset = self._delay
                 self._zi = np.repeat(uv[:, :1], self._delay, axis=1)
             parts = [self._zi, uv]
             cursor = end
@@ -415,5 +454,5 @@ class RHDReplaySource(_ClockedSource):
             self._fs,
             self._active.copy(),
             uv.astype(np.float32, copy=False),
-            rails if rails.any() else None,
+            raw, reset,
         )

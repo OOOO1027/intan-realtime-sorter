@@ -23,7 +23,7 @@ def test_n1_late_voltage_at_a_cut(tmp_path: Path) -> None:
     """Compare identical packets, with and without an algorithm change in an 80 ms gap."""
     for switch in (False, True):
         source = _ManualSource()
-        worker = AcquisitionWorker(UIStateStore(1), "threshold_only")
+        worker = AcquisitionWorker(UIStateStore(1), "threshold_only", global_threshold_uv=-50)
         worker.connect(source)
         a, b = _block(0), _block(128)
         a.samples_uv[0, 105] = -100
@@ -65,7 +65,7 @@ def _boundary() -> tuple[WaveformBlock, WaveformBlock]:
 
 def test_n2_builtin_preview_and_switch() -> None:
     """A trough five samples inside the next voltage block belongs there."""
-    worker = AcquisitionWorker(UIStateStore(1), "threshold_only")
+    worker = AcquisitionWorker(UIStateStore(1), "threshold_only", global_threshold_uv=-50)
     source = _ManualSource()
     worker.connect(source)
     a, b = _boundary()

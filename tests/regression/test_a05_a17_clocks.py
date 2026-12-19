@@ -166,7 +166,9 @@ def test_file_fit_uses_peak_count_not_poll_timing(tmp_path: Path, algorithm: str
     x.tofile(folder / "amplifier.dat")
     np.arange(x.size, dtype="<i4").tofile(folder / "time.dat")
     for speed in (0, 1):
-        worker = AcquisitionWorker(UIStateStore(1), algorithm, max_clusters=1)
+        worker = AcquisitionWorker(
+            UIStateStore(1), algorithm, max_clusters=1, global_threshold_uv=-50
+        )
         try:
             worker.connect(RHDReplaySource(folder, speed=speed, bandpass=False))
             worker.start_acquisition()

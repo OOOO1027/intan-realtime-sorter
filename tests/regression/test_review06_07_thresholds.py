@@ -71,4 +71,7 @@ def test_skip_after_threshold_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     w._ingest([(0, following)], [], source, False)
     epoch = w.state.statistics_copy().epochs[-1]
     assert epoch.channels[0].threshold_history == ((30128, learned),)
-    assert [e.timestamp_sample for e in epoch.events] == [30183]
+    assert not epoch.events and epoch.effective_samples == 0
+    assert [(r.timestamp_sample, r.reason) for r in epoch.discards] == [
+        (30183, "明确放弃（预热）")
+    ]

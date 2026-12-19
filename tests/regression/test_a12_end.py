@@ -112,7 +112,7 @@ def test_stop_accounts_for_late_poll_without_dispatch() -> None:
 
 def test_next_poll_failure_does_not_erase_current_packet() -> None:
     """A failed lookahead must never make an already returned block disappear."""
-    worker = AcquisitionWorker(UIStateStore(1))
+    worker = AcquisitionWorker(UIStateStore(1), global_threshold_uv=-50)
     source = _ManualSource()
     packets = iter([[_block(0)], None])
 
