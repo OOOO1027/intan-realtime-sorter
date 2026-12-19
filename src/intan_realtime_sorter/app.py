@@ -63,7 +63,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="启动主窗口并自动关闭，不连接数据源",
     )
+    parser.add_argument("--host", "--rhx-host", help="RHX 地址或主机名")
+    parser.add_argument("--command-port", type=int, help="RHX 命令端口（默认 5000）")
+    parser.add_argument("--waveform-port", type=int, help="RHX 波形端口（默认 5001）")
+    parser.add_argument("--spike-port", type=int, help="RHX 事件端口（默认 5002）")
     args = parser.parse_args(argv)
+    values = {
+        key: getattr(args, key)
+        for key in ("host", "command_port", "waveform_port", "spike_port")
+        if getattr(args, key) is not None
+    }
+    endpoint = None
+    if values:
+        from .ui.app_settings import rhx_endpoint
+
+        try:
+            endpoint = rhx_endpoint(values)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.smoke_test and (args.auto_connect or args.auto_start or args.list_sorters):
         parser.error("--smoke-test 不能与自动连接、自动采集或列出算法同时使用")
 
@@ -96,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         auto_start=args.auto_start,
         max_clusters=args.max_clusters,
         smoke_test=args.smoke_test,
+        **({"rhx_endpoint": endpoint} if endpoint else {}),
     )
 
 
