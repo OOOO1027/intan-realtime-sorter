@@ -75,3 +75,18 @@ def test_preview_count_and_data_have_one_cut(window: MainWindow) -> None:
     assert "预览 30 条 / 共 40 条" in row._panes[1].title.text()
     row.update_from_state(state, 40, state.display_epoch())
     assert "预览 30 条 / 共 40 条" in row._panes[1].title.text()
+
+
+def test_warmup_legend_fits_compact_display(window: MainWindow) -> None:
+    """The last selection marker must survive the 353 px content width of the short screen."""
+    from PySide6.QtWidgets import QLabel
+
+    legend = next(
+        label for label in window.heatmap_panel.findChildren(QLabel) if "斜纹" in label.text()
+    )
+    assert "预热" in legend.text() and "已选" in legend.text()
+    legend.setFixedWidth(353)
+    window.grab()
+    assert legend.sizeHint().width() <= 353 or (
+        legend.wordWrap() and legend.heightForWidth(353) <= legend.height()
+    )

@@ -281,7 +281,8 @@ class HeatmapOverviewPanel(QFrame):
         self._canvas.channelHovered.connect(self._on_channel_hovered)
         layout.addWidget(self._canvas, stretch=1)
 
-        legend = QLabel("× 屏蔽   · 未观察   ○ 本地无峰   Ⅱ 停算   预 预热   斜纹 坏道   双框 已选")
+        legend = QLabel("× 屏蔽  · 未观察  ○ 本地无峰  Ⅱ 停算  预 预热  斜纹 坏道  双框 已选")
+        legend.setWordWrap(True)
         legend.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         layout.addWidget(legend)
         self._hover_label = QLabel()
