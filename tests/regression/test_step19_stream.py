@@ -202,3 +202,34 @@ def test_realtime_limits_restore_on_last_exit(monkeypatch: pytest.MonkeyPatch) -
         with rhx_client._receiver_limits():
             gc.set_threshold(2500, 8, 2)
         assert gc.get_threshold() == (2500, 8, 2)
+
+
+def test_decoders_release_buffer_with_live_stack_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sampler retaining a decoder frame must not prevent the next buffer resize."""
+    import sys
+
+    client = RHXClient()
+    client._sample_rate_hz = 30000
+    client._num_channels = 1
+    client._active_channels = [0]
+    client._band_flags = {0: {"high": True}}
+    client._raw_name_to_index = {b"A-000": 0}
+    client._rebuild_layout()
+    data = np.zeros(1, dtype=rhx_client.waveform_block_dtype(1))
+    data["magic"] = 0x2EF07A08
+    data["frames"]["timestamp"] = np.arange(128)
+    wave = bytearray(data.tobytes())
+    events = bytearray(struct.pack("<I5sIB", 0x3AE2710F, b"A-000", 100, 1))
+    frames = []
+    read = np.frombuffer
+
+    def observed(*args: object, **kwargs: object) -> np.ndarray:
+        frames.append(sys._getframe(1))
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(np, "frombuffer", observed)
+    client._consume_waveform(wave)
+    client._consume_spikes(events)
+    assert len(frames) >= 2 and not wave and not events
+    assert client.poll_waveform_blocks()[0].timestamp_start == 0
+    assert client.poll_spike_events()[0].timestamp == 100
