@@ -51,15 +51,15 @@ def test_new_notch_has_settling_interval() -> None:
     """A newly initialized 4 Hz-wide IIR takes longer to settle than one block."""
     w = _worker(1)
     w.set_preprocessing(harmonic_notch=True)
-    t = np.arange(60000) / 30000
-    x = np.random.default_rng(52).normal(0, 4, (1, 60000)).astype("f")
+    t = np.arange(120000) / 30000
+    x = np.random.default_rng(52).normal(0, 4, (1, 120000)).astype("f")
     x += 30 * np.sin(2 * np.pi * 350 * t)
     w._ingest([(0, _block(x))], [], _ManualSource(), False)
     (e,) = w.state.statistics_copy().epochs
     assert e.harmonic_changes[1][1] == (350,)
     spans = dict(e.coverage)[0]
-    assert len(spans) == 2 and spans[0] == (0, 30000)
-    assert 40990 <= spans[1][0] <= 41000 and spans[1][1] == 60000
+    assert len(spans) == 2 and spans[0] == (0, 90000)
+    assert 100990 <= spans[1][0] <= 101000 and spans[1][1] == 120000
 
 
 @pytest.mark.parametrize("level,expected", [(6389, 0), (6390, 1), (-6390, 1)])

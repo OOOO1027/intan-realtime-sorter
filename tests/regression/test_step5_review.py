@@ -365,7 +365,8 @@ def test_menu_processes_open_channel_and_odd_harmonics(window: MainWindow) -> No
     signal = (lines + np.random.default_rng(2).normal(0, 3, fs)).astype(np.float32)
 
     def feed(start: int) -> tuple:
-        for offset in (0, fs, 2 * fs):
+        # 连续三次确认，等滤波预热后检验完整一秒。
+        for offset in range(0, 5 * fs, fs):
             block = _block([0, 1], start + offset)
             block.samples_uv[:] = signal
             w.worker._ingest([(0, block)], [], w.worker._source, False)
@@ -378,7 +379,7 @@ def test_menu_processes_open_channel_and_odd_harmonics(window: MainWindow) -> No
     masked, clean = feed(0)
     mask.trigger()
     notch.trigger()
-    valid, raw = feed(3 * fs)
-    assert masked == 0 and valid == 3 * fs
+    valid, raw = feed(5 * fs)
+    assert masked == 0 and valid == 5 * fs
     np.testing.assert_allclose(raw, [20, 15], atol=0.15)
     assert np.all(clean < raw * 0.1)

@@ -40,9 +40,15 @@ class CommonAverageReference:
 
 
 class HarmonicNotchFilter:
+    """Retain a stable causal filter while a narrow peak drifts within its band."""
+
+    width_hz = 4.0
+    confirmations = 3
+
     def __init__(self, sample_rate: float) -> None:
         self.fs = sample_rate
         self.harmonics = []
+        self._pending: dict[int, tuple[float | None, int]] = {}
         self._zi = None
         self._channels = None
         self._sos = None
@@ -74,6 +80,32 @@ class HarmonicNotchFilter:
             return []
         return sorted(hz for _, hz in sorted(hits, reverse=True)[:20])
 
+    def update(self, hits: list[float]) -> None:
+        """Confirm additions, removals and out-of-band retunes on successive spectra."""
+        # 每个奇次谐波搜索区只可能有一个候选。带内比较始终以在用中心为准。
+        active = {int(f // 100): f for f in self.harmonics}
+        found = {int(f // 100): f for f in hits}
+        pending = {}
+        radius = self.width_hz / 2
+        for band in sorted(active.keys() | found.keys()):
+            old, new = active.get(band), found.get(band)
+            if old is not None and new is not None and abs(old - new) <= radius:
+                continue
+            previous, count = self._pending.get(band, (new, 0))
+            if (previous is None) != (new is None) or (
+                previous is not None and new is not None and abs(previous - new) > radius
+            ):
+                count = 0
+            if count + 1 < self.confirmations:
+                pending[band] = (new, count + 1)
+            elif new is None:
+                del active[band]
+            else:
+                active[band] = new
+        # 预读使用浅副本，不能原地改正式处理的连续计数。
+        self._pending = pending
+        self.set_harmonics(sorted(active.values()))
+
     def set_harmonics(self, frequencies: list[float]) -> None:
         """Rebuild SOS state only when the measured line list changes."""
         if self.harmonics == frequencies:
@@ -87,7 +119,10 @@ class HarmonicNotchFilter:
                     self._zi[i] = states[hz]
         self.harmonics = list(frequencies)
         self._sos = (
-            np.vstack([signal.tf2sos(*signal.iirnotch(f, f / 4, self.fs)) for f in frequencies])
+            np.vstack([
+                signal.tf2sos(*signal.iirnotch(f, f / self.width_hz, self.fs))
+                for f in frequencies
+            ])
             if frequencies
             else None
         )
@@ -311,7 +346,7 @@ class OnlinePreprocessor:
             probe = usable & ~self._bad & ~self._abnormal
             if probe.any():
                 x = np.hstack(raw)[probe]
-                self.notch.set_harmonics(self.notch.detect(x))
+                self.notch.update(self.notch.detect(x))
         y = np.hstack(clean)
         center = np.median(y, axis=1, keepdims=True)
         sigma = np.median(np.abs(y - center), axis=1) / 0.6745

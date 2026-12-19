@@ -10,13 +10,15 @@ from intan_realtime_sorter.sorting.preprocessing import OnlinePreprocessor
 def test_preview_and_commit_share_one_128_channel_measurement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Use the real spectral search and MAD across a packet split at sample 30000."""
+    """Check one spectral search and MAD across the third one-second boundary."""
     p = OnlinePreprocessor(30000, dict.fromkeys(range(128), "normal"))
     x = np.random.default_rng(21).normal(0, 8, (128, 30080)).astype("f")
     x += 20 * np.sin(2 * np.pi * 350 * np.arange(x.shape[1]) / 30000)
     ids = np.arange(128, dtype=np.int32)
-    p.process(WaveformBlock(0, 30000, ids, x[:, :-128]))
-    block = WaveformBlock(29952, 30000, ids, x[:, -128:])
+    for start in (0, 30000):
+        p.process(WaveformBlock(start, 30000, ids, x[:, :30000]))
+    p.process(WaveformBlock(60000, 30000, ids, x[:, :-128]))
+    block = WaveformBlock(89952, 30000, ids, x[:, -128:])
     calls = []
     detect = p.notch.detect
 
