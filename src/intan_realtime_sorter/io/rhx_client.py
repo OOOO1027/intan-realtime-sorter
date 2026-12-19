@@ -35,6 +35,7 @@ import socket
 import threading
 import time
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -97,6 +98,8 @@ _COMMAND_READ_TIMEOUT_PER_PARAM_S = 0.01
 _RECV_CHUNK_BYTES = 1 << 19
 _RECV_TIMEOUT_S = 0.02
 _WAVEFORM_STALL_S = 2.0
+_READ_ONLY_GETS_PER_S = 80
+_LAYOUT_SLICE = 24
 _RAW_QUEUE_CHUNKS = 64
 _RECV_BUFFER_BYTES = 1 << 22
 _RESYNC_WARNING_INTERVAL_S = 2.0
@@ -364,6 +367,10 @@ class RHXClient(BaseDataSource):
         self._reset_diagnostics()
 
     def _reset_diagnostics(self) -> None:
+        self._started_at = self._sample_time = 0.0
+        self._lag_origin = self._lag_check = None
+        self._lag_s = self._check_lag_s = 0.0
+        self._slow_windows = 0
         self._last_error = None
         self._stream_errors: dict[int, str] = {}
         self._last_waveform_release = 0.0
@@ -432,6 +439,36 @@ class RHXClient(BaseDataSource):
         a, b = -zero * scale, (65535 - zero) * scale
         return min(a, b), max(a, b)
 
+    def _identify_peer(self) -> None:
+        # 首次只发一条只读请求。RunMode 的取值有限，无需再发命令截断回复。
+        sock = self._require_command_socket()
+        reply = bytearray()
+        deadline = time.monotonic() + min(self.config.socket_timeout_s, 0.8)
+        try:
+            self._send_commands(["get runmode"])
+            while len(reply) < 512 and (remaining := deadline - time.monotonic()) > 0:
+                if not select.select([sock], [], [], remaining)[0]:
+                    break
+                part = sock.recv(512)
+                if not part:
+                    break
+                reply.extend(part)
+                if re.fullmatch(
+                    rb"Return:\s*RunMode\s+(?:RunMode\s+)?(?:Run|Record|Trigger|Stop)",
+                    reply.strip(), re.IGNORECASE,
+                ):
+                    return
+        except (OSError, RHXConnectionError) as exc:
+            logger.debug("RHX 握手中断：%s", exc)
+        message = (
+            f"命令端口 {self.config.host}:{self.config.command_port} 上的程序没有按 RHX 回答。"
+            "请在 RHX 的 Network → Remote TCP Control → Commands 检查地址和端口，"
+            "勾选 Remain Pending When Client Disconnects，点 Connect 等待连接。"
+            "若端口被其他程序占用（Mac 常见隔空播放接收器），请在两边一起换端口。"
+        )
+        logger.warning("%s", message)
+        raise RHXProtocolError(message)
+
     def connect(self) -> AcquisitionMetadata:
         """连接 5000 命令端口，读取采样率、控制器类型、通道表与检测阈值。"""
         if self._connected and self._metadata is not None:
@@ -442,6 +479,7 @@ class RHXClient(BaseDataSource):
             self._command_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._command_sock.settimeout(self.config.socket_timeout_s)
             self._reset_diagnostics()
+            self._identify_peer()
             self._waveform_buffer.clear()
             self._spike_buffer.clear()
             if not self.config.read_only:
@@ -541,7 +579,7 @@ class RHXClient(BaseDataSource):
             self._rebuild_layout()
             # 通流前先实测一次稳态查询，避免慢设备第一轮就把暂存队列写满。
             started = time.monotonic()
-            if not self._layout_matches():
+            if not self._layout_matches(self._layout_keys()):
                 raise RHXProtocolError("启动核对期间 RHX 波形输出已变，请固定输出后重连")
             self._reserve_pending(time.monotonic() - started)
 
@@ -579,6 +617,11 @@ class RHXClient(BaseDataSource):
         self._spike_decoder_thread = threading.Thread(
             target=self._spike_decode_loop, name="RHXSpikeDecoder", daemon=True
         )
+        self._started_at = time.monotonic()
+        self._sample_time = 0.0
+        self._lag_origin = self._lag_check = None
+        self._lag_s = self._check_lag_s = 0.0
+        self._slow_windows = 0
         self._running = True
         self._waveform_decoder_thread.start()
         self._spike_decoder_thread.start()
@@ -1077,22 +1120,36 @@ class RHXClient(BaseDataSource):
         selected = [i for i in self._active_channels if i in enabled]
         self._active_channels = selected or enabled[:len(self._active_channels) or 16]
 
-    def _layout_matches(self) -> bool:
+    def _layout_keys(self) -> list[str]:
         # 同宽换道必关掉至少一个原采样字。未选中的 HIGH 或其它频段也会挤动列号。
         layout = self._layout
         if layout is None:
-            return False
+            return []
         keys = [
             f"{self._native_names[ch]}.{_BAND_ITEM_BY_NAME[band]}"
             for ch, band in layout.amplifier_slots
         ]
         keys.extend(f"{name}.tcpdataoutputenabled" for name in self._nonamp_outputs)
-        return all(value == "true" for value in self._read_settings(keys).values())
+        return keys
+
+    def _layout_matches(self, keys: Sequence[str]) -> bool:
+        return bool(keys) and all(v == "true" for v in self._read_settings(keys).values())
+
+    def _scan_plan(self) -> tuple[list[list[str]], float]:
+        keys = self._layout_keys()
+        if not self.config.read_only:
+            return [keys], self.config.layout_poll_interval_s
+        # 每批加一条 runmode，均分避免末批只有一两条。稳定时每秒至多 80 条。
+        n = max(1, math.ceil(len(keys) / _LAYOUT_SLICE))
+        delay = (math.ceil(len(keys) / n) + 1) / _READ_ONLY_GETS_PER_S
+        return [keys[i::n] for i in range(n)], max(delay, self.config.layout_poll_interval_s)
 
     def _reserve_pending(self, scan_s: float) -> None:
-        # 上一轮查询期间收到的块要留到本轮结束。按两轮实测耗时加轮间等待，留一倍余量。
-        window = self.config.layout_poll_interval_s + 2 * scan_s
-        capacity = math.ceil(2 * window * self._sample_rate_hz / RHX_FRAMES_PER_BLOCK)
+        # 从首批查询开始到每个开关都核对一次，期间进入下一轮的块也要暂存。
+        slices, delay = self._scan_plan()
+        window = len(slices) * delay + (len(slices) + 1) * scan_s
+        # 留足短时突发，含四倍速字节回放；每批只放行一个分批间隔内的块。
+        capacity = math.ceil(4.5 * window * self._sample_rate_hz / RHX_FRAMES_PER_BLOCK)
         if capacity <= self._pending_blocks.capacity:
             return
         larger: BoundedRingBuffer[_ClockedBlock] = BoundedRingBuffer(capacity)
@@ -1102,19 +1159,40 @@ class RHXClient(BaseDataSource):
 
     def _layout_loop(self) -> None:
         """Check RHX from a separate control thread, never from a socket reader."""
-        # 5001 没有通道号。查询期间收到的块要等下一轮确认，不能先交给分选再撤回。
+        # 每批记录发查询前的块序号。只有它之后核过所有原采样字，才能放行它之前的块。
         # 两次查询之间改后又改回、命令与数据端的传输延迟仍是盲区，正式试测必须固定输出。
         try:
-            while not self._stop_event.wait(self.config.layout_poll_interval_s):
+            boundaries: deque[int] = deque()
+            groups, delay = self._scan_plan()
+            index = 0
+            epoch = self._layout_epoch
+            next_tail_check = 0.0
+            while not self._stop_event.wait(delay):
                 while not self._command_lock.acquire(timeout=0.05):
                     if self._stop_event.is_set():
                         return
                 try:
                     if self._stop_event.is_set() or self._stream_errors:
                         return
-                    boundary = self._pending_blocks.total_pushed
+                    if epoch != self._layout_epoch:
+                        epoch = self._layout_epoch
+                        groups, delay = self._scan_plan()
+                        boundaries.clear()
+                        index = 0
+                    boundaries.append(self._pending_blocks.total_pushed)
                     started = time.monotonic()
-                    changed = not self._layout_matches()
+                    # 宽阵列的尾包可能仍要等十几秒。停发后补一次全查，不对空闲端口反复补查。
+                    tail = (
+                        self.config.read_only and len(groups) * delay > _WAVEFORM_STALL_S
+                        and self._sample_time and started - self._sample_time > 0.6
+                        and self._pending_blocks.size and started >= next_tail_check
+                    )
+                    if tail:
+                        next_tail_check = started + 60
+                        boundaries = deque([boundaries[-1]] * len(groups))
+                    keys = self._layout_keys() if tail else groups[index]
+                    changed = not self._layout_matches(keys)
+                    index = (index + 1) % len(groups)
                     scan_s = time.monotonic() - started
                     if self._stop_event.is_set():
                         return
@@ -1161,15 +1239,26 @@ class RHXClient(BaseDataSource):
                             self._select_available()
                             self._rebuild_layout()
                             self._queue_warning("RHX 输出通道已变，未确认波形已丢弃并标记缺口")
-                        else:
+                        elif len(boundaries) == len(groups):
+                            boundary = boundaries.popleft()
                             # 有界暂存若曾覆盖，边界之前被覆盖的块不能用新到的块补数。
                             newer = self._pending_blocks.total_pushed - boundary
                             count = self._pending_blocks.size - newer
+                            # 尾包全查后分批转移，避免一次放行数千块覆盖已确认队列。
+                            if self.config.read_only and len(groups) > 1:
+                                ring = self._waveform_buffer
+                                count = min(count, ring.capacity - ring.size)
                             for block in self._pending_blocks.pop_all(count):
                                 self._waveform_buffer.push(block)
                             if count > 0:
                                 self._last_waveform_release = time.monotonic()
+                        before = self._pending_blocks.total_pushed
                         self._reserve_pending(scan_s)
+                        # 扩容后环形队列的累计计数从搬入的块数起算。
+                        offset = before - self._pending_blocks.total_pushed
+                        if offset:
+                            boundaries = deque(v - offset for v in boundaries)
+                        self._update_lag()
                 finally:
                     self._command_lock.release()
         except Exception as exc:
@@ -1429,6 +1518,44 @@ class RHXClient(BaseDataSource):
         except (TypeError, ValueError, OSError, RuntimeError):
             return -1.0
 
+    def _update_lag(self) -> None:
+        # 在核对线程或消费端量已解码的样点，不把等待布局确认的时间算到上游。
+        if not self._sample_time or self._next_sample is None or self._sample_rate_hz <= 0:
+            return
+        t = self._sample_time
+        offset = t - self._next_sample / self._sample_rate_hz
+        if (self._lag_origin is None or self._lag_clock != self._clock_id
+                or t - self._lag_seen > _WAVEFORM_STALL_S):
+            self._lag_origin = offset
+            self._lag_check = t
+            self._check_lag_s = 0.0
+            self._slow_windows = 0
+            self._lag_clock = self._clock_id
+        self._lag_seen = t
+        self._lag_origin = min(self._lag_origin, offset)
+        self._lag_s = offset - self._lag_origin
+        elapsed = t - self._lag_check
+        if elapsed >= 1.0:
+            growing = self._lag_s - self._check_lag_s >= 0.1 * elapsed
+            self._slow_windows = self._slow_windows + 1 if growing else 0
+            self._lag_check, self._check_lag_s = t, self._lag_s
+
+    def _port_hint(self, now: float) -> str:
+        if not self._running or not self._started_at or now - self._started_at < 5:
+            return ""
+        quiet = []
+        if not self._sample_time and not self._last_waveform_release:
+            quiet.append(f"{self.config.waveform_port} 未收到有效 HIGH 波形，请确认已运行或播放")
+        if not self._last_spike_rx:
+            quiet.append(f"{self.config.spike_port} 未收到 SPK（可能只是无事件）")
+        if not quiet:
+            return ""
+        return "；".join(quiet) + (
+            "。请在 RHX 的 Network → Remote TCP Control → Data Output 核对输出和端口，"
+            "勾选 Remain Pending When Client Disconnects 并点 Connect。"
+            "若被其他程序占用，请在两边一起换端口。"
+        )
+
     @property
     def connection_state(self) -> str:
         """Return the live stream state, independent of whether any spikes occurred."""
@@ -1456,6 +1583,15 @@ class RHXClient(BaseDataSource):
         thresholds = self._threshold_readbacks.copy()
         with self._publish_lock:
             connection = self.connection_state
+            self._update_lag()
+            lag = self._lag_s
+            warning = ""
+            if (self._running and connection != "部分数据流中断" and self._slow_windows >= 2
+                    and lag >= 0.5 and now - self._sample_time <= _WAVEFORM_STALL_S):
+                warning = (
+                    f"RHX 发出的数据跟不上实时，已落后 {lag:.1f} 秒。"
+                    "请在 RHX 的 Data Output 里减少输出的 HIGH 通道。"
+                )
             pending_dropped = self._pending_dropped_blocks
             received_clock_id, received_sample = self._clock_id, self._next_sample
             confirmed_dropped = self._waveform_buffer.dropped_count - self._waveform_baseline
@@ -1480,11 +1616,15 @@ class RHXClient(BaseDataSource):
         )
         return {
             "connection_state": connection,
+            "port_hint": self._port_hint(now),
+            "lag_s": lag,
+            "lag_warning": warning,
             "received_clock_id": received_clock_id,
             "received_sample": received_sample,
             "threshold_warning": "、".join(mismatches),
             "stream_error": error,
             "waveform_port": self.config.waveform_port,
+            "spike_port": self.config.spike_port,
             "spike_channels": spike_channels,
             "spike_stream_failed": self.config.spike_port in self._stream_errors,
             "threshold_readbacks": thresholds,
@@ -1804,6 +1944,7 @@ class RHXClient(BaseDataSource):
                     start = max(start, expanded)
             self._layout_transition = False
             self._next_sample = start + int(hi - lo)
+            self._sample_time = time.monotonic()
             if counts is not None:
                 target = self._pending_blocks if self._connected else self._waveform_buffer
                 if self._connected and target.size == target.capacity:
