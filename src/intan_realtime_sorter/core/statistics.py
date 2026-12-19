@@ -624,6 +624,29 @@ class _Epoch:
         return (self.layout.groups[ch][0] if self.layout.groups else ch // 4), uid
 
 
+def _excluded_spans(info: ProcessedBlock | None) -> dict[int | None, list[Span]]:
+    cuts: dict[int | None, list[Span]] = defaultdict(list)
+    if info:
+        for w in info.intervals:
+            if w.excluded:
+                cuts[w.channel_index].append((w.start_sample, w.end_sample))
+    return cuts
+
+
+def _pieces(
+    ch: int, start: int, end: int, cuts: dict[int | None, list[Span]]
+) -> list[Span]:
+    left = start
+    pieces = []
+    for a, b in sorted((*cuts.get(None, ()), *cuts.get(ch, ()))):
+        if a > left:
+            pieces.append((left, a))
+        left = max(left, b)
+    if left < end:
+        pieces.append((left, end))
+    return pieces
+
+
 class SessionStatisticsEngine:
     """Append data under the state lock and seal complete epochs exactly once."""
 
@@ -855,6 +878,65 @@ class SessionStatisticsEngine:
         for i, block in enumerate(blocks):
             self.record_block(block, reason, count if i == 0 else 0)
 
+    def prepare_traces(
+        self, blocks: Sequence[WaveformBlock], processed: Sequence[ProcessedBlock],
+        thresholds: dict[int, float],
+    ) -> dict[int, _Trace]:
+        """Settle affected windows privately while readers still see the old batch."""
+        if not blocks:
+            return {}
+        traces = self.current.traces
+        first = blocks[0]
+        ids = first.channel_indices.tolist()
+        start = first.timestamp_start
+        end = blocks[-1].timestamp_start + blocks[-1].samples_uv.shape[1]
+        window = round(2 * self.fs)
+        # 连续小批不复制历史。跨缺口、布局变化或剔除区间可能提前结算。
+        interrupted = any(
+            a.timestamp_start + a.samples_uv.shape[1] != b.timestamp_start
+            or b.channel_indices.tolist() != ids for a, b in zip(blocks, blocks[1:])
+        ) or any(
+            p.masked != processed[0].masked or any(w.excluded for w in p.intervals)
+            for p in processed
+        )
+        if interrupted:
+            due = {ch for b in blocks for ch in b.channel_indices.tolist()}
+        else:
+            due = set()
+            for ch in ids:
+                if processed and ch in processed[0].masked:
+                    continue
+                tr = traces.get(ch)
+                if tr and tr.chunks:
+                    if tr.chunks[-1][0] != start or end - tr.counted >= window:
+                        due.add(ch)
+                elif end - start >= window:
+                    due.add(ch)
+        if not due:
+            return {}
+        copies = {}
+        limits = thresholds.copy()
+        for i, block in enumerate(blocks):
+            info = processed[i] if processed else None
+            a = block.timestamp_start
+            b = a + block.samples_uv.shape[1]
+            cuts = _excluded_spans(info)
+            for ch, row in zip(block.channel_indices.tolist(), block.samples_uv):
+                if ch not in due or (info and ch in info.masked):
+                    continue
+                if ch not in copies:
+                    old = traces.get(ch)
+                    copies[ch] = old.capture() if old and old.chunks else _Trace()
+                tr = copies[ch]
+                threshold = limits.get(ch, -50.0)
+                if not tr.history or tr.history[-1][1] != threshold:
+                    tr.history.append((a, threshold))
+                for left, right in _pieces(ch, a, b, cuts):
+                    tr.append(left, row[left-a:right-a], threshold, self.fs)
+            if info:
+                limits.update(info.updates)
+        return copies
+
     def record_block(
         self,
         block: WaveformBlock,
@@ -863,6 +945,7 @@ class SessionStatisticsEngine:
         *,
         info: ProcessedBlock | None = None,
         thresholds: dict[int, float] | None = None,
+        prepared: dict[int, _Trace] | None = None,
     ) -> None:
         """Track half-open input and per-channel analysis intervals independently."""
         e = self.current
@@ -902,7 +985,7 @@ class SessionStatisticsEngine:
                 e.references.append((start, info.reference))
             if not e.harmonics or e.harmonics[-1][1] != info.harmonics:
                 e.harmonics.append((start, info.harmonics))
-        cuts: dict[int | None, list[Span]] = defaultdict(list)
+        cuts = _excluded_spans(info)
         if info is not None:
             e.warmup_remaining = info.warmup_remaining
             if info.wide_channels is not None:
@@ -913,7 +996,6 @@ class SessionStatisticsEngine:
                 key = (w.reason, w.channel_index, w.excluded)
                 _extend(e.windows.setdefault(key, []), w.start_sample, w.end_sample)
                 if w.excluded:
-                    cuts[w.channel_index].append((w.start_sample, w.end_sample))
                     if w.reason == "共模":
                         e.suppressed_count = len(e.windows[key])
                         e.suppressed_samples += w.end_sample - w.start_sample
@@ -934,23 +1016,15 @@ class SessionStatisticsEngine:
             trace = e.traces[ch]
             if not trace.history or trace.history[-1][1] != threshold:
                 trace.history.append((start, threshold))
-            pieces = entire
-            if cuts and (ch in cuts or None in cuts):
-                pieces = []
-                left = start
-                for a, b in sorted((*cuts.get(None, ()), *cuts.get(ch, ()))):
-                    if a > left:
-                        pieces.append((left, a))
-                    left = max(left, b)
-                if left < end:
-                    pieces.append((left, end))
+            pieces = _pieces(ch, start, end, cuts) if cuts else entire
             if pieces:
                 valid[ch] = pieces
             for a, b in pieces:
                 e.coverage[ch].extend(a, b)
-                trace.append(
-                    a, row if pieces is entire else row[a-start:b-start], threshold, self.fs
-                )
+                if not prepared or ch not in prepared:
+                    trace.append(
+                        a, row if pieces is entire else row[a-start:b-start], threshold, self.fs
+                    )
         # 时钟有效时长用各道并集。发放率分母和整窗仍逐道计算。
         if valid:
             if not cuts:

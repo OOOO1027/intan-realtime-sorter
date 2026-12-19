@@ -507,6 +507,8 @@ class UIStateStore:
 
     def __init__(self, num_channels: int = 1024, sample_rate_hz: float = 30000.0) -> None:
         self._lock = threading.RLock()
+        # 串行化电压、阈值和换段写入。界面读快照只拿 _lock。
+        self._trace_writer = threading.RLock()
         self._num_channels = num_channels
         self._sample_rate_hz = sample_rate_hz
         self._channels: list[ChannelConfig] = [
@@ -594,7 +596,7 @@ class UIStateStore:
         crossings: Sequence[tuple[int, int]] = (),
     ) -> None:
         """Seal the current evidence before any detector or display reset."""
-        with self._lock:
+        with self._trace_writer, self._lock:
             self._display_revision += 1
             self._statistics.new_epoch(
                 algorithm or self._status.sorter_name,
@@ -640,33 +642,39 @@ class UIStateStore:
         single: Sequence[SpikeSnippet] = (),
     ) -> None:
         """Publish voltage coverage, both event streams and diagnostics atomically."""
-        with self._lock:
-            self._statistics.record_losses(losses)
-            if skip:
-                self._statistics.record_skipped_batch(blocks, skip, len(snippets))
-            else:
-                self.record_trace_blocks(blocks, processed)
-                self.record_snippets(snippets, template_channels)
-                if single:
-                    self._statistics.record_snippets(single, None, single=True)
-            # 到达时刻取本批收到事件的电脑时间。确认波形可能更晚，不能再计一次。
-            if events:
-                now = time.monotonic()
-                current = self._statistics.current
-                arrivals: dict[int, list[SpikeEvent]] = defaultdict(list)
-                for clock, event in events:
-                    if clock is not None and clock >= current.clock_id:
-                        arrivals[clock].append(event)
-                for clock, group in arrivals.items():
-                    if clock == current.clock_id:
-                        tracker = self._rate_tracker
-                    else:
-                        if clock not in self._future_arrivals:
-                            self._future_arrivals[clock] = RollingRateTracker(self._num_channels)
-                        tracker = self._future_arrivals[clock]
-                    tracker.add_events(group, now_s=now)
-            latest = self._statistics.record_events(events)
-            self._latest_timestamp = max(self._latest_timestamp, latest)
+        with self._trace_writer:
+            prepared = {} if skip else self._statistics.prepare_traces(
+                blocks, processed, self._channel_thresholds
+            )
+            with self._lock:
+                self._statistics.record_losses(losses)
+                if skip:
+                    self._statistics.record_skipped_batch(blocks, skip, len(snippets))
+                else:
+                    self._append_blocks(blocks, processed, prepared)
+                    self.record_snippets(snippets, template_channels)
+                    if single:
+                        self._statistics.record_snippets(single, None, single=True)
+                # 到达时刻取本批收到事件的电脑时间。确认波形可能更晚，不能再计一次。
+                if events:
+                    now = time.monotonic()
+                    current = self._statistics.current
+                    arrivals: dict[int, list[SpikeEvent]] = defaultdict(list)
+                    for clock, event in events:
+                        if clock is not None and clock >= current.clock_id:
+                            arrivals[clock].append(event)
+                    for clock, group in arrivals.items():
+                        if clock == current.clock_id:
+                            tracker = self._rate_tracker
+                        else:
+                            if clock not in self._future_arrivals:
+                                self._future_arrivals[clock] = RollingRateTracker(
+                                    self._num_channels
+                                )
+                            tracker = self._future_arrivals[clock]
+                        tracker.add_events(group, now_s=now)
+                latest = self._statistics.record_events(events)
+                self._latest_timestamp = max(self._latest_timestamp, latest)
 
     def channel_identity(self, index: int) -> str:
         """Describe wiring using only the layout associated with this display."""
@@ -686,7 +694,7 @@ class UIStateStore:
         self, metadata: AcquisitionMetadata, layout: ChannelLayout = ChannelLayout()
     ) -> None:
         """Replace the channel table and its matched layout as one state change."""
-        with self._lock:
+        with self._trace_writer, self._lock:
             self._future_arrivals.clear()
             self._display_revision += 1
             self._num_channels = metadata.num_channels
@@ -716,7 +724,7 @@ class UIStateStore:
 
     def clear_data(self, crossings: Sequence[tuple[int, int]] = ()) -> None:
         """清空已累积的 Spike/模板/发放率/连续波形，保留连接、通道和运行状态。"""
-        with self._lock:
+        with self._trace_writer, self._lock:
             self.new_epoch("clear", crossings=crossings)
             self._future_arrivals.clear()
             self._clear_display()
@@ -762,11 +770,11 @@ class UIStateStore:
             return list(self._active_channels)
 
     def set_channel_threshold(self, channel_index: int, threshold_uv: float) -> None:
-        with self._lock:
+        with self._trace_writer, self._lock:
             self._channel_thresholds[int(channel_index)] = float(threshold_uv)
 
     def set_channel_thresholds(self, thresholds: dict[int, float]) -> None:
-        with self._lock:
+        with self._trace_writer, self._lock:
             self._channel_thresholds.update(
                 {int(ch): float(thr) for ch, thr in thresholds.items()}
             )
@@ -889,29 +897,44 @@ class UIStateStore:
         """按通道累积连续高通波形（每通道保留最近 ``_trace_maxlen`` 个采样）。"""
         if not blocks:
             return
-        with self._lock:
-            appended = False
-            for i, block in enumerate(blocks):
-                info = processed[i] if processed else None
-                self._statistics.record_block(block, info=info, thresholds=self._channel_thresholds)
-                if info and info.updates:
-                    self._channel_thresholds.update(info.updates)
-                for row_idx, ch_raw in enumerate(block.channel_indices.tolist()):
-                    ch = int(ch_raw)
-                    row = block.samples_uv[row_idx].astype(np.float32, copy=True)
-                    chunks = self._trace_chunks.get(ch)
-                    if chunks is None:
-                        chunks = deque()
-                        self._trace_chunks[ch] = chunks
-                        self._trace_totals[ch] = 0
-                    chunks.append(row)
-                    total = self._trace_totals[ch] + int(row.shape[0])
-                    while total > self._trace_maxlen and len(chunks) > 1:
-                        total -= int(chunks.popleft().shape[0])
-                    self._trace_totals[ch] = total
-                    appended = True
-            if appended:
-                self._trace_version += 1
+        with self._trace_writer:
+            prepared = self._statistics.prepare_traces(blocks, processed, self._channel_thresholds)
+            with self._lock:
+                self._append_blocks(blocks, processed, prepared)
+
+    def _append_blocks(
+        self, blocks: Sequence[WaveformBlock], processed: Sequence[ProcessedBlock], prepared: dict,
+    ) -> None:
+        appended = False
+        for i, block in enumerate(blocks):
+            info = processed[i] if processed else None
+            self._statistics.record_block(
+                block, info=info, thresholds=self._channel_thresholds, prepared=prepared,
+            )
+            if info and info.updates:
+                self._channel_thresholds.update(info.updates)
+            for row_idx, ch_raw in enumerate(block.channel_indices.tolist()):
+                ch = int(ch_raw)
+                row = block.samples_uv[row_idx].astype(np.float32, copy=True)
+                chunks = self._trace_chunks.get(ch)
+                if chunks is None:
+                    chunks = deque()
+                    self._trace_chunks[ch] = chunks
+                    self._trace_totals[ch] = 0
+                chunks.append(row)
+                total = self._trace_totals[ch] + int(row.shape[0])
+                while total > self._trace_maxlen and len(chunks) > 1:
+                    total -= int(chunks.popleft().shape[0])
+                self._trace_totals[ch] = total
+                appended = True
+        if appended:
+            self._trace_version += 1
+
+        # 长期阈值日志只追加，替换的仅是本轮已算完的电压和计数。
+        traces = self._statistics.current.traces
+        for ch, trace in prepared.items():
+            trace.history = traces[ch].history
+            traces[ch] = trace
 
     def spectral_window(self, channel: int) -> tuple[np.ndarray, np.ndarray]:
         """Copy the common, contiguous tail of voltage and local detections, before decimation."""
