@@ -453,6 +453,7 @@ class RHXClient(BaseDataSource):
         self._spike_chunks_received = 0
         self._last_waveform_rx = 0.0
         self._last_spike_rx = 0.0
+        self._last_spike_poll = 0.0
         self._last_waveform_loop = 0.0
         self._last_spike_loop = 0.0
 
@@ -654,6 +655,7 @@ class RHXClient(BaseDataSource):
         self._drain_raw_queues()
         self._last_waveform_rx = 0.0
         self._last_spike_rx = 0.0
+        self._last_spike_poll = 0.0
         self._last_waveform_loop = 0.0
         self._last_spike_loop = 0.0
         self._waveform_thread = threading.Thread(
@@ -837,7 +839,10 @@ class RHXClient(BaseDataSource):
     def poll_clocked_events(self, max_events: int = 4096) -> list[tuple[int | None, SpikeEvent]]:
         """Return events with ambiguous reset intervals explicitly unassigned."""
         self._flush_warnings()
-        return self._spike_buffer.pop_all(max_events)
+        batch = self._spike_buffer.pop_all(max_events)
+        if batch:
+            self._last_spike_poll = time.monotonic()
+        return batch
 
     def get_dropped_count(self) -> int:
         """Return both pending and confirmed waveform evictions, in blocks."""
@@ -2125,6 +2130,15 @@ class RHXClient(BaseDataSource):
             if consumed == 0:
                 self._resync_spikes(buffer)
                 continue
+            # 消费者短暂停顿时只让解码线程等，读 socket 的线程始终照常入队。
+            # 原始队列到四分之三或一秒无人取数就照常覆盖，避免反向堵住接收。
+            ring = self._spike_buffer
+            if self._running and len(events) <= ring.capacity < ring.size + len(events):
+                q = self._spike_raw_queue
+                deadline = self._last_spike_poll + 1.0
+                while q.qsize() * 4 < q.maxsize * 3 and time.monotonic() < deadline:
+                    if self._stop_event.wait(0.002) or ring.size + len(events) <= ring.capacity:
+                        break
             # 一次最多处理 128 条，避免大包长时间挡住波形时钟推进。
             with self._publish_lock:
                 self._spike_buffer.push_many(self._stamp_batch(events))
