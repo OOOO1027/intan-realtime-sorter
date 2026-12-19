@@ -252,6 +252,8 @@ class _WaveformLayout:
     amplifier_slots: tuple[tuple[int, str], ...]
     words_per_frame: int
     high_slots: np.ndarray  # 形状 (C,)，每个活动通道 HIGH 采样字在帧内的下标
+    raw_slots: np.ndarray | None
+    wide_channels: tuple[int, ...]
     active_channels: tuple[int, ...]  # 形状 (C,)，与 high_slots 一一对应
 
 
@@ -271,6 +273,9 @@ class _ClockedBlock(WaveformBlock):
     """Carry the decode-time clock through pending checks and channel changes."""
 
     clock_id: int
+    raw_samples_uv: np.ndarray
+    wide_channels: tuple[int, ...]
+    rail_uv: float
 
 
 class RHXClient(BaseDataSource):
@@ -397,6 +402,26 @@ class RHXClient(BaseDataSource):
     # BaseDataSource 契约
     # ------------------------------------------------------------------
 
+    def get_source_info(self) -> dict:
+        """Describe the connection without changing the upstream filter or output."""
+        return {
+            "kind": "rhx", "host": self.config.host,
+            "command_port": self.config.command_port,
+            "waveform_port": self.config.waveform_port,
+            "spike_port": self.config.spike_port,
+            "read_only": self.config.read_only, "version": self._version,
+            "controller": self._controller_type, "rhx_settings": self._rhx_settings.copy(),
+            "detection": {"provider": "RHX", "band": "HIGH"},
+            "rail_uv": self._rail_uv,
+            "raw_policy": "WIDE where enabled, else received HIGH",
+        }
+
+    @property
+    def _rail_uv(self) -> float:
+        return min(self.config.adc_zero_offset, 65535 - self.config.adc_zero_offset) * abs(
+            self.config.adc_to_uv_scale
+        )
+
     def connect(self) -> AcquisitionMetadata:
         """连接 5000 命令端口，读取采样率、控制器类型、通道表与检测阈值。"""
         if self._connected and self._metadata is not None:
@@ -417,6 +442,20 @@ class RHXClient(BaseDataSource):
             if sample_rate is None or sample_rate <= 0:
                 raise RHXProtocolError("无法从 RHX 读取采样率（get sampleratehertz）")
             self._sample_rate_hz = sample_rate
+            # 每项都有 runmode 哨兵。旧版本不认识的字段保留空值。
+            read = self._probe_parameter
+            dsp = read("dspenabled")
+            self._version = read("version")
+            self._rhx_settings = {
+                "dsp_enabled": {"true": True, "false": False}.get((dsp or "").lower()),
+                "dsp_cutoff_hz": _parse_number(read("actualdspcutofffreqhertz")),
+                "lower_hz": _parse_number(read("actuallowerbandwidthhertz")),
+                "upper_hz": _parse_number(read("actualupperbandwidthhertz")),
+                "highpass_hz": _parse_number(read("highpassfiltercutofffreqhertz")),
+                "highpass_order": _parse_number(read("highpassfilterorder")),
+                "highpass_type": read("highpassfiltertype"),
+                "notch_hz": _parse_number(read("notchfilterfreqhertz")),
+            }
             self._read_channel_table()
             self._read_thresholds()
 
@@ -1165,11 +1204,14 @@ class RHXClient(BaseDataSource):
                 extras[after] = extras.get(after, 0) + 1
         slots: list[tuple[int, str]] = []
         high_position = {}
+        wide_position = {}
         offset = 0
         for index in range(self._num_channels):
             flags = self._band_flags.get(index, {})
             for band in RHX_BAND_ORDER:
                 if flags.get(band):
+                    if band == "wide":
+                        wide_position[index] = len(slots) + offset
                     if band == "high":
                         high_position[index] = len(slots) + offset
                     slots.append((index, band))
@@ -1180,7 +1222,12 @@ class RHXClient(BaseDataSource):
             if missing:
                 logger.warning("以下通道的 HIGH 输出未生效，已从波形块中剔除：%s", missing)
             kept_active = tuple(channel for channel in active if channel in high_position)
+            wide = tuple(ch for ch in kept_active if ch in wide_position)
             layout = _WaveformLayout(
+                wide_channels=wide,
+                raw_slots=np.array(
+                    [wide_position.get(ch, high_position[ch]) for ch in kept_active], dtype=np.intp
+                ) if wide else None,
                 amplifier_slots=tuple(slots),
                 words_per_frame=len(slots) + offset + len(digital_words),
                 high_slots=np.array(
@@ -1664,7 +1711,7 @@ class RHXClient(BaseDataSource):
                 continue
             if len(buffer) < block_bytes:
                 return
-            plausible, ticks, counts = self._decode_waveform_block(
+            plausible, ticks, counts, raw = self._decode_waveform_block(
                 buffer, block_bytes, dtype, layout
             )
             if not plausible:
@@ -1679,7 +1726,7 @@ class RHXClient(BaseDataSource):
                 if epoch != self._layout_epoch:
                     buffer.clear()
                     return
-                self._publish_runs(ticks, counts, layout)
+                self._publish_runs(ticks, counts, layout, raw)
             del buffer[:block_bytes]
 
     def _expand_tick(self, tick: int, reference: int) -> tuple[int, bool]:
@@ -1717,7 +1764,8 @@ class RHXClient(BaseDataSource):
         self._clock_id += 1
 
     def _publish_runs(
-        self, ticks: np.ndarray, counts: np.ndarray | None, layout: _WaveformLayout
+        self, ticks: np.ndarray, counts: np.ndarray | None, layout: _WaveformLayout,
+        raw: np.ndarray | None = None,
     ) -> None:
         # 只遍历连续区间，块内跳号不允许错误外推到后续样点。
         cuts = np.flatnonzero(np.diff(ticks) != 1) + 1
@@ -1749,17 +1797,21 @@ class RHXClient(BaseDataSource):
                     # 先取出将被覆盖的块，按其实际长度记缺口（时间戳跳号会切出短块）。
                     self._discard_pending(1)
                     self._pending_dropped_blocks += 1
+                uv = adc_counts_to_uv(
+                    counts[:, lo:hi], self.config.adc_zero_offset, self.config.adc_to_uv_scale
+                )
                 target.push(
                     _ClockedBlock(
                         start,
                         self._sample_rate_hz,
                         np.array(layout.active_channels, dtype=np.int32),
-                        adc_counts_to_uv(
-                            counts[:, lo:hi],
-                            self.config.adc_zero_offset,
-                            self.config.adc_to_uv_scale,
-                        ),
+                        uv,
                         clock_id=self._clock_id,
+                        raw_samples_uv=uv if raw is None else adc_counts_to_uv(
+                            raw[:, lo:hi], self.config.adc_zero_offset, self.config.adc_to_uv_scale
+                        ),
+                        wide_channels=layout.wide_channels,
+                        rail_uv=self._rail_uv,
                     )
                 )
 
@@ -1784,7 +1836,7 @@ class RHXClient(BaseDataSource):
     @staticmethod
     def _decode_waveform_block(
         buffer: bytearray, block_bytes: int, dtype: np.dtype, layout: _WaveformLayout
-    ) -> tuple[bool, np.ndarray, np.ndarray | None]:
+    ) -> tuple[bool, np.ndarray, np.ndarray | None, np.ndarray | None]:
         """在 ``memoryview`` 上零拷贝解包单个数据块，返回的对象不引用原缓冲。"""
         view = memoryview(buffer)
         record = np.frombuffer(view[:block_bytes], dtype=dtype, count=1)
@@ -1792,12 +1844,15 @@ class RHXClient(BaseDataSource):
         timestamps = frames["timestamp"].copy()
         # 大量无序或不合理增量通常表示字宽错误；小的正向缺口按连续段上报。
         if not _timestamps_plausible(timestamps):
-            return False, timestamps, None
+            return False, timestamps, None, None
         if not layout.high_slots.size:
-            return True, timestamps, None
+            return True, timestamps, None, None
         # ascontiguousarray 会产生独立副本，函数返回后缓冲即可安全缩容。
         counts = np.ascontiguousarray(frames["words"][:, layout.high_slots].T)
-        return True, timestamps, counts
+        raw = None
+        if layout.raw_slots is not None:
+            raw = np.ascontiguousarray(frames["words"][:, layout.raw_slots].T)
+        return True, timestamps, counts, raw
 
     def _resync_waveform(self, buffer: bytearray) -> None:
         """丢掉当前对齐错误的字节，定位下一个波形魔数（保留 3 字节以防魔数被切断）。"""
