@@ -1283,6 +1283,8 @@ class MainWindow(QMainWindow):
     def _on_right_tab_changed(self, _index: int) -> None:
         if self.right_tabs.currentWidget() is self.snaps_panel:
             self._refresh_snaps()
+        else:
+            self._last_heatmap_t = 0
 
     def _on_artifact_rejection_toggled(self, checked: bool) -> None:
         self._worker.set_artifact_rejection(bool(checked))
@@ -1623,16 +1625,17 @@ class MainWindow(QMainWindow):
             for ch in select_top_active_channels(rates, len(rates))
             if ch not in excluded and np.isfinite(rates[ch])
         ]
-        panel.update_heatmap(
-            rates,
-            self._state.get_active_channels(),
-            self._group_counts,
-            excluded,
-            statuses,
-            bad,
-            self._ranking,
-            "事件" if by_source else "本地",
-        )
+        if self.right_tabs.currentWidget() is self.row_view_page:
+            panel.update_heatmap(
+                rates,
+                self._state.get_active_channels(),
+                self._group_counts,
+                excluded,
+                statuses,
+                bad,
+                self._ranking,
+                "事件" if by_source else "本地",
+            )
         self.spike_panel.epoch = e
         self.spike_panel.rate_source = "事件" if by_source else "本地"
 

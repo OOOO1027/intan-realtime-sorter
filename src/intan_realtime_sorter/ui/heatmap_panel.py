@@ -160,7 +160,7 @@ class _ChannelBlockCanvas(QWidget):
                 painter.setFont(font)
                 both = (
                     badge and rect.height() >= 27
-                    and rect.width() >= small_metrics.horizontalAdvance(badge) + 4
+                    and rect.width() >= small_metrics.horizontalAdvance(badge) + 7
                 )
                 box = rect.adjusted(0, 0, 0, -12) if both else rect
                 if ch in self.bad_channels:
@@ -170,7 +170,7 @@ class _ChannelBlockCanvas(QWidget):
                 painter.drawText(box, Qt.AlignCenter, number)
                 if both:
                     painter.setFont(small)
-                    box = rect.adjusted(1, rect.height() - 14, -2, 0)
+                    box = rect.adjusted(3, rect.height() - 16, -4, -3)
                     if ch in self.bad_channels:
                         painter.fillRect(box, fill)
                     painter.drawText(box, Qt.AlignRight | Qt.AlignVCenter, badge)
@@ -255,7 +255,6 @@ class HeatmapOverviewPanel(QFrame):
         header_row = QHBoxLayout()
         self._title_label = QLabel("1024 通道总览（32×32）")
         self._title_label.setStyleSheet("font-size: 13px; font-weight: 600;")
-        self._title_label.setWordWrap(True)
         self._summary_label = QLabel("激活: 16 通道")
         self._summary_label.setObjectName("MutedLabel")
         self._summary_label.setWordWrap(True)

@@ -289,6 +289,10 @@ class ChannelSpikeRow(QWidget):
             if i >= len(wanted):
                 if not pane.isHidden():
                     pane.hide()
+                    # 小窗隐藏后，叠加曲线和散点仍在另两个图上，需一起清掉。
+                    self._unit_curve_slots[i].setData([], [])
+                    self._unit_scatter_slots[i].setData([], [])
+                    self._unit_scatter_slots[i].hide()
                 continue
             uid = wanted[i]
             if old_slot_for_uid.get(uid) != i:

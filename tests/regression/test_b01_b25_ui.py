@@ -495,6 +495,8 @@ def test_b08_sealed_channels_do_not_look_live(window: MainWindow) -> None:
     _display(w)
     assert "结束时 1 路" in w.coverage_label.text()
     assert "观察中" not in w.snaps_panel._info_label.text()
+    w.right_tabs.setCurrentWidget(w.row_view_page)
+    w._on_ui_tick()
     assert "观察中" not in w.heatmap_panel._hover_label.text()
     assert w.heatmap_panel._canvas.badge(0) == "1 组"
 
@@ -537,6 +539,8 @@ def test_b10_source_events_are_distinct_from_local_silence(window: MainWindow) -
     w.state.new_epoch("end")
     w.right_tabs.setCurrentIndex(1)
     _display(w)
+    w.right_tabs.setCurrentWidget(w.row_view_page)
+    w._on_ui_tick()
     h = w.heatmap_panel
     assert h._last_rates[0] == 1 and h._canvas.badge(0) == "○"
     assert "本地无峰" in h._hover_label.text()
