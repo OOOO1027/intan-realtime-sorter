@@ -63,6 +63,7 @@ def test_export_freezes_source_filters_and_parameters(tmp_path: Path) -> None:
     assert len(manifest["software"]["commit"]) == 40
     origin = manifest["source"]
     assert origin["kind"] == "simulation"
+    assert "samples" not in origin and "running" not in origin
     assert origin["scenario"] == "pure_noise" and origin["seed"] == 89
     assert origin["detection"]["band_hz"] == [300, 3000]
     first, last = manifest["epochs"][0], manifest["epochs"][-1]

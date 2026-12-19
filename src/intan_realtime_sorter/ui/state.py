@@ -311,6 +311,7 @@ class ChannelRenderSnapshot:
     unit_count: int
     sample_rate_hz: float
     result_label: str = ""
+    unit_totals: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -457,9 +458,11 @@ class ChannelSnippetBuffer:
         default_factory=lambda: deque(maxlen=MAX_DETAIL_SNIPPETS)
     )
     observed_units: set[int] = field(default_factory=set)
+    totals: dict[int, int] = field(default_factory=dict)
     version: int = 0
 
     def append(self, snippet: SpikeSnippet) -> None:
+        self.totals[snippet.unit_id] = self.totals.get(snippet.unit_id, 0) + 1
         self.grid_snippets.append(snippet)
         self.detail_snippets.append(snippet)
         if snippet.unit_id > 0:
@@ -494,6 +497,7 @@ class ChannelSnippetBuffer:
             ),
             maxlen=MAX_DETAIL_SNIPPETS,
         )
+        self.totals = {0: len(self.detail_snippets)}
         self.observed_units.clear()
         self.version += 1
 
@@ -1096,7 +1100,7 @@ class UIStateStore:
             last = self._statistics.displayed_result()
             if last and 0 <= channel_index < len(last.channels):
                 row = last.channels[channel_index]
-                if row.status in ("已屏蔽", "已停止计算", "未观察"):
+                if row.status in ("已屏蔽", "已停止计算", "未观察", "预热"):
                     label = row.status
                 else:
                     good = sum(
@@ -1128,6 +1132,7 @@ class UIStateStore:
                 version=buf.version + tpl_ver,
                 raw_waveforms=raw_waveforms,
                 unit_waveforms=dict(unit_waveforms),
+                unit_totals=buf.totals.copy(),
                 templates=templates,
                 unit_count=len(unit_ids),
                 sample_rate_hz=self._sample_rate_hz,

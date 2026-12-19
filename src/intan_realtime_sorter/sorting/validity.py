@@ -32,6 +32,12 @@ def voltage(block: WaveformBlock) -> np.ndarray:
     return getattr(block, "raw_samples_uv", block.samples_uv)
 
 
+def at_rail(block: WaveformBlock, raw: np.ndarray) -> np.ndarray:
+    """Use the converter endpoints, or the offline ±6.39 mV fallback."""
+    low, high = getattr(block, "rail_uv", (-6390.0, 6390.0))
+    return (raw <= np.float32(low)) | (raw >= np.float32(high))
+
+
 def _runs(indices: np.ndarray, radius: int) -> list[tuple[int, int]]:
     start = previous = int(indices[0])
     out = []
@@ -82,7 +88,7 @@ class RawGuard:
         self._tail = raw[:, max(0, left + x.shape[1] - self.radius) : left + x.shape[1]].copy()
         origin = start - left
         out = []
-        rails = np.abs(raw) >= getattr(block, "rail_uv", 6390.0)
+        rails = at_rail(block, raw)
         for row in np.flatnonzero(rails.any(axis=1)):
             for lo, hi in _runs(np.flatnonzero(rails[row]), self.radius):
                 a, b = max(start, origin + lo), min(end, origin + hi)
@@ -106,7 +112,7 @@ class RawGuard:
                 for k, members in bins.items():
                     if len(members) >= minimum:
                         marked.add(k)
-                    elif k - 1 in bins and len(members | bins[k - 1]) >= minimum:
+                    if k - 1 in bins and len(members | bins[k - 1]) >= minimum:
                         marked.update((k - 1, k))
                 for k in sorted(marked):
                     a = max(start, ceil(k * self.fs / 2000))

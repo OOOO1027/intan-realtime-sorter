@@ -156,3 +156,88 @@ def test_source_filter_warmup_follows_actual_resets(tmp_path: Path) -> None:
         assert before.effective_samples == 106 and after.effective_samples == 128
     finally:
         w.disconnect()
+
+
+def test_slow_source_guards_before_rail(tmp_path: Path) -> None:
+    """A 0.05x file keeps the same ±10 ms guard as unthrottled playback."""
+    from test_b07_replay import _recording
+    from test_rhx_client import _wait_until
+
+    from devtools.replay_source import RHDReplaySource
+
+    root = _recording(tmp_path)
+    x = np.zeros(512, "<i2")
+    x[65] = -600
+    x[292] = 32767
+    x.tofile(root / "amplifier.dat")
+    np.arange(len(x), dtype="<i4").tofile(root / "time.dat")
+    w = _worker(1)
+    try:
+        w.connect(RHDReplaySource(root, speed=0.05, bandpass=False))
+        w.start_acquisition()
+        assert _wait_until(lambda: not w.is_running, 3)
+        (e,) = w.state.statistics_copy().epochs
+        assert not e.skipped_samples and not e.effective_samples
+        assert e.discards[0].timestamp_sample == 65 and "近轨" in e.discards[0].reason
+    finally:
+        w.disconnect()
+
+
+@pytest.mark.parametrize("first", [4, 8])
+def test_guard_when_one_bin_alone_is_sufficient(first: int) -> None:
+    """An independently sufficient bin cannot hide the earlier side of a jump."""
+    w = _worker(16)
+    w.set_artifact_rejection(True)
+    x = np.zeros((16, 256), "f")
+    x[:first, 108] = -150
+    x[first:12, 121] = -150
+    w._ingest([(0, _block(x))], [], _ManualSource(), False)
+    (e,) = w.state.statistics_copy().epochs
+    assert e.suppressed_samples == 30 and e.suppressed_count == 1
+    assert e.suppressed_peaks == 12 and not e.events
+
+
+def test_buffer_survives_lookahead_failure() -> None:
+    """Do not lose a borrowed packet if reading the rest of its guard fails."""
+    from test_rhx_client import _wait_until
+
+    source = _ManualSource()
+    w = _worker(1)
+    packets = iter([[_block(np.zeros((1, 128), "f"), i)] for i in (0, 128)])
+
+    def poll(max_blocks: int) -> list[WaveformBlock]:
+        """Fail while building the future neighborhood of the first packet."""
+        if sample := next(packets, None):
+            return sample
+        raise OSError("guard interrupted")
+
+    source.poll_waveform_blocks = poll
+    try:
+        w.connect(source)
+        w.start_acquisition()
+        assert _wait_until(lambda: not w.is_running, 3)
+        (epoch,) = w.state.statistics_copy().epochs
+        assert "guard interrupted" in w.state.get_status_snapshot().last_error
+        assert epoch.end_sample == epoch.effective_samples == 256
+    finally:
+        w.disconnect()
+
+
+def test_replay_uses_signed_adc_endpoints(tmp_path: Path) -> None:
+    """Only the extreme ADC codes reach the two slightly asymmetric rails."""
+    from test_b07_replay import _recording
+
+    from devtools.replay_source import RHDReplaySource
+
+    root = _recording(tmp_path)
+    data = np.zeros(128, "<i2")
+    data[2:6] = [-32768, -32767, 32766, 32767]
+    data.tofile(root / "amplifier.dat")
+    source = RHDReplaySource(root, speed=0, bandpass=False)
+    try:
+        source.connect()
+        source.start_acquisition()
+        b = source.poll_waveform_blocks(1)[0]
+        assert OnlinePreprocessor(30000, {}).process(b)[0].saturated == {0: 2}
+    finally:
+        source.disconnect()

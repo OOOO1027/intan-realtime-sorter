@@ -691,6 +691,15 @@ class AcquisitionWorker:
             return float(source.playback_seconds())
         return -1.0
 
+    def source_label(self) -> str:
+        """Use only confirmed connection metadata when describing an RHX stream."""
+        source = getattr(self, "_source_info", {})
+        if source.get("kind") == "rhx":
+            mode = source.get("mode")
+            name = {"live": "实测", "simulation": "仿真", "playback": "回放"}
+            return "RHX " + name.get(mode, "模式未知")
+        return {"simulation": "仿真", "replay": "回放"}.get(source.get("kind"), "RHX")
+
     def detection_band(self) -> dict:
         """Return the connection-time band without a command from the UI."""
         return dict(getattr(self, "_source_info", {}).get("detection", {}))
@@ -1050,6 +1059,7 @@ class AcquisitionWorker:
                         if self.controls is None or not self.controls.is_busy("channels"):
                             self._sync_source_channels(source)
                 packet, upcoming = upcoming or read(max_blocks=32), []
+                late = self._stop_event.is_set()
                 blocks = packet if clocked else self._tag_waveforms(packet, source)
                 try:
                     if hasattr(source, "poll_clocked_events"):
@@ -1064,7 +1074,13 @@ class AcquisitionWorker:
                 future = []
                 read_error = None
                 if blocks and not getattr(source, "at_pass_end", False):
-                    deadline = time.monotonic() + 0.02
+                    # RHX 要等下一批通过布局核对。慢放文件按采样时钟等足保护窗。
+                    # 仅有处理后电压的外接块未携带原始数据流的运行信息。
+                    timed = hasattr(source, "at_pass_end") or (
+                        connection is not None and hasattr(blocks[-1][1], "raw_samples_uv")
+                    )
+                    speed = getattr(source, "speed", 1) or 1
+                    idle = time.monotonic() + max(0.15, 0.03 / speed)
                     while not self._stop_event.is_set():
                         try:
                             upcoming.extend(read(max_blocks=32 - len(upcoming)))
@@ -1083,7 +1099,9 @@ class AcquisitionWorker:
                                 or sum(b.samples_uv.shape[1] for b in future) >= self._guard.radius
                             ):
                                 break
-                        if time.monotonic() >= deadline:
+                        if not source.is_connected() or (
+                            not timed and time.monotonic() >= idle
+                        ) or getattr(source, "connection_state", None) == "部分数据流中断":
                             break
                         self._stop_event.wait(0.001)
                     if upcoming:
@@ -1096,17 +1114,16 @@ class AcquisitionWorker:
                     if blocks and connection is None:
                         self._state.set_connection_state(connected=True, running=True)
                     if blocks or events:
-                        self._ingest(blocks, events, source, stopping, lookahead, future)
+                        self._ingest(blocks, events, source, late, lookahead, future)
                     if not blocks and (events or connection == "部分数据流中断"):
                         self._state.update_metrics(None, source.get_dropped_count())
-                    if read_error is not None:
-                        self._state.set_error(f"读取波形异常：{read_error}")
-                        break
                     ended = not upcoming and bool(getattr(source, "ended", False))
-                    if ended or stopping:
+                    if ended or stopping or read_error is not None:
                         if upcoming:
                             rest = upcoming if clocked else self._tag_waveforms(upcoming, source)
-                            self._ingest(rest, [], source, stopping=True)
+                            self._ingest(rest, [], source, stopping=late)
+                        if read_error is not None:
+                            self._state.set_error(f"读取波形异常：{read_error}")
                         break
                     self._handle_calibration_step()
                 if not blocks and not events:
@@ -1223,7 +1240,7 @@ class AcquisitionWorker:
                 "reference": "good_channel_median" if self._pre.car else "none",
                 "mask_bad_channels": self._pre.mask_bad_channels,
                 "suppress_synchronous": self._reject_coincident_artifacts,
-                "rail_uv": getattr(self, "_source_info", {}).get("rail_uv", 6390.0),
+                "rail_uv": getattr(self, "_source_info", {}).get("rail_uv", (-6390, 6390)),
                 "saturated_fraction": 0.001, "rail_padding_ms": 10,
                 "jump_uv_per_sample": 100, "bin_ms": 0.5,
                 "minimum_channels": 8, "minimum_fraction": 0.5,

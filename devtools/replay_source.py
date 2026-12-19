@@ -115,7 +115,7 @@ class _ClockedSource(BaseDataSource):
     def get_source_info(self) -> dict:
         """Return non-identifying stream metadata."""
         return dict(
-            self.rx_stats(),
+            speed=self.speed,
             source=self._meta.source_name,
             num_channels=self._meta.num_channels,
             sample_rate_hz=self._fs,
@@ -235,7 +235,7 @@ class _ReplayBlock(WaveformBlock):
 
     raw_samples_uv: np.ndarray
     filter_reset_samples: int = 0
-    rail_uv: float = 32767 * 0.195
+    rail_uv: tuple[float, float] = (-32768 * 0.195, 32767 * 0.195)
 
 
 class RHDReplaySource(_ClockedSource):
@@ -381,7 +381,7 @@ class RHDReplaySource(_ClockedSource):
             duration_s=self._length / self._fs,
             loop=self.loop,
             kind="replay",
-            rail_uv=32767 * 0.195,
+            rail_uv=(-32768 * 0.195, 32767 * 0.195),
             files=self._files,
             rhx_settings=self._settings,
             detection={

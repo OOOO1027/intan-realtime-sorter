@@ -9,7 +9,7 @@ import numpy as np
 from scipy import signal
 
 from ..core.types import WaveformBlock
-from .validity import Interval, settling_samples, voltage
+from .validity import Interval, at_rail, settling_samples, voltage
 
 
 def classify_channel_impedance(mag_ohm: float, phase_deg: float) -> str:
@@ -24,7 +24,7 @@ def classify_channel_impedance(mag_ohm: float, phase_deg: float) -> str:
 
 
 def _saturation(block: WaveformBlock, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
-    rails = np.abs(voltage(block)) >= getattr(block, "rail_uv", 6390.0)
+    rails = at_rail(block, voltage(block))
     counts = np.count_nonzero(rails[:, start:end], axis=1)
     # 判定单位是原处理块，测噪声在块中途换秒时不能改变分母。
     total = counts if end - start == rails.shape[1] else np.count_nonzero(rails, axis=1)
