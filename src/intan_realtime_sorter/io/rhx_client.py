@@ -2021,32 +2021,32 @@ class RHXClient(BaseDataSource):
             self._warn_resync("波形", self._waveform_resync_bytes)
 
     def _stamp_spike(self, tick: int) -> tuple[int | None, int]:
-        with self._publish_lock:
-            # 5001 还可能送来旧波形。即使新事件已超过旧段末尾，也不能归入旧段。
-            if self._spike_rewound:
-                return None, tick
-            reference = max(self._max_spike_sample, self._next_sample or -1)
-            timestamp, reset = (
-                self._expand_tick(tick, reference) if reference >= 0 else (tick, False)
-            )
-            if timestamp < 0:
-                # 早于本次可展开的起点，保留原始值待确认，不影响本轮边界。
-                return None, tick
-            # 5001 先切段时，5002 看到回退或走出重叠区才算追上。此前只更新旧参照。
-            prior = self._spike_before_wave_reset
-            if prior is not None and not reset:
-                if timestamp < self._previous_end and timestamp + RHX_FRAMES_PER_BLOCK > prior:
-                    self._spike_before_wave_reset = max(prior, timestamp)
-                    return None, timestamp
-                self._spike_before_wave_reset = None
-            # 容许同一块内各道的事件乱序。跨块回退先隔离，段号只由波形推进。
-            if reset or timestamp + RHX_FRAMES_PER_BLOCK <= self._max_spike_sample:
-                self._mark_overlap()
-                self._spike_rewound = True
+        # 调用方按小批持有发布锁，仍按到达顺序逐条判定时钟回退。
+        # 5001 还可能送来旧波形。即使新事件已超过旧段末尾，也不能归入旧段。
+        if self._spike_rewound:
+            return None, tick
+        reference = max(self._max_spike_sample, self._next_sample or -1)
+        timestamp, reset = (
+            self._expand_tick(tick, reference) if reference >= 0 else (tick, False)
+        )
+        if timestamp < 0:
+            # 早于本次可展开的起点，保留原始值待确认，不影响本轮边界。
+            return None, tick
+        # 5001 先切段时，5002 看到回退或走出重叠区才算追上。此前只更新旧参照。
+        prior = self._spike_before_wave_reset
+        if prior is not None and not reset:
+            if timestamp < self._previous_end and timestamp + RHX_FRAMES_PER_BLOCK > prior:
+                self._spike_before_wave_reset = max(prior, timestamp)
                 return None, timestamp
-            self._max_spike_sample = max(self._max_spike_sample, timestamp)
-            clock = None if timestamp < self._previous_end else self._clock_id
-            return clock, timestamp
+            self._spike_before_wave_reset = None
+        # 容许同一块内各道的事件乱序。跨块回退先隔离，段号只由波形推进。
+        if reset or timestamp + RHX_FRAMES_PER_BLOCK <= self._max_spike_sample:
+            self._mark_overlap()
+            self._spike_rewound = True
+            return None, timestamp
+        self._max_spike_sample = max(self._max_spike_sample, timestamp)
+        clock = None if timestamp < self._previous_end else self._clock_id
+        return clock, timestamp
 
     def _consume_spikes(self, buffer: bytearray) -> None:
         """按 14 字节定长块向量化解包，命中未知通道名时跳过并告警。"""
@@ -2055,14 +2055,18 @@ class RHXClient(BaseDataSource):
                 self._resync_spikes(buffer)
                 continue
             consumed, events = self._decode_spike_chunks(
-                buffer, len(buffer) // RHX_SPIKE_CHUNK_BYTES
+                buffer, min(len(buffer) // RHX_SPIKE_CHUNK_BYTES, RHX_FRAMES_PER_BLOCK)
             )
             if consumed == 0:
                 self._resync_spikes(buffer)
                 continue
-            for tick, channel_index, spike_id in events:
-                clock, timestamp = self._stamp_spike(tick)
-                self._spike_buffer.push((clock, SpikeEvent(timestamp, channel_index, spike_id)))
+            # 一次最多处理 128 条，避免大包长时间挡住波形时钟推进。
+            batch = []
+            with self._publish_lock:
+                for tick, channel_index, spike_id in events:
+                    clock, timestamp = self._stamp_spike(tick)
+                    batch.append((clock, SpikeEvent(timestamp, channel_index, spike_id)))
+                self._spike_buffer.push_many(batch)
             del buffer[:consumed]
 
     def _decode_spike_chunks(
@@ -2081,11 +2085,11 @@ class RHXClient(BaseDataSource):
             chunks = chunks[:count]
 
         events: list[tuple[int, int, int]] = []
-        for chunk in chunks:
-            spike_id = int(chunk["spike_id"])
+        # 一次转为原生字段，避免逐条构造 NumPy 结构化标量。
+        for _, raw_name, tick, spike_id in chunks.tolist():
             if spike_id == RHX_SPIKE_ID_NONE:
                 continue
-            raw_name = bytes(chunk["native_name"]).split(b"\x00", 1)[0]
+            raw_name = raw_name.split(b"\x00", 1)[0]
             channel_index = self._raw_name_to_index.get(raw_name)
             if channel_index is None:
                 self._spike_unknown_events += 1
@@ -2093,7 +2097,7 @@ class RHXClient(BaseDataSource):
                     self._unknown_spike_names.add(raw_name)
                     self._queue_warning(f"收到未知通道的 Spike 事件并已丢弃：{raw_name!r}")
                 continue
-            events.append((int(chunk["timestamp"]), channel_index, spike_id))
+            events.append((tick, channel_index, spike_id))
         return count * RHX_SPIKE_CHUNK_BYTES, events
 
     def _resync_spikes(self, buffer: bytearray) -> None:
