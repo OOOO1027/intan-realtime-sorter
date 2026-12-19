@@ -180,6 +180,11 @@ def export_session_bundle(output_dir: str | Path, report: SessionSnapshot) -> Pa
                     losses=dict(e.losses),
                 )
             )
+        if any(e.rhx_lag is not None for e in report.epochs):
+            for row, e in zip(summaries, report.epochs, strict=True):
+                row["rhx_lag"] = (
+                    dict(zip(("last_s", "max_s", "warning"), e.rhx_lag)) if e.rhx_lag else {}
+                )
         if summaries:
             summary = writer("summary", list(summaries[0]))
             for item in summaries:

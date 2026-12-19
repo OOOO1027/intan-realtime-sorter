@@ -168,6 +168,7 @@ class EpochSnapshot:
     suppressed_peaks: int = 0
     voltage_inputs: tuple[tuple[int, tuple[int, ...], tuple[int, ...]], ...] = ()
     valid_samples: int | None = None
+    rhx_lag: tuple[float, float, str] | None = None
 
     _unit_index: Mapping[int, tuple[UnitSummary, ...]] | None = field(
         default=None, init=False, repr=False, compare=False
@@ -591,6 +592,7 @@ class _Epoch:
     harmonics: list[tuple[int, tuple[float, ...]]] = field(default_factory=list)
     input_peaks: int = 0
     losses: Counter = field(default_factory=Counter)
+    rhx_lag: tuple[float, float, str] | None = None
     layout: ChannelLayout = ChannelLayout()
     settings: str = "{}"
 
@@ -844,6 +846,10 @@ class SessionStatisticsEngine:
     def record_losses(self, stats: dict) -> None:
         """Keep ingress diagnostics separate by stream and unit."""
         e = self.current
+        if "lag_s" in stats:
+            lag = float(stats["lag_s"])
+            _, peak, warning = e.rhx_lag or (0.0, 0.0, "")
+            e.rhx_lag = (lag, max(peak, lag), stats.get("lag_warning") or warning)
         if "spike_channels" in stats:
             channels = frozenset(stats["spike_channels"])
             if e.rhx_channels is not None:
@@ -1320,7 +1326,7 @@ class SessionStatisticsEngine:
             ),
             tuple(e.discards), e.warmup_remaining, e.suppressed_count,
             e.suppressed_samples, e.suppressed_peaks,
-            tuple(e.voltage_inputs), e.valid_samples,
+            tuple(e.voltage_inputs), e.valid_samples, e.rhx_lag,
         )
 
     def new_epoch(
