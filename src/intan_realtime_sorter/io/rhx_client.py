@@ -1916,9 +1916,7 @@ class RHXClient(BaseDataSource):
                 continue
             if len(buffer) < block_bytes:
                 return
-            ticks, cuts, high, raw = self._decode_waveform_block(
-                buffer, block_bytes, dtype, layout
-            )
+            ticks, cuts, high, raw = self._decode_waveform_block(buffer, dtype, layout)
             if cuts is None:
                 # 布局切换、半截数据或其它来源的字干扰：丢弃当前魔数后重新对齐。
                 self._waveform_resync_streak += 1
@@ -2035,24 +2033,23 @@ class RHXClient(BaseDataSource):
             del gaps[:-256]
 
     def _decode_waveform_block(
-        self, buffer: bytearray, block_bytes: int, dtype: np.dtype, layout: _WaveformLayout
+        self, buffer: bytearray, dtype: np.dtype, layout: _WaveformLayout
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """解包并在取发布锁前转换电压。返回的数组均不引用原缓冲。"""
-        record = np.frombuffer(memoryview(buffer)[:block_bytes], dtype=dtype, count=1)
-        frames = record["frames"][0]
+        frames = np.frombuffer(buffer, dtype=dtype, count=1)["frames"][0]
         ticks = frames["timestamp"].copy()
         # uint32 差值自然回绕。仍要求至少 95% 的相邻帧连续，复用跳点切段。
         cuts = np.flatnonzero(np.diff(ticks) != 1) + 1
+        high = raw = None
         if len(cuts) * 20 > len(ticks) - 1:
-            return ticks, None, None, None
-        if not layout.high_slots.size:
-            return ticks, cuts, None, None
-        words = frames["words"]
-        zero, scale = self.config.adc_zero_offset, self.config.adc_to_uv_scale
-        high = adc_counts_to_uv(words[:, layout.high_slots].T, zero, scale)
-        raw = None
-        if layout.raw_slots is not None:
-            raw = adc_counts_to_uv(words[:, layout.raw_slots].T, zero, scale)
+            cuts = None
+        elif layout.high_slots.size:
+            zero, scale = self.config.adc_zero_offset, self.config.adc_to_uv_scale
+            high = adc_counts_to_uv(frames["words"][:, layout.high_slots].T, zero, scale)
+            if layout.raw_slots is not None:
+                raw = adc_counts_to_uv(frames["words"][:, layout.raw_slots].T, zero, scale)
+        # 调试器或采样器可能保留整个栈帧，必须先释放对可变字节缓冲的导出。
+        del frames
         return ticks, cuts, high, raw
 
     def _resync_waveform(self, buffer: bytearray) -> None:
@@ -2137,20 +2134,17 @@ class RHXClient(BaseDataSource):
         self, buffer: bytearray, count: int
     ) -> tuple[int, list[tuple[int, int, int]]]:
         """在 ``memoryview`` 上零拷贝解析事件块，返回 ``(已消费字节数, 事件列表)``。"""
-        view = memoryview(buffer)
-        chunks = np.frombuffer(
-            view[: count * RHX_SPIKE_CHUNK_BYTES], dtype=_SPIKE_CHUNK_DTYPE, count=count
-        )
+        chunks = np.frombuffer(buffer, dtype=_SPIKE_CHUNK_DTYPE, count=count)
         valid = chunks["magic"] == RHX_SPIKE_MAGIC_NUMBER
         if not valid.all():
             count = int(np.argmax(~valid))
-            if count == 0:
-                return 0, []
             chunks = chunks[:count]
 
+        # 一次转为原生字段，避免逐条构造 NumPy 标量，释放视图后即可缩容。
+        rows = chunks.tolist()
+        del chunks
         events: list[tuple[int, int, int]] = []
-        # 一次转为原生字段，避免逐条构造 NumPy 结构化标量。
-        for _, raw_name, tick, spike_id in chunks.tolist():
+        for _, raw_name, tick, spike_id in rows:
             if spike_id == RHX_SPIKE_ID_NONE:
                 continue
             raw_name = raw_name.split(b"\x00", 1)[0]
