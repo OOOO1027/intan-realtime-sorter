@@ -266,3 +266,37 @@ def test_brief_consumer_pause_does_not_evict_spikes(monkeypatch: pytest.MonkeyPa
     assert [s.timestamp for s in client.poll_spike_events()] == [4, 5]
     assert client._spike_buffer.dropped_count == 1
     assert q.qsize() == q.maxsize - 1
+
+
+def test_wave_release_gives_spikes_a_turn_without_skipping_blocks() -> None:
+    """Yield between waveform batches under pressure and drain the full tail on stop."""
+    client = RHXClient()
+    client._num_channels = 1
+    client._sample_rate_hz = 30000
+    client._active_channels = [0]
+    client._band_flags = {0: {"high": True}}
+    client._raw_name_to_index = {b"A-000": 0}
+    client._rebuild_layout()
+    data = np.zeros(128, dtype=rhx_client.waveform_block_dtype(1))
+    data["magic"] = 0x2EF07A08
+    data["frames"]["timestamp"] = np.arange(128 * 128).reshape(128, 128)
+    client._consume_waveform(bytearray(data.tobytes()))
+    packet = struct.pack("<I5sIB", 0x3AE2710F, b"A-000", 100, 1)
+    client._consume_spikes(bytearray(packet * 8192))
+    client._running = True
+    out = client.poll_waveform_blocks(32)
+    assert len(out) == 8
+    assert len(client.poll_spike_events()) == 4096
+    out.extend(client.poll_waveform_blocks(32))
+    assert len(out) == 24
+    out.extend(client.poll_waveform_blocks(2))
+    assert len(out) == 26
+    assert len(client.poll_spike_events()) == 4096
+    out.extend(client.poll_waveform_blocks(32))
+    assert len(out) == 58
+    client._consume_spikes(bytearray(packet * 8192))
+    client._running = False
+    out.extend(client.poll_waveform_blocks(70))
+    assert [b.timestamp_start for b in out] == list(range(0, 128 * 128, 128))
+    assert len(client.poll_spike_events(8192)) == 8192
+    assert client.get_dropped_count() == client._spike_buffer.dropped_count == 0
