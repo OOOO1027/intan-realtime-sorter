@@ -275,7 +275,7 @@ class _ClockedBlock(WaveformBlock):
     clock_id: int
     raw_samples_uv: np.ndarray
     wide_channels: tuple[int, ...]
-    rail_uv: float
+    rail_uv: tuple[float, float]
 
 
 class RHXClient(BaseDataSource):
@@ -404,23 +404,33 @@ class RHXClient(BaseDataSource):
 
     def get_source_info(self) -> dict:
         """Describe the connection without changing the upstream filter or output."""
+        if self._playback:
+            mode = "playback"
+        elif self._synthetic:
+            mode = "simulation"
+        elif self._playback is False and self._synthetic is False:
+            mode = "live"
+        else:
+            mode = "unknown"
         return {
-            "kind": "rhx", "host": self.config.host,
+            "kind": "rhx", "mode": mode, "host": self.config.host,
             "command_port": self.config.command_port,
             "waveform_port": self.config.waveform_port,
             "spike_port": self.config.spike_port,
             "read_only": self.config.read_only, "version": self._version,
             "controller": self._controller_type, "rhx_settings": self._rhx_settings.copy(),
-            "detection": {"provider": "RHX", "band": "HIGH"},
+            "detection": {
+                "provider": "RHX", "band": "HIGH", "highpass_hz": self._rhx_settings["highpass_hz"],
+            },
             "rail_uv": self._rail_uv,
             "raw_policy": "WIDE where enabled, else received HIGH",
         }
 
     @property
-    def _rail_uv(self) -> float:
-        return min(self.config.adc_zero_offset, 65535 - self.config.adc_zero_offset) * abs(
-            self.config.adc_to_uv_scale
-        )
+    def _rail_uv(self) -> tuple[float, float]:
+        zero, scale = self.config.adc_zero_offset, self.config.adc_to_uv_scale
+        a, b = -zero * scale, (65535 - zero) * scale
+        return min(a, b), max(a, b)
 
     def connect(self) -> AcquisitionMetadata:
         """连接 5000 命令端口，读取采样率、控制器类型、通道表与检测阈值。"""
@@ -444,10 +454,13 @@ class RHXClient(BaseDataSource):
             self._sample_rate_hz = sample_rate
             # 每项都有 runmode 哨兵。旧版本不认识的字段保留空值。
             read = self._probe_parameter
+            flags = {"true": True, "false": False}
+            self._synthetic = flags.get((read("synthetic") or "").lower())
+            self._playback = flags.get((read("playback") or "").lower())
             dsp = read("dspenabled")
             self._version = read("version")
             self._rhx_settings = {
-                "dsp_enabled": {"true": True, "false": False}.get((dsp or "").lower()),
+                "dsp_enabled": flags.get((dsp or "").lower()),
                 "dsp_cutoff_hz": _parse_number(read("actualdspcutofffreqhertz")),
                 "lower_hz": _parse_number(read("actuallowerbandwidthhertz")),
                 "upper_hz": _parse_number(read("actualupperbandwidthhertz")),
