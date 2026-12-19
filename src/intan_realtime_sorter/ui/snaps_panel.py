@@ -323,6 +323,7 @@ class TDTSnapsWorkbench(QFrame):
 
         plot = pg.PlotWidget()
         plot.setBackground(BG_PLOT)
+        plot.setMinimumSize(50, 42)
         plot.hideAxis("left")
         plot.hideAxis("bottom")
         plot.setMouseEnabled(x=False, y=False)
