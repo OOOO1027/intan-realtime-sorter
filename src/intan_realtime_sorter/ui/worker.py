@@ -1174,6 +1174,8 @@ class AcquisitionWorker:
         started = time.perf_counter()
         snippets = []
         templates = None
+        # 文件已读出的批次属于本圈。停止后只结清这些数据，不再读下一圈。
+        stopping = stopping and not getattr(source, "finish_read_on_stop", False)
         skip = "停止后尚未派发" if stopping else ""
         parts, single = [], []
         if not stopping:

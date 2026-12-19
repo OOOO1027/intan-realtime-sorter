@@ -222,6 +222,7 @@ class RHDReplaySource(_ClockedSource):
     """Stream traditional or directory recordings through read-only memory maps."""
 
     fit_on_peak_count = True
+    finish_read_on_stop = True
 
     def __init__(
         self, path: str | Path, speed: float = 1.0, loop: bool = False, bandpass: bool = True
