@@ -26,17 +26,21 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
+import os
 import queue
 import re
 import select
 import socket
+import sys
 import threading
 import time
 from bisect import bisect_left
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -131,6 +135,51 @@ class RHXConnectionError(RuntimeError):
 
 class RHXProtocolError(RuntimeError):
     """收到与 Intan RHX TCP 协议约定不符的数据。"""
+
+
+# GC 和微软 OpenMP 均作用于本进程。多个接收会话共用，最后一个退出时恢复。
+_receiver_lock = threading.Lock()
+_receiver_count = 0
+_restore_limits = ExitStack()
+
+
+@contextmanager
+def _receiver_limits() -> Iterator[None]:
+    """仅在 Windows 实时接收期间减少小批计算抢核及批内反复回收。"""
+    global _receiver_count
+    if sys.platform != "win32":
+        yield
+        return
+
+    with _receiver_lock:
+        if not _receiver_count:
+            if "OMP_NUM_THREADS" not in os.environ:
+                try:
+                    from threadpoolctl import ThreadpoolController
+
+                    pool = ThreadpoolController().select(prefix="vcomp")
+                    limit = pool.limit(limits=1)
+                    _restore_limits.callback(limit.restore_original_limits)
+                except (ImportError, OSError):
+                    logger.warning("无法限制 OpenMP 并行度，沿用原设置", exc_info=True)
+            # 一轮最多 4096 个事件，解码、标时及交接会产生多份短命对象。
+            # 只调整默认阈值，自动回收一直开启，不增加队列容量。
+            if gc.isenabled() and gc.get_threshold() == (700, 10, 10):
+                gc.set_threshold(16384, 10, 10)
+
+                def restore_gc() -> None:
+                    if gc.get_threshold() == (16384, 10, 10):
+                        gc.set_threshold(700, 10, 10)
+
+                _restore_limits.callback(restore_gc)
+        _receiver_count += 1
+    try:
+        yield
+    finally:
+        with _receiver_lock:
+            _receiver_count -= 1
+            if not _receiver_count:
+                _restore_limits.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1159,6 +1208,7 @@ class RHXClient(BaseDataSource):
             larger.push(block)
         self._pending_blocks = larger
 
+    @_receiver_limits()
     def _layout_loop(self) -> None:
         """Check RHX from a separate control thread, never from a socket reader."""
         # 每批记录发查询前的块序号。只有它之后核过所有原采样字，才能放行它之前的块。
