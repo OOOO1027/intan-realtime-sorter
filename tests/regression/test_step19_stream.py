@@ -233,3 +233,36 @@ def test_decoders_release_buffer_with_live_stack_frames(monkeypatch: pytest.Monk
     assert len(frames) >= 2 and not wave and not events
     assert client.poll_waveform_blocks()[0].timestamp_start == 0
     assert client.poll_spike_events()[0].timestamp == 100
+
+
+def test_brief_consumer_pause_does_not_evict_spikes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use idle raw queue space during a pause but keep eviction under sustained load."""
+    client = RHXClient(RHXConnectionConfig(spike_buffer_capacity=2))
+    client._raw_name_to_index = {b"A-000": 0}
+    client._running = True
+
+    def packet(tick: int) -> bytearray:
+        return bytearray(struct.pack("<I5sIB", 0x3AE2710F, b"A-000", tick, 1))
+
+    client._consume_spikes(packet(1))
+    assert client.poll_spike_events()[0].timestamp == 1
+    client._consume_spikes(packet(2) + packet(3))
+    polled = []
+
+    def drain(timeout: float) -> bool:
+        assert not client._publish_lock.locked()
+        assert timeout <= 0.01
+        polled.extend(client.poll_spike_events(1))
+        return False
+
+    monkeypatch.setattr(client._stop_event, "wait", drain)
+    client._consume_spikes(packet(4))
+    assert [s.timestamp for s in polled] == [2]
+    assert client._spike_buffer.dropped_count == 0
+    q = client._spike_raw_queue
+    for _ in range(q.maxsize - 1):
+        client._enqueue_raw(q, bytes(packet(6)), "Spike")
+    client._consume_spikes(packet(5))
+    assert [s.timestamp for s in client.poll_spike_events()] == [4, 5]
+    assert client._spike_buffer.dropped_count == 1
+    assert q.qsize() == q.maxsize - 1
