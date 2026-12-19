@@ -117,6 +117,7 @@ def test_b10_four_states_have_different_marks(window: MainWindow) -> None:
     w = window
     w.state.set_signal_metadata({0: (2e6, -70)}, False)
     w.worker._pre.classes[0] = "open"
+    w.worker.set_global_threshold(-50)
     w.worker._ingest([(0, _block([0, 1, 3], n=128))], [], w.worker._source, False)
     w.state.set_active_channels([0, 1])
     _display(w)

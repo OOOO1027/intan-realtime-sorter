@@ -16,10 +16,10 @@ BORDER_COLOR = "#C8C8C8"
 PLOT_BORDER = "#8A8A8A"
 TEXT_PRIMARY = "#000000"
 TEXT_MUTED = "#555555"
-ACCENT_PRIMARY = "#0067C0"
-ACCENT_SUCCESS = "#107C10"
-ACCENT_WARNING = "#B35A00"
-ACCENT_DANGER = "#C42B1C"
+ACCENT_PRIMARY = "#005DB4"
+ACCENT_SUCCESS = "#003D3D"
+ACCENT_WARNING = "#8C4A00"
+ACCENT_DANGER = "#751878"
 # 黑底绘图区里的前景（坐标轴/刻度文字）与次要文字颜色
 PLOT_FG = "#D0D0D0"
 PLOT_MUTED = "#9A9A9A"
@@ -27,16 +27,10 @@ PLOT_MUTED = "#9A9A9A"
 RAW_SPIKE_RGBA: tuple[int, int, int, int] = (60, 60, 60, 110)
 UNSORTED_NOISE_RGBA: tuple[int, int, int, int] = (110, 110, 110, 120)
 
-# 黑底绘图区上可读的单元配色：黄 / 红 / 青 / 绿 / 粉 / 橙 / 紫 / 青绿
+# 黑底组色同时用形状编码，含 U0 在内检查两种红绿色觉缺陷。
 UNIT_COLORS: tuple[str, ...] = (
-    "#E8B000",
-    "#E53935",
-    "#00ACC1",
-    "#43A047",
-    "#EC407A",
-    "#FB8C00",
-    "#9C27B0",
-    "#26A69A",
+    "#E8B000", "#30D9FF", "#775CF9", "#D4FC9F",
+    "#688000", "#8070A0", "#68A0F8", "#A0D0A0",
 )
 
 
@@ -88,15 +82,17 @@ def get_unit_color_rgba(unit_id: int, alpha: int = 255) -> tuple[int, int, int, 
 
 
 def build_heatmap_lut() -> np.ndarray:
-    """构建 256×4 uint8 电生理热图色带：白 -> 浅黄 -> 橙 -> 红 -> 深红。"""
+    """构建 256×4 uint8 电生理热图色带：白、浅黄、橙、灰、暗紫。"""
     stops = np.array(
         [
-            [0.00, 255, 255, 255, 255],
-            [0.20, 255, 247, 204, 255],
-            [0.45, 254, 217, 118, 255],
-            [0.70, 253, 141, 60, 255],
-            [0.88, 227, 26, 28, 255],
-            [1.00, 153, 0, 13, 255],
+            [0, 255, 255, 255, 255],
+            [1/7, 255, 229, 138, 255],
+            [2/7, 249, 189, 111, 255],
+            [3/7, 231, 146, 103, 255],
+            [4/7, 133, 133, 133, 255],
+            [5/7, 104, 104, 104, 255],
+            [6/7, 93, 57, 77, 255],
+            [1, 54, 13, 34, 255],
         ],
         dtype=np.float32,
     )
@@ -104,7 +100,8 @@ def build_heatmap_lut() -> np.ndarray:
     grid = np.linspace(0.0, 1.0, 256, dtype=np.float32)
     lut = np.empty((256, 4), dtype=np.uint8)
     for ch in range(4):
-        lut[:, ch] = np.clip(np.interp(grid, positions, stops[:, ch + 1]), 0, 255).astype(np.uint8)
+        values = np.interp(grid, positions, stops[:, ch + 1])
+        lut[:, ch] = np.clip(values, 0, 255).round().astype(np.uint8)
     return lut
 
 

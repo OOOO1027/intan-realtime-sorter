@@ -335,7 +335,8 @@ class MainWindow(QMainWindow):
         self.artifact_reject_check = QCheckBox("抑制同步伪迹")
         self.artifact_reject_check.setChecked(False)
         self.artifact_reject_check.setToolTip(
-            "屏蔽 ±0.3 ms 内跨越 ≥50% 观测通道（至少 8 通道）的同步刺激/共模伪迹"
+            "相同或相邻 0.5 ms 箱内，至少一半有效道且不少于 8 道电压同步跳变 ≥100 µV。\n"
+            "关闭时只标记，开启后剔除峰并扣除时长。切换会新开分段。"
         )
         self.artifact_reject_check.toggled.connect(self._on_artifact_rejection_toggled)
         row1.addWidget(self.artifact_reject_check)
@@ -400,6 +401,12 @@ class MainWindow(QMainWindow):
         self.grade_label.hide()
         reception = QHBoxLayout()
         reception.addWidget(self.source_label, 1)
+        self.band_label = QLabel("检测频带 待连接")
+        self.warmup_label = QLabel("预热 待开始")
+        self.warmup_label.setToolTip("等待滤波稳定及首次有效噪声估计。估计失败时等待下一秒。")
+        reception.addWidget(self.band_label)
+        reception.addSpacing(10)
+        reception.addWidget(self.warmup_label)
         reception.addWidget(self.grade_label)
 
         results = QHBoxLayout()
@@ -533,7 +540,7 @@ class MainWindow(QMainWindow):
         self.latency_label = QLabel("批计算耗时: 0.00 ms")
         self.latency_label.setToolTip("ms 表示毫秒。只计每批计算，不含绘制和等候。")
         self.dropped_label = QLabel("丢帧数: 0")
-        self.artifact_label = QLabel("伪迹抑制: 0")
+        self.artifact_label = QLabel("伪迹抑制 0 次 · 0 峰 · 0.00 ms")
         self.active_ch_label = QLabel(f"激活通道: {self._grid_size} / 1024")
         self.calib_status_label = QLabel("校准状态: 未校准")
 
@@ -1256,7 +1263,8 @@ class MainWindow(QMainWindow):
             mode = "只读文件" if source[0] == "回放" else "可调观察"
             self._source_name = f"{source[0]} · {source[1]} · {mode}"
         else:
-            self._source_name = f"RHX · {self.access_combo.currentText()} · 录盘未知"
+            label = self._worker.source_label()
+            self._source_name = f"{label} · {self.access_combo.currentText()} · 录盘未知"
         self._stopped_at = ""
         self._last_heatmap_t = 0
         self._receipt = ""
@@ -1398,7 +1406,8 @@ class MainWindow(QMainWindow):
             return
         self._worker.set_artifact_rejection(bool(checked))
         self.heatmap_panel.set_filter_hint(
-            "已开启同步伪迹抑制（±0.3 ms / ≥50% 通道）" if checked else "已关闭同步伪迹抑制"
+            "已开启同步伪迹抑制（相同或相邻 0.5 ms 箱 · ≥半数且 ≥8 道）"
+            if checked else "已关闭同步伪迹抑制"
         )
 
     def _on_grid_size_changed(self) -> None:
@@ -1659,7 +1668,8 @@ class MainWindow(QMainWindow):
         rows = e.channels if e else ()
         computed = [r for r in rows if r.effective_samples]
         current = sum(r.status in ("观察中", "无事件") for r in computed)
-        gaps = e.end_sample - e.start_sample - e.effective_samples - e.skipped_samples if e else 0
+        spans = sum(b - a for a, b in e.spans) if e else 0
+        gaps = e.end_sample - e.start_sample - spans - e.skipped_samples if e else 0
         received = sum(r.rhx_samples is not None or r.rhx_events > 0 for r in rows)
         self._receipt = (
             f"分段 {e.epoch_id} · 截至样点 {e.end_sample}    波形 {e.waveform_checked} 路"
@@ -1821,7 +1831,30 @@ class MainWindow(QMainWindow):
         if status.pending_event_count:
             losses += f" · 待确认 {status.pending_event_count} 条事件"
         self.dropped_label.setText(losses)
-        self.artifact_label.setText(f"伪迹抑制: {status.suppressed_artifact_count}")
+        self.artifact_label.setText(
+            f"伪迹抑制 {status.suppressed_intervals} 次 · {status.suppressed_artifact_count} 峰"
+            f" · {status.suppressed_seconds * 1000:.2f} ms"
+        )
+        band = self._worker.detection_band()
+        provider = band.get("provider")
+        if provider == "RHX":
+            cutoff = band.get("highpass_hz")
+            setting = f"{cutoff:g} Hz" if cutoff is not None else "截止频率未知"
+            label = f"RHX 高通 {setting}"
+        elif provider in ("local", "generator"):
+            origin = "本软件" if provider == "local" else "仿真噪声"
+            limits = band.get("band_hz")
+            setting = f"{limits[0]}–{limits[1]} Hz" if limits else "未带通"
+            label = f"{origin} {setting}"
+        else:
+            label = "未知" if self._source_name else "待连接"
+        self.band_label.setText(f"检测频带 {label}")
+        warmup = "预热 待开始" if status.as_of_sample is None else "预热已结束"
+        if status.warmup_remaining:
+            seconds = status.warmup_remaining / self._state.sample_rate_hz
+            warmup = ("停在预热期" if self._state.display_finished
+                      else f"预热剩余 {seconds:.2f} s")
+        self.warmup_label.setText(warmup)
         self.active_ch_label.setText(
             f"行视图: {status.active_channel_count} / {status.total_channels}"
         )

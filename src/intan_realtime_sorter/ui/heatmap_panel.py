@@ -49,7 +49,7 @@ def compute_heatmap_grid_dims(num_channels: int) -> tuple[int, int]:
 
 
 # 在浅色主题原有的 256 色里选取明度间隔接近的八档图例。
-LEGEND_STEPS = (0, 97, 139, 175, 194, 216, 238, 255)
+LEGEND_STEPS = (0, 30, 66, 102, 141, 183, 219, 255)
 
 
 class _ChannelBlockCanvas(QWidget):
@@ -117,6 +117,8 @@ class _ChannelBlockCanvas(QWidget):
     def badge(self, channel: int) -> str:
         """Distinguish local observation states from positive unit counts."""
         status = self.statuses.get(channel)
+        if status == "预热":
+            return "预"
         mark = {"已屏蔽": "×", "未观察": "·", "无事件": "○", "已停止计算": "Ⅱ"}.get(status)
         units = self._unit_counts.get(channel, 0)
         return f"{mark or ''}{units} 组" if units else mark or ""
@@ -177,7 +179,11 @@ class _ChannelBlockCanvas(QWidget):
                     continue
             # 放不下组数时仍画前面的状态符号。
             badge = badge[:1]
-            if badge in ("×", "·", "○", "Ⅱ"):
+            if badge == "预":
+                painter.setPen(ink)
+                painter.setFont(small)
+                painter.drawText(rect, Qt.AlignBottom | Qt.AlignRight, badge)
+            elif badge in ("×", "·", "○", "Ⅱ"):
                 # 小格也用几何标记，不依赖字体能否显示或人眼能否分辨色相。
                 painter.setPen(QPen(ink, 1.2))
                 r = min(3.0, rect.width() * 0.32, rect.height() * 0.32)
@@ -275,7 +281,7 @@ class HeatmapOverviewPanel(QFrame):
         self._canvas.channelHovered.connect(self._on_channel_hovered)
         layout.addWidget(self._canvas, stretch=1)
 
-        legend = QLabel("× 屏蔽    · 未观察    ○ 本地无峰    Ⅱ 停算    斜纹 坏道    双框 已选")
+        legend = QLabel("× 屏蔽   · 未观察   ○ 本地无峰   Ⅱ 停算   预 预热   斜纹 坏道   双框 已选")
         legend.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         layout.addWidget(legend)
         self._hover_label = QLabel()
@@ -453,6 +459,8 @@ class HeatmapOverviewPanel(QFrame):
 
     def _count_text(self, channel: int) -> str:
         status = self._canvas.statuses.get(channel)
+        if status == "预热":
+            return status
         if not self._last_unit_counts.get(channel) and status in ("已屏蔽", "未观察", "已停止计算"):
             return {"已屏蔽": "屏蔽", "未观察": "未算", "已停止计算": "停算"}[status]
         return f"{self._last_unit_counts.get(channel, 0)} 组"

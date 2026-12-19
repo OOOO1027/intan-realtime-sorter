@@ -105,6 +105,7 @@ class _UnitPane(QFrame):
         x_axis: np.ndarray,
         waveforms: Sequence[np.ndarray],
         template: UnitTemplate | None,
+        total: int = 0,
     ) -> None:
         """Plot a limited history with a high-contrast mean or calibration template."""
         wfs = list(waveforms)[:MAX_WAVEFORMS]
@@ -121,7 +122,7 @@ class _UnitPane(QFrame):
             self._template_curve.setData([], [])
             self._template_has_data = False
         name = "U0 未分组" if not self.unit_id else f"{unit_glyph(self.unit_id)} U{self.unit_id}"
-        self.title.setText(f"{name} · 预览 {len(wfs)} 条")
+        self.title.setText(f"{name}\n预览 {len(wfs)} 条 / 共 {total} 条")
 
 
 class ChannelSpikeRow(QWidget):
@@ -414,7 +415,10 @@ class ChannelSpikeRow(QWidget):
             curve.setData(xs, ys)
 
         for uid, pane in self._panes.items():
-            pane.set_data(x_axis, snapshot.unit_waveforms.get(uid, []), tpl_by_unit.get(uid))
+            pane.set_data(
+                x_axis, snapshot.unit_waveforms.get(uid, []), tpl_by_unit.get(uid),
+                snapshot.unit_totals.get(uid, 0),
+            )
 
         now = time.monotonic()
         if now - self._last_feature_t >= 0.5:

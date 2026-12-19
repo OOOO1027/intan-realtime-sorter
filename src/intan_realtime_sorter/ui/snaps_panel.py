@@ -282,7 +282,10 @@ class TDTSnapsWorkbench(QFrame):
             plot.setMouseEnabled(x=False, y=False)
             plot.setMenuEnabled(False)
             plot.hideButtons()
-            plot.getAxis("left").setWidth(46)
+            style = {"color": PLOT_MUTED, "font-size": "10px"}
+            plot.setLabel("bottom", "频率 (Hz)", **style)
+            plot.setLabel("left", "功率谱密度 (dB)", **style)
+            plot.getAxis("left").setWidth(60)
             plot.getAxis("left").setTickFont(axis_font)
             plot.getAxis("bottom").setTickFont(axis_font)
             plot.showGrid(y=True, alpha=0.2)
@@ -318,7 +321,7 @@ class TDTSnapsWorkbench(QFrame):
         header.setProperty("unit_id", uid)
         header.setToolTip("点击突出显示该组的均值。U 后的数字是组号，U0 表示未分组。")
         header.clicked.connect(lambda: self._select_unit(header.property("unit_id")))
-        header.setFixedHeight(38 if uid else 26)
+        header.setFixedHeight(38)
         box_layout.addWidget(header)
 
         plot = pg.PlotWidget()
@@ -382,7 +385,7 @@ class TDTSnapsWorkbench(QFrame):
         """把回收的槽位换绑到新 unit：更新标题/颜色并清掉旧数据。"""
         slot["uid"] = int(uid)
         slot["header"].setProperty("unit_id", uid)
-        slot["header"].setFixedHeight(38 if uid else 26)
+        slot["header"].setFixedHeight(38)
         slot["header"].setStyleSheet("")
         w_alpha = 115 if uid == 0 else 185
         slot["wave_curve"].setPen(pg.mkPen(get_unit_color_rgba(uid, w_alpha), width=1.0))
@@ -704,7 +707,11 @@ class TDTSnapsWorkbench(QFrame):
         for uid in self.snap_headers:
             if uid == 0:
                 n = row.unassigned if row else 0
-                self._titles[uid] = f"U0  未分组 · {n} 峰"
+                reasons = " · ".join(
+                    f"{reason} {count}" for i, reason, count in epoch.u0_counts if i == ch
+                ) if row else ""
+                self._titles[uid] = f"U0  未分组 · {n} 峰" + (f"\n{reasons}" if reasons else "")
+                self.snap_headers[uid].setToolTip(reasons or "本段未分组峰")
                 continue
             unit = groups.get(uid)
             label = f"{unit_glyph(uid)} U{uid}"
@@ -824,6 +831,8 @@ class TDTSnapsWorkbench(QFrame):
         wanted.update(detail.feature_coords_by_unit)
         if row:
             wanted.update(u.unit_id for u in epoch.units_by_channel.get(ch, ()))
+            if row.unassigned:
+                wanted.add(0)
 
         self._ensure_units(wanted)
         self._last_channel_version = snap.version
