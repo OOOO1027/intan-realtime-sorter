@@ -3,7 +3,11 @@
 import struct
 from threading import Lock
 
+import numpy as np
+import pytest
+
 from intan_realtime_sorter.core.ring_buffer import BoundedRingBuffer
+from intan_realtime_sorter.io import rhx_client
 from intan_realtime_sorter.io.rhx_client import RHXClient, RHXConnectionConfig
 
 
@@ -63,3 +67,86 @@ def test_burst_cost_and_clock_boundaries() -> None:
     ]
     # 256 条最多各取 8 次锁，允许每组 32 至 128 条。
     assert max(calls) <= 8, calls
+
+
+def test_spike_batch_clock_matches_individual_packets() -> None:
+    """Skip per-event expansion only for batches that cannot cross a clock boundary."""
+    packet = struct.Struct("<I5sIB")
+
+    class CheckedClient(RHXClient):
+        expansions = 0
+
+        def _expand_tick(self, tick: int, reference: int) -> tuple[int, bool]:
+            self.expansions += 1
+            return super()._expand_tick(tick, reference)
+
+    cases = [
+        (0, 500, 0, None, [127, 0, 33, 1]),
+        (500, 0, 0, None, [511, 512, 384, 513]),
+        (0, 0, 0, None, [2**31 - 1, 2**31, 2**31 + 5]),
+        (2**32 - 1, 2**32, 0, None, [1, 2**32 - 1, 3]),
+        (500, 1024, 0, None, [373, 372, 502]),
+        (10, 50, 144, 143, [5, 145, 15]),
+    ]
+    for maximum, wave, prior, before, ticks in cases:
+        batch, single = CheckedClient(), RHXClient()
+        for c in (batch, single):
+            c._sample_rate_hz = 30000
+            c._raw_name_to_index = {b"A-000": 0}
+            c._max_spike_sample = maximum
+            c._next_sample = wave
+            c._previous_end = prior
+            c._spike_before_wave_reset = before
+        raw = bytearray()
+        expected = []
+        for tick in ticks:
+            raw.extend(packet.pack(0x3AE2710F, b"A-000", tick, 1))
+            expected.append(single._stamp_spike(tick))
+        batch._consume_spikes(raw)
+        assert [(clock, ev.timestamp) for clock, ev in batch.poll_clocked_events()] == expected
+        assert batch._max_spike_sample == single._max_spike_sample
+        assert batch._previous_end == single._previous_end
+        assert batch._spike_before_wave_reset == single._spike_before_wave_reset
+        assert batch._spike_rewound == single._spike_rewound
+        if wave == 500:
+            assert batch.expansions == 0
+
+
+def test_voltage_conversion_before_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Convert both bands once outside the shared lock and reject stale layouts."""
+    client = RHXClient()
+    client._sample_rate_hz = 30000
+    client._num_channels = 2
+    client._active_channels = [1, 0]
+    client._band_flags = {0: {"high": True}, 1: {"high": True, "wide": True}}
+    client._rebuild_layout()
+    data = np.zeros(1, dtype=rhx_client.waveform_block_dtype(3))
+    data["magic"] = 0x2EF07A08
+    ticks = np.arange(128, dtype=np.uint32) + np.uint32(2**32 - 32)
+    ticks[64:] += 2
+    data["frames"]["timestamp"] = ticks
+    counts = np.arange(128 * 3, dtype=np.uint16).reshape(128, 3) * 171
+    data["frames"]["words"] = counts
+    calls = []
+    convert = rhx_client.adc_counts_to_uv
+
+    def measured(raw: np.ndarray, offset: int, scale: float) -> np.ndarray:
+        calls.append(client._publish_lock.locked())
+        if len(calls) == 3:
+            client._layout_epoch += 1
+        return convert(raw, offset, scale)
+
+    monkeypatch.setattr(rhx_client, "adc_counts_to_uv", measured)
+    client._consume_waveform(bytearray(data.tobytes()))
+    blocks = client.poll_waveform_blocks()
+    assert [b.timestamp_start for b in blocks] == [2**32 - 32, 2**32 + 34]
+    assert client.rx_stats()["timestamp_gap_samples"] == 2
+    expected = (counts.T.astype(np.float32) - np.float32(32768)) * np.float32(0.195)
+    high = np.hstack([b.samples_uv for b in blocks])
+    wide = np.hstack([b.raw_samples_uv for b in blocks])
+    assert high.tobytes() == expected[[2, 0]].tobytes()
+    assert wide.tobytes() == expected[[1, 0]].tobytes()
+    assert calls == [False, False]
+    client._consume_waveform(bytearray(data.tobytes()))
+    assert client.poll_waveform_blocks() == []
+    assert client._next_sample == 2**32 + 98
