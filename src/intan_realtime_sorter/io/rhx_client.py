@@ -831,6 +831,12 @@ class RHXClient(BaseDataSource):
     def poll_clocked_waveforms(self, max_blocks: int = 32) -> list[tuple[int, WaveformBlock]]:
         """Return the clock assigned at decode, even after delayed layout checks."""
         self._flush_warnings()
+        # 工作线程每轮最多取 4096 条事件。已有一至两批等候时，缩短本轮波形
+        # 处理时间，余块仍留在原位置按序取走。停流后按请求一次取完尾部。
+        if self._running:
+            waiting = self._spike_buffer.size
+            if waiting >= 4096:
+                max_blocks = min(max_blocks, 8 if waiting >= 8192 else 16)
         return [(b.clock_id, b) for b in self._waveform_buffer.pop_all(max_blocks)]
 
     def poll_spike_events(self, max_events: int = 4096) -> list[SpikeEvent]:
