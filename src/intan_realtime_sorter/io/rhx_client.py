@@ -160,7 +160,7 @@ def _receiver_limits() -> Iterator[None]:
                     pool = ThreadpoolController().select(prefix="vcomp")
                     limit = pool.limit(limits=1)
                     _restore_limits.callback(limit.restore_original_limits)
-                except (ImportError, OSError):
+                except Exception:
                     logger.warning("无法限制 OpenMP 并行度，沿用原设置", exc_info=True)
             # 一轮最多 4096 个事件，解码、标时及交接会产生多份短命对象。
             # 只调整默认阈值，自动回收一直开启，不增加队列容量。
@@ -179,7 +179,10 @@ def _receiver_limits() -> Iterator[None]:
         with _receiver_lock:
             _receiver_count -= 1
             if not _receiver_count:
-                _restore_limits.close()
+                try:
+                    _restore_limits.close()
+                except Exception:
+                    logger.warning("无法恢复接收前的运行库设置", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -710,8 +713,8 @@ class RHXClient(BaseDataSource):
         self._spike_thread = None
         self._waveform_decoder_thread = None
         self._spike_decoder_thread = None
-        self._drain_raw_queues()
         self._close_data_sockets()
+        self._drain_raw_queues()
         with self._publish_lock:
             self._discard_pending()
 
@@ -835,7 +838,12 @@ class RHXClient(BaseDataSource):
         # 处理时间，余块仍留在原位置按序取走。停流后按请求一次取完尾部。
         if self._running:
             waiting = self._spike_buffer.size
-            if waiting >= 4096:
+            # 任一级波形队列已达半满时，优先按调用方请求取走波形。
+            if (
+                waiting >= 4096
+                and self._waveform_buffer.size < self._waveform_buffer.capacity // 2
+                and self._pending_blocks.size < self._pending_blocks.capacity // 2
+            ):
                 max_blocks = min(max_blocks, 8 if waiting >= 8192 else 16)
         return [(b.clock_id, b) for b in self._waveform_buffer.pop_all(max_blocks)]
 
@@ -1219,111 +1227,114 @@ class RHXClient(BaseDataSource):
             larger.push(block)
         self._pending_blocks = larger
 
-    @_receiver_limits()
     def _layout_loop(self) -> None:
         """Check RHX from a separate control thread, never from a socket reader."""
         # 每批记录发查询前的块序号。只有它之后核过所有原采样字，才能放行它之前的块。
         # 两次查询之间改后又改回、命令与数据端的传输延迟仍是盲区，正式试测必须固定输出。
         try:
-            boundaries: deque[int] = deque()
-            groups, delay = self._scan_plan()
-            index = 0
-            epoch = self._layout_epoch
-            next_tail_check = 0.0
-            while not self._stop_event.wait(delay):
-                while not self._command_lock.acquire(timeout=0.05):
-                    if self._stop_event.is_set():
-                        return
-                try:
-                    if self._stop_event.is_set() or self._stream_errors:
-                        return
-                    if epoch != self._layout_epoch:
-                        epoch = self._layout_epoch
-                        groups, delay = self._scan_plan()
-                        boundaries.clear()
-                        index = 0
-                    boundaries.append(self._pending_blocks.total_pushed)
-                    started = time.monotonic()
-                    # 宽阵列的尾包可能仍要等十几秒。停发后补一次全查，不对空闲端口反复补查。
-                    tail = (
-                        self.config.read_only and len(groups) * delay > _WAVEFORM_STALL_S
-                        and self._sample_time and started - self._sample_time > 0.6
-                        and self._pending_blocks.size and started >= next_tail_check
-                    )
-                    if tail:
-                        next_tail_check = started + 60
-                        boundaries = deque([boundaries[-1]] * len(groups))
-                    keys = self._layout_keys() if tail else groups[index]
-                    changed = not self._layout_matches(keys)
-                    index = (index + 1) % len(groups)
-                    scan_s = time.monotonic() - started
-                    if self._stop_event.is_set():
-                        return
-                    # 只增不减会改变帧宽，旧字间距读出的时间戳不再连续。
-                    if changed or self._waveform_resync_streak:
-                        flags = self._discover_band_flags()
-                        nonamp = self._read_nonamp_outputs()
-                        changed = (
-                            changed or flags != self._band_flags or nonamp != self._nonamp_outputs
-                        )
-                        if changed and not self._stop_event.is_set():
-                            # 整表可能跨越一次换道，不能采用混合回复。
-                            flags = self._discover_band_flags()
-                            nonamp = self._read_nonamp_outputs()
-                            if not self.config.read_only:
-                                active = set(self._active_channels)
-                                self._read_added_thresholds(
-                                    [ch for ch in self._available_high(flags) if ch not in active]
-                                )
-                        elif self._waveform_resync_streak >= _MAX_WAVEFORM_RESYNC_STREAK:
-                            remove = "、".join(nonamp) or "除所需 HIGH 和 SPK 外的所有输出"
-                            self._stream_failed(
-                                self.config.waveform_port,
-                                f"波形流持续无法对齐，请在 Data Output 关闭{remove}后重新连接。",
-                            )
+            with _receiver_limits():
+                boundaries: deque[int] = deque()
+                groups, delay = self._scan_plan()
+                index = 0
+                epoch = self._layout_epoch
+                next_tail_check = 0.0
+                while not self._stop_event.wait(delay):
+                    while not self._command_lock.acquire(timeout=0.05):
+                        if self._stop_event.is_set():
                             return
-                    with self._publish_lock:
+                    try:
                         if self._stop_event.is_set() or self._stream_errors:
                             return
-                        if changed:
-                            self._invalidate_layout()
-                            self._layout_changes += 1
-                            previous = set(self._available_high(self._band_flags))
-                            enabled = self._available_high(flags)
-                            self._nonamp_outputs = nonamp
-                            # 原本观察全部输出时，同宽替换仍观察全部，不能只留下交集。
-                            if (
-                                previous == set(self._active_channels)
-                                and len(previous) == len(enabled)
-                                and previous != set(enabled)
-                            ):
-                                self._active_channels = enabled
-                            self._band_flags = flags
-                            self._select_available()
-                            self._rebuild_layout()
-                            self._queue_warning("RHX 输出通道已变，未确认波形已丢弃并标记缺口")
-                        elif len(boundaries) == len(groups):
-                            boundary = boundaries.popleft()
-                            # 有界暂存若曾覆盖，边界之前被覆盖的块不能用新到的块补数。
-                            newer = self._pending_blocks.total_pushed - boundary
-                            count = self._pending_blocks.size - newer
-                            # 尾包全查后分批转移，避免一次放行数千块覆盖已确认队列。
-                            if self.config.read_only and len(groups) > 1:
-                                ring = self._waveform_buffer
-                                count = min(count, ring.capacity - ring.size)
-                            for block in self._pending_blocks.pop_all(count):
-                                self._waveform_buffer.push(block)
-                            if count > 0:
-                                self._last_waveform_release = time.monotonic()
-                        before = self._pending_blocks.total_pushed
-                        self._reserve_pending(scan_s)
-                        # 扩容后环形队列的累计计数从搬入的块数起算。
-                        offset = before - self._pending_blocks.total_pushed
-                        if offset:
-                            boundaries = deque(v - offset for v in boundaries)
-                        self._update_lag()
-                finally:
-                    self._command_lock.release()
+                        if epoch != self._layout_epoch:
+                            epoch = self._layout_epoch
+                            groups, delay = self._scan_plan()
+                            boundaries.clear()
+                            index = 0
+                        boundaries.append(self._pending_blocks.total_pushed)
+                        started = time.monotonic()
+                        # 宽阵列的尾包可能仍要等十几秒。停发后补一次全查，不对空闲端口反复补查。
+                        tail = (
+                            self.config.read_only and len(groups) * delay > _WAVEFORM_STALL_S
+                            and self._sample_time and started - self._sample_time > 0.6
+                            and self._pending_blocks.size and started >= next_tail_check
+                        )
+                        if tail:
+                            next_tail_check = started + 60
+                            boundaries = deque([boundaries[-1]] * len(groups))
+                        keys = self._layout_keys() if tail else groups[index]
+                        changed = not self._layout_matches(keys)
+                        index = (index + 1) % len(groups)
+                        scan_s = time.monotonic() - started
+                        if self._stop_event.is_set():
+                            return
+                        # 只增不减会改变帧宽，旧字间距读出的时间戳不再连续。
+                        if changed or self._waveform_resync_streak:
+                            flags = self._discover_band_flags()
+                            nonamp = self._read_nonamp_outputs()
+                            changed = (
+                                changed or flags != self._band_flags
+                                or nonamp != self._nonamp_outputs
+                            )
+                            if changed and not self._stop_event.is_set():
+                                # 整表可能跨越一次换道，不能采用混合回复。
+                                flags = self._discover_band_flags()
+                                nonamp = self._read_nonamp_outputs()
+                                if not self.config.read_only:
+                                    active = set(self._active_channels)
+                                    self._read_added_thresholds(
+                                        [ch for ch in self._available_high(flags)
+                                         if ch not in active]
+                                    )
+                            elif self._waveform_resync_streak >= _MAX_WAVEFORM_RESYNC_STREAK:
+                                remove = "、".join(nonamp) or "除所需 HIGH 和 SPK 外的所有输出"
+                                self._stream_failed(
+                                    self.config.waveform_port,
+                                    "波形流持续无法对齐，请在 Data Output "
+                                    f"关闭{remove}后重新连接。",
+                                )
+                                return
+                        with self._publish_lock:
+                            if self._stop_event.is_set() or self._stream_errors:
+                                return
+                            if changed:
+                                self._invalidate_layout()
+                                self._layout_changes += 1
+                                previous = set(self._available_high(self._band_flags))
+                                enabled = self._available_high(flags)
+                                self._nonamp_outputs = nonamp
+                                # 原本观察全部输出时，同宽替换仍观察全部，不能只留下交集。
+                                if (
+                                    previous == set(self._active_channels)
+                                    and len(previous) == len(enabled)
+                                    and previous != set(enabled)
+                                ):
+                                    self._active_channels = enabled
+                                self._band_flags = flags
+                                self._select_available()
+                                self._rebuild_layout()
+                                self._queue_warning("RHX 输出通道已变，未确认波形已丢弃并标记缺口")
+                            elif len(boundaries) == len(groups):
+                                boundary = boundaries.popleft()
+                                # 有界暂存若曾覆盖，边界之前被覆盖的块不能用新到的块补数。
+                                newer = self._pending_blocks.total_pushed - boundary
+                                count = self._pending_blocks.size - newer
+                                # 尾包全查后分批转移，避免一次放行数千块覆盖已确认队列。
+                                if self.config.read_only and len(groups) > 1:
+                                    ring = self._waveform_buffer
+                                    count = min(count, ring.capacity - ring.size)
+                                for block in self._pending_blocks.pop_all(count):
+                                    self._waveform_buffer.push(block)
+                                if count > 0:
+                                    self._last_waveform_release = time.monotonic()
+                            before = self._pending_blocks.total_pushed
+                            self._reserve_pending(scan_s)
+                            # 扩容后环形队列的累计计数从搬入的块数起算。
+                            offset = before - self._pending_blocks.total_pushed
+                            if offset:
+                                boundaries = deque(v - offset for v in boundaries)
+                            self._update_lag()
+                    finally:
+                        self._command_lock.release()
         except Exception as exc:
             if self._stop_event.is_set():
                 return
@@ -1835,6 +1846,8 @@ class RHXClient(BaseDataSource):
                 buffer.extend(data)
                 buffer.epoch = epoch
                 self._consume_waveform(buffer)
+            # 停流时半包已离开队列，清队列时不会再计到。
+            self._raw_dropped_bytes["波形"] += len(buffer)
         except Exception as exc:
             self._stream_failed(self.config.waveform_port, f"波形解码线程异常退出：{exc}")
 
@@ -1882,6 +1895,8 @@ class RHXClient(BaseDataSource):
                 previous = sequence
                 buffer.extend(data)
                 self._consume_spikes(buffer)
+            # 停流时半包已离开队列，清队列时不会再计到。
+            self._raw_dropped_bytes["Spike"] += len(buffer)
         except Exception as exc:
             self._stream_failed(self.config.spike_port, f"Spike 解码线程异常退出：{exc}")
 
@@ -1903,10 +1918,12 @@ class RHXClient(BaseDataSource):
             q.put_nowait(chunk)
 
     def _drain_raw_queues(self) -> None:
-        for q in (self._waveform_raw_queue, self._spike_raw_queue):
+        # 读线程和解码线程均已退出，按实际长度记下未解码的尾块。
+        for label, q in (("波形", self._waveform_raw_queue), ("Spike", self._spike_raw_queue)):
             while True:
                 try:
-                    q.get_nowait()
+                    _, _, data = q.get_nowait()
+                    self._raw_dropped_bytes[label] += len(data)
                 except queue.Empty:
                     break
 
@@ -2136,18 +2153,22 @@ class RHXClient(BaseDataSource):
             if consumed == 0:
                 self._resync_spikes(buffer)
                 continue
-            # 消费者短暂停顿时只让解码线程等，读 socket 的线程始终照常入队。
-            # 原始队列到四分之三或一秒无人取数就照常覆盖，避免反向堵住接收。
-            ring = self._spike_buffer
-            if self._running and len(events) <= ring.capacity < ring.size + len(events):
-                q = self._spike_raw_queue
-                deadline = self._last_spike_poll + 1.0
-                while q.qsize() * 4 < q.maxsize * 3 and time.monotonic() < deadline:
-                    if self._stop_event.wait(0.002) or ring.size + len(events) <= ring.capacity:
-                        break
-            # 一次最多处理 128 条，避免大包长时间挡住波形时钟推进。
-            with self._publish_lock:
-                self._spike_buffer.push_many(self._stamp_batch(events))
+            if events:
+                # 消费者短暂停顿时只让解码线程等，读 socket 的线程始终照常入队。
+                # 原始队列到四分之三或一秒无人取数就照常覆盖，避免反向堵住接收。
+                ring = self._spike_buffer
+                if self._running and len(events) <= ring.capacity < ring.size + len(events):
+                    q = self._spike_raw_queue
+                    deadline = self._last_spike_poll + 1.0
+                    while (
+                        self._running and not self._stop_event.is_set()
+                        and q.qsize() * 4 < q.maxsize * 3 and time.monotonic() < deadline
+                    ):
+                        if self._stop_event.wait(0.002) or ring.size + len(events) <= ring.capacity:
+                            break
+                # 一次最多处理 128 条，避免大包长时间挡住波形时钟推进。
+                with self._publish_lock:
+                    self._spike_buffer.push_many(self._stamp_batch(events))
             del buffer[:consumed]
 
     def _decode_spike_chunks(
