@@ -300,3 +300,138 @@ def test_wave_release_gives_spikes_a_turn_without_skipping_blocks() -> None:
     assert [b.timestamp_start for b in out] == list(range(0, 128 * 128, 128))
     assert len(client.poll_spike_events(8192)) == 8192
     assert client.get_dropped_count() == client._spike_buffer.dropped_count == 0
+
+
+@pytest.mark.parametrize("wave,pending,spikes,expected", [
+    (256, 0, 8192, 32), (400, 0, 10000, 32), (64, 256, 8192, 32),
+    (64, 400, 4096, 32), (255, 255, 4096, 16), (255, 255, 8192, 8),
+])
+def test_wave_queue_pressure(wave: int, pending: int, spikes: int, expected: int) -> None:
+    """Only yield to spikes while both waveform queues have room."""
+    client = RHXClient(RHXConnectionConfig(waveform_buffer_capacity=512))
+    client._raw_name_to_index = {b"A-000": 0}
+    client._consume_spikes(bytearray(struct.pack("<I5sIB", 0x3AE2710F, b"A-000", 1, 1) * spikes))
+    uv = np.zeros((1, 128), dtype=np.float32)
+    block = rhx_client._ClockedBlock(
+        0, 30000, np.array([0], dtype=np.int32), uv, clock_id=0, raw_samples_uv=uv,
+        wide_channels=(), rail_uv=client._rail_uv,
+    )
+    client._waveform_buffer.push_many([block] * wave)
+    client._pending_blocks.push_many([block] * pending)
+    client._running = True
+    assert len(client.poll_clocked_waveforms(32)) == expected
+
+
+def test_stop_accounts_for_raw_tails() -> None:
+    """Account for every queued byte even if the event consumer has stopped."""
+    client = RHXClient(RHXConnectionConfig(spike_buffer_capacity=1))
+    client._raw_name_to_index = {b"A-000": 0}
+    packet = struct.pack("<I5sIB", 0x3AE2710F, b"A-000", 1, 1)
+    client._consume_spikes(bytearray(packet))
+    initial = client._spike_buffer.total_pushed
+    client._running = True
+    for count in (1, 3):
+        client._enqueue_raw(client._spike_raw_queue, packet * count, "Spike")
+        client._enqueue_raw(client._waveform_raw_queue, bytes(count * 33), "波形")
+    client.stop_acquisition()
+    client.stop_acquisition()
+    stats = client.rx_stats()
+    decoded = client._spike_buffer.total_pushed - initial
+    assert stats["spike_raw_dropped_bytes"] + decoded * 14 == 56
+    assert stats["waveform_raw_dropped_bytes"] == 132
+    assert client._spike_raw_queue.empty() and client._waveform_raw_queue.empty()
+
+
+def test_stream_failure_ends_spike_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail during the first wait while the stop event remains clear."""
+    import time
+
+    client = RHXClient(RHXConnectionConfig(spike_buffer_capacity=1))
+    client._raw_name_to_index = {b"A-000": 0}
+    packet = struct.pack("<I5sIB", 0x3AE2710F, b"A-000", 1, 1)
+    client._consume_spikes(bytearray(packet))
+    client._running = True
+    failed = []
+    wait = client._stop_event.wait
+
+    def interrupt(timeout: float) -> bool:
+        if not failed:
+            client._stream_failed(client.config.spike_port, "disconnected")
+            failed.append(time.monotonic())
+        return wait(timeout)
+
+    monkeypatch.setattr(client._stop_event, "wait", interrupt)
+    client._last_spike_poll = time.monotonic()
+    client._consume_spikes(bytearray(packet))
+    assert failed and time.monotonic() - failed[0] < 0.1
+    assert client._spike_buffer.dropped_count == 1
+
+
+def test_empty_spikes_skip_publication() -> None:
+    """Ignore zero IDs without touching the publication or event locks."""
+    client = RHXClient()
+    client._running = True
+    client._raw_name_to_index = {b"A-000": 0}
+    publish = client._publish_lock = _MeasuredLock()
+    ring = client._spike_buffer._lock = _MeasuredLock()
+    raw = bytearray(struct.pack("<I5sIB", 0x3AE2710F, b"A-000", 1, 0) * 256)
+    client._consume_spikes(raw)
+    assert not raw and (publish.calls, ring.calls) == (0, 0)
+
+
+@pytest.mark.parametrize("stage", ["construct", "select", "limit", "restore"])
+@pytest.mark.parametrize("layout", [False, True])
+def test_windows_pool_failure(
+    stage: str, layout: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Keep monitoring and balance the receiver count on runtime library failures."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import threadpoolctl
+
+    controller = Mock()
+    pool = controller.return_value
+    limit = pool.select.return_value.limit
+    target = {
+        "construct": controller, "select": pool.select, "limit": limit,
+        "restore": limit.return_value.restore_original_limits,
+    }[stage]
+    target.side_effect = RuntimeError(stage)
+    monkeypatch.setattr(threadpoolctl, "ThreadpoolController", controller)
+    monkeypatch.setattr(rhx_client, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    if layout:
+        client = RHXClient()
+        scan = Mock(return_value=([[]], 0.01))
+        monkeypatch.setattr(client, "_scan_plan", scan)
+        client._stop_event.set()
+        client._layout_loop()
+        scan.assert_called_once()
+    else:
+        with rhx_client._receiver_limits():
+            assert rhx_client._receiver_count == 1
+    target.assert_called_once()
+    assert rhx_client._receiver_count == 0
+    assert any(record.exc_info and record.exc_info[1] is target.side_effect
+               for record in caplog.records)
+
+
+def test_stop_counts_split_event_tail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count a partial event already taken from the raw queue exactly once."""
+    client = RHXClient()
+    client._raw_name_to_index = {b"A-000": 0}
+    packet = struct.pack("<I5sIB", 0x3AE2710F, b"A-000", 1, 1)
+    client._enqueue_raw(client._spike_raw_queue, packet + packet[:5], "Spike")
+    client._enqueue_raw(client._spike_raw_queue, packet[5:], "Spike")
+    consume = client._consume_spikes
+
+    def stop_after_chunk(buffer: bytearray) -> None:
+        consume(buffer)
+        client._stop_event.set()
+
+    monkeypatch.setattr(client, "_consume_spikes", stop_after_chunk)
+    client._spike_decode_loop()
+    client.stop_acquisition()
+    assert client._spike_buffer.total_pushed == 1
+    assert client.rx_stats()["spike_raw_dropped_bytes"] == 14
