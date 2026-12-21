@@ -40,6 +40,36 @@ ALGORITHM_CATALOG: tuple[dict[str, object], ...] = (
     },
 )
 
+# 保持默认菜单不变，显式指定的校准算法和仅供程序调用的单道插件也要能反查。
+_ALL_ALGORITHMS = ALGORITHM_CATALOG + (
+    {
+        "key": "calibrated_kmeans",
+        "label": "PCA + K-means（校准）",
+        "single": "pca_kmeans",
+        "multichannel": "pca_kmeans_multichannel",
+        "requires_calibration": True,
+    },
+    {
+        "key": "calibrated_bayes",
+        "label": "PCA + Bayesian EM（校准）",
+        "single": "pca_bayes",
+        "multichannel": "pca_bayes_multichannel",
+        "requires_calibration": True,
+    },
+    {
+        "key": "spikeinterface_hybrid",
+        "label": "SpikeInterface 混合模板",
+        "single": "spikeinterface_hybrid",
+        "requires_calibration": True,
+    },
+    {
+        "key": "threshold_only",
+        "label": "仅阈值检波",
+        "single": "threshold_only",
+        "requires_calibration": False,
+    },
+)
+
 MODE_CATALOG: tuple[tuple[str, str], ...] = (
     ("single", "单通道独立"),
     ("multichannel", "四通道联合"),
@@ -50,21 +80,21 @@ _DEFAULT_MODE = MODE_CATALOG[0][0]
 
 
 def algorithm_label(key: str) -> str:
-    for item in ALGORITHM_CATALOG:
+    for item in _ALL_ALGORITHMS:
         if item["key"] == key:
             return str(item["label"])
     raise KeyError(f"未知分选算法：{key!r}")
 
 
 def algorithm_description(key: str) -> str:
-    for item in ALGORITHM_CATALOG:
+    for item in _ALL_ALGORITHMS:
         if item["key"] == key:
-            return str(item["description"])
+            return str(item.get("description", item["label"]))
     raise KeyError(f"未知分选算法：{key!r}")
 
 
 def algorithm_requires_calibration(key: str) -> bool:
-    for item in ALGORITHM_CATALOG:
+    for item in _ALL_ALGORITHMS:
         if item["key"] == key:
             return bool(item["requires_calibration"])
     raise KeyError(f"未知分选算法：{key!r}")
@@ -81,19 +111,21 @@ def plugin_name_for(algorithm_key: str, mode: str) -> str:
     """把 (算法, 模式) 映射为注册表中的插件名。"""
     if mode not in dict(MODE_CATALOG):
         raise KeyError(f"未知分选模式：{mode!r}")
-    for item in ALGORITHM_CATALOG:
+    for item in _ALL_ALGORITHMS:
         if item["key"] == algorithm_key:
+            if mode not in item:
+                raise KeyError(f"算法 {algorithm_key!r} 不支持模式 {mode!r}")
             return str(item[mode])
     raise KeyError(f"未知分选算法：{algorithm_key!r}")
 
 
 def describe_plugin(name: str) -> tuple[str, str]:
-    """把插件名还原为 (算法 key, 模式)；未知插件回退到默认组合。"""
-    for item in ALGORITHM_CATALOG:
+    """把插件名还原为 (算法 key, 模式)，未知插件明确报错。"""
+    for item in _ALL_ALGORITHMS:
         for mode, _label in MODE_CATALOG:
-            if item[mode] == name:
-                return item["key"], mode
-    return _DEFAULT_ALGORITHM, _DEFAULT_MODE
+            if item.get(mode) == name:
+                return str(item["key"]), mode
+    raise KeyError(f"未知分选插件：{name!r}")
 
 
 def default_algorithm() -> str:

@@ -65,3 +65,24 @@ def save_settings(data: dict) -> bool:
         except OSError:
             continue
     return False
+
+
+def rhx_endpoint(values: dict) -> dict:
+    """Validate saved or explicit endpoints without restoring writable access."""
+    from ..io import RHXConnectionConfig
+
+    cfg = RHXConnectionConfig()
+    host = values.get("host", cfg.host)
+    if not isinstance(host, str) or not host.strip() or any(
+        ch.isspace() or ch in "/:\\" or not ch.isprintable() for ch in host.strip()
+    ):
+        raise ValueError("请输入 RHX 的 IPv4 地址或主机名")
+    ports = {
+        key: values.get(key, getattr(cfg, key))
+        for key in ("command_port", "waveform_port", "spike_port")
+    }
+    if any(type(port) is not int or not 1 <= port <= 65535 for port in ports.values()):
+        raise ValueError("端口必须是 1 到 65535 之间的整数")
+    if len(set(ports.values())) != 3:
+        raise ValueError("命令、波形和事件需要三个不同的端口")
+    return {"host": host.strip(), **ports}

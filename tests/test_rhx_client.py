@@ -73,7 +73,9 @@ class _FakeRHX:
         thresholds: dict[int, float] | None = None,
         data_port_status: str = "Pending",
         split_command_replies: bool = False,
+        alternating_counts: int = 0,
     ) -> None:
+        self.alternating_counts = alternating_counts
         self.channels_per_port = list(channels_per_port)
         self.controller_type = controller_type
         self.sample_rate = sample_rate
@@ -331,6 +333,8 @@ class _FakeRHX:
                         frames["words"][:, position] = (
                             32768 + channel * 8 + BAND_ORDER.index(band)
                         )
+                        if self.alternating_counts:
+                            frames["words"][::2, position] += self.alternating_counts
                     conn.sendall(np.uint32(_WAVE_MAGIC).tobytes() + frames.tobytes())
                     timestamp += _FRAMES
                     time.sleep(period)
@@ -390,6 +394,8 @@ def _make_client(server: _FakeRHX) -> RHXClient:
 def _running_client(**server_kwargs: Any) -> Iterator[tuple[_FakeRHX, RHXClient]]:
     server = _FakeRHX(**server_kwargs).start()
     client = _make_client(server)
+    # 原有联调场景需要主动配置设备，显式选择可写。
+    client.config.read_only = False
     try:
         yield server, client
     finally:

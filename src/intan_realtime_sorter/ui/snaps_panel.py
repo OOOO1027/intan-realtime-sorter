@@ -14,21 +14,26 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
+from scipy.signal import periodogram
 
-from .state import UIStateStore, build_nan_joined_curves
+from ..core.statistics import EpochSnapshot
+from .state import UIStateStore, build_nan_joined_curves, format_firing_rate
 from .theme import (
     BG_PLOT,
     BORDER_COLOR,
+    GRADE_NAMES,
     PLOT_BORDER,
     PLOT_FG,
     PLOT_MUTED,
     combo_style_rules,
-    get_unit_color_hex,
     get_unit_color_rgba,
+    unit_glyph,
+    unit_symbol,
 )
 
 MAX_SNAP_WAVEFORMS = 80
@@ -59,6 +64,14 @@ class TDTSnapsWorkbench(QFrame):
         self._x_axis = np.empty(0, dtype=np.float32)
         self._curve_nonempty: dict[str, bool] = {}
 
+        self.output_missing = False
+        self.can_edit = False
+        self.disabled = False
+        self.independent = False
+        self._selected: int | None = None
+        self._titles: dict[int, str] = {}
+        self._last_spectrum_t = 0.0
+        self._last_epoch: EpochSnapshot | None = None
         self._setup_ui()
 
     @property
@@ -83,14 +96,15 @@ class TDTSnapsWorkbench(QFrame):
         # 标题栏：下拉框只决定“本面板显示哪一路”，不改变左侧通道选择
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel("TDT 单通道分选工作台 (Snaps)")
+        title = QLabel("单道查看")
+        title.setToolTip("TDT Snaps 单道查看器。切换这里的通道不更改采集范围。")
         title.setStyleSheet("font-size: 13px; font-weight: 600;")
         header.addWidget(title)
 
         self.channel_combo = QComboBox()
         self.channel_combo.setEditable(False)
         self.channel_combo.setMaxVisibleItems(18)
-        self.channel_combo.setMinimumWidth(200)
+        self.channel_combo.setMinimumWidth(145)
         self.channel_combo.setMaximumWidth(280)
         self.channel_combo.setToolTip(
             "选择本面板要看的通道（仅影响这个面板，不改变左侧激活通道、也不影响采集）"
@@ -101,8 +115,25 @@ class TDTSnapsWorkbench(QFrame):
         self._info_label = QLabel("当前通道：Ch 0 | 发放率 0.0 Hz | 已分选 0 单元")
         self._info_label.setStyleSheet("color: #64B5F6; font-size: 12px;")
         header.addWidget(self._info_label)
+        self.join_btn = QPushButton("加入观察")
+        self.join_btn.hide()
+        header.addWidget(self.join_btn)
         header.addStretch(1)
+        self.threshold_label = QLabel()
+        header.addWidget(self.threshold_label)
+        self.minus_btn = QPushButton("−5")
+        self.plus_btn = QPushButton("+5")
+        self.follow_btn = QPushButton("恢复跟随")
+        for btn in (self.minus_btn, self.plus_btn, self.follow_btn):
+            btn.setToolTip("调整本道检出阈值（µV，微伏）或恢复全局默认。更改会开始新段。")
+            header.addWidget(btn)
+
         root.addLayout(header)
+        self.identity_label = QLabel()
+        self.identity_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.identity_label.setWordWrap(True)
+        self.identity_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.identity_label)
 
         self._body = QWidget()
         body_layout = QVBoxLayout(self._body)
@@ -116,6 +147,7 @@ class TDTSnapsWorkbench(QFrame):
         self.trace_plot = pg.PlotWidget()
         self.trace_plot.setBackground(BG_PLOT)
         self.trace_plot.setFixedHeight(78)
+        self.trace_plot.setToolTip("本道连续高通电压（微伏），虚线为本道检出阈值。")
         self.trace_plot.setMouseEnabled(x=False, y=False)
         self.trace_plot.hideButtons()
         self.trace_plot.setMenuEnabled(False)
@@ -143,7 +175,7 @@ class TDTSnapsWorkbench(QFrame):
         self.zoom_plot = pg.PlotWidget()
         self.zoom_plot.setBackground(BG_PLOT)
         self.zoom_plot.setMinimumHeight(175)
-        self.zoom_plot.setTitle("叠加波形", color=PLOT_MUTED, size="9pt")
+        self.zoom_plot.setTitle("叠加波形 · 白线为所选均值", color=PLOT_MUTED, size="9pt")
         self.zoom_plot.setMouseEnabled(x=False, y=False)
         self.zoom_plot.hideButtons()
         self.zoom_plot.setMenuEnabled(False)
@@ -167,9 +199,7 @@ class TDTSnapsWorkbench(QFrame):
             pen=pg.mkPen("#E2E8F0", width=1.0, style=Qt.PenStyle.DashLine),
         )
         self.zoom_plot.addItem(self.zoom_thr_line)
-        self.zoom_empty_text = pg.TextItem(
-            text="暂无波形", color=PLOT_MUTED, anchor=(0.0, 0.5)
-        )
+        self.zoom_empty_text = pg.TextItem(text="暂无波形", color=PLOT_MUTED, anchor=(0.0, 0.5))
         self.zoom_plot.addItem(self.zoom_empty_text)
         self.zoom_empty_text.setPos(0.02, 0.0)
         bottom_row.addWidget(self.zoom_plot, stretch=24)
@@ -181,7 +211,7 @@ class TDTSnapsWorkbench(QFrame):
             f"QGraphicsView {{ border: 1px solid {PLOT_BORDER}; border-radius: 2px; }}"
         )
         self.pca_plot.setMinimumHeight(175)
-        self.pca_plot.setTitle("3D 特征簇（2 维展示）", color=PLOT_MUTED, size="9pt")
+        self.pca_plot.setTitle("波形特征 · 前两维", color=PLOT_MUTED, size="9pt")
         self.pca_plot.setMouseEnabled(x=False, y=False)
         self.pca_plot.hideButtons()
         self.pca_plot.setMenuEnabled(False)
@@ -226,7 +256,7 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_plots: dict[int, pg.PlotWidget] = {}
         self.snap_wave_curves: dict[int, pg.PlotDataItem] = {}
         self.snap_tpl_curves: dict[int, pg.PlotDataItem] = {}
-        self.snap_headers: dict[int, QLabel] = {}
+        self.snap_headers: dict[int, QPushButton] = {}
         self.snap_boxes: dict[int, QFrame] = {}
         self.snap_thr_lines: dict[int, pg.InfiniteLine] = {}
         self._unit_set: frozenset[int] = frozenset()
@@ -243,7 +273,38 @@ class TDTSnapsWorkbench(QFrame):
         self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
 
         bottom_row.addWidget(self.snap_scroll, stretch=54)
-        body_layout.addLayout(bottom_row, stretch=1)
+        body_layout.addLayout(bottom_row, stretch=3)
+        spectra = QHBoxLayout()
+        self.voltage_plot = pg.PlotWidget()
+        self.event_plot = pg.PlotWidget()
+        for plot in (self.voltage_plot, self.event_plot):
+            plot.setBackground(BG_PLOT)
+            plot.setMouseEnabled(x=False, y=False)
+            plot.setMenuEnabled(False)
+            plot.hideButtons()
+            style = {"color": PLOT_MUTED, "font-size": "10px"}
+            plot.setLabel("bottom", "频率 (Hz)", **style)
+            plot.setLabel("left", "功率谱密度 (dB)", **style)
+            plot.getAxis("left").setWidth(60)
+            plot.getAxis("left").setTickFont(axis_font)
+            plot.getAxis("bottom").setTickFont(axis_font)
+            plot.showGrid(y=True, alpha=0.2)
+            plot.setMinimumHeight(124)
+            plot.setMaximumHeight(220)
+            plot.setToolTip(
+                "按最近连续有效电压与本道本地峰计算，最多 1 秒。横轴 Hz（赫兹）。"
+                "纵轴为每赫兹功率的分贝值，参考量分别是 1 µV²/Hz 和 1 (次/秒)²/Hz。"
+            )
+            spectra.addWidget(plot)
+        self.harmonic_marks = [
+            self.voltage_plot.addLine(x=f, pen=pg.mkPen("#A8793D", style=Qt.DashLine))
+            for f in range(50, 3000, 100)
+        ]
+        self.voltage_curve = self.voltage_plot.plot(pen=pg.mkPen("#80D9FF", width=1.2))
+        self.event_curve = self.event_plot.plot(pen=pg.mkPen("#FFCE67", width=1.2))
+        self.voltage_plot.setXRange(0, 3000, padding=0)
+        self.event_plot.setXRange(0, 200, padding=0)
+        body_layout.addLayout(spectra, stretch=2)
         root.addWidget(self._body, stretch=1)
 
         self._apply_y_range(-100.0, 80.0)
@@ -256,17 +317,16 @@ class TDTSnapsWorkbench(QFrame):
         box_layout.setContentsMargins(2, 2, 2, 2)
         box_layout.setSpacing(1)
 
-        hdr_color = PLOT_MUTED if uid == 0 else get_unit_color_hex(uid)
-        hdr_title = "U0 离群" if uid == 0 else f"Unit {uid}"
-        header = QLabel(f"{hdr_title} (0)")
-        header.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.setStyleSheet(
-            f"color: {hdr_color}; font-size: 10px; font-weight: 600; border: none;"
-        )
+        header = QPushButton(f"U{uid}")
+        header.setProperty("unit_id", uid)
+        header.setToolTip("点击突出显示该组的均值。U 后的数字是组号，U0 表示未分组。")
+        header.clicked.connect(lambda: self._select_unit(header.property("unit_id")))
+        header.setFixedHeight(38)
         box_layout.addWidget(header)
 
         plot = pg.PlotWidget()
         plot.setBackground(BG_PLOT)
+        plot.setMinimumSize(50, 42)
         plot.hideAxis("left")
         plot.hideAxis("bottom")
         plot.setMouseEnabled(x=False, y=False)
@@ -300,6 +360,7 @@ class TDTSnapsWorkbench(QFrame):
         alpha = 110 if uid == 0 else 220
         scatter = pg.ScatterPlotItem(
             size=5 if uid == 0 else 6,
+            symbol=unit_symbol(uid),
             pxMode=True,
             brush=pg.mkBrush(*get_unit_color_rgba(uid, alpha)),
             pen=pg.mkPen(None),
@@ -323,12 +384,9 @@ class TDTSnapsWorkbench(QFrame):
     def _bind_unit_slot(self, slot: dict, uid: int) -> None:
         """把回收的槽位换绑到新 unit：更新标题/颜色并清掉旧数据。"""
         slot["uid"] = int(uid)
-        hdr_color = PLOT_MUTED if uid == 0 else get_unit_color_hex(uid)
-        hdr_title = "U0 离群" if uid == 0 else f"Unit {uid}"
-        slot["header"].setText(f"{hdr_title} (0)")
-        slot["header"].setStyleSheet(
-            f"color: {hdr_color}; font-size: 10px; font-weight: 600; border: none;"
-        )
+        slot["header"].setProperty("unit_id", uid)
+        slot["header"].setFixedHeight(38)
+        slot["header"].setStyleSheet("")
         w_alpha = 115 if uid == 0 else 185
         slot["wave_curve"].setPen(pg.mkPen(get_unit_color_rgba(uid, w_alpha), width=1.0))
         slot["zoom_curve"].setPen(pg.mkPen(get_unit_color_rgba(uid, 150), width=1.0))
@@ -337,6 +395,7 @@ class TDTSnapsWorkbench(QFrame):
         alpha = 110 if uid == 0 else 220
         scatter = slot["scatter"]
         scatter.setBrush(pg.mkBrush(*get_unit_color_rgba(uid, alpha)))
+        scatter.setSymbol(unit_symbol(uid))
         scatter.setSize(5 if uid == 0 else 6)
         scatter.setZValue(1 if uid == 0 else (2 + uid))
         for key in ("wave_curve", "tpl_curve", "zoom_curve", "zoom_tpl_curve", "scatter"):
@@ -370,6 +429,9 @@ class TDTSnapsWorkbench(QFrame):
         if box is not None:
             self._snap_layout.removeWidget(box)
             box.hide()
+        if slot is not None:
+            for key in ("zoom_curve", "zoom_tpl_curve", "scatter"):
+                slot[key].setData([], [])
         return slot
 
     def _reflow_snap_units(self) -> None:
@@ -379,9 +441,9 @@ class TDTSnapsWorkbench(QFrame):
         if not ordered:
             self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
         columns = max(1, (len(ordered) + 1) // 2)
-        self.snap_container.setMinimumWidth(columns * 160)
+        self.snap_container.setMinimumWidth(columns * 184)
         self._snap_layout.setRowStretch(0, 1)
-        self._snap_layout.setRowStretch(1, 1)
+        self._snap_layout.setRowStretch(1, int(len(ordered) > 1))
 
     def _ensure_units(self, wanted: set[int]) -> None:
         """只保留真实存在的单元窗（U0 也只在有未分选片段时才出现）。
@@ -390,7 +452,7 @@ class TDTSnapsWorkbench(QFrame):
         复用：换绑到新 unit 而不是销毁后重建 pg.PlotWidget（与逐通道行视图同样的修复）。
         """
         wanted_set = {int(uid) for uid in wanted if int(uid) >= 0}
-        if wanted_set == self._unit_set:
+        if wanted_set == self._unit_set and (not wanted_set or self._selected in wanted_set):
             return
         self._unit_set = frozenset(wanted_set)
         for uid in [uid for uid in self._unit_slots if uid not in wanted_set]:
@@ -408,6 +470,8 @@ class TDTSnapsWorkbench(QFrame):
             self._unit_slots[uid] = slot
             self._attach_unit_slot(slot, uid)
         self._snap_empty_label.setVisible(not wanted_set)
+        if self._selected not in wanted_set:
+            self._selected = min((u for u in wanted_set if u > 0), default=None)
         self._reflow_snap_units()
         # 新建的盒子在 addWidget/reparent 之前不能 show()：无父控件的 QFrame.show()
         # 会弹出一个独立的顶层窗口。必须先放进网格布局（reparent）再显示。
@@ -440,6 +504,14 @@ class TDTSnapsWorkbench(QFrame):
         self._last_trace_version = -1
         self._last_channel_version = -1
         self._last_rate_text = ""
+        self._last_epoch = None
+        self._last_spectrum_t = 0
+        self._combo_count = 0
+        self._selected = None
+        self.voltage_curve.setData([], [])
+        self.event_curve.setData([], [])
+        self.pca_centers.setData([])
+        self.zoom_unsorted_curve.setData([], [])
         self.trace_curve.setData([], [])
         self._clear_dynamic_units()
         self.zoom_empty_text.setVisible(True)
@@ -485,6 +557,8 @@ class TDTSnapsWorkbench(QFrame):
         ch = int(channel_index)
         if ch != self._channel_index:
             self._channel_index = ch
+            self._selected = None
+            self._last_spectrum_t = 0
             self._auto_y_bounds = None
             self._auto_y_updates = 0
             self._last_auto_y_t = 0.0
@@ -580,24 +654,123 @@ class TDTSnapsWorkbench(QFrame):
                 p.setXRange(0.0, x_max, padding=0.02)
         return self._x_axis
 
-    def _set_empty_hint(self, is_active: bool) -> None:
+    def _set_empty_hint(self, is_active: bool, sealed: bool) -> None:
         """右侧无单元窗时的占位说明：区分“未激活”和“已激活但暂无 Spike”。"""
-        text = (
-            "已激活，等待 Spike 数据…"
-            if is_active
-            else "该通道未激活：在左侧总览里选中它，才有波形与 Spike 数据"
-        )
+        if self.disabled:
+            text = "此通道在 RHX 中已禁用，请先启用该道并打开高通波形输出"
+        elif self.output_missing:
+            text = "需要在 RHX 里打开这一路的输出（高通波形）"
+        elif is_active:
+            text = "本段未检出本地尖峰" if sealed else "已加入观察，等待 Spike（尖峰）数据"
+        elif not self.join_btn.isHidden():
+            text = "尚未观察。点上方「加入观察」即可接收本道波形。"
+        else:
+            text = "连接数据源后选择要观察的通道"
         if text != self._empty_hint:
             self._empty_hint = text
             self._snap_empty_label.setText(text)
 
-    def refresh_from_state(self, state: UIStateStore, rates_hz: np.ndarray) -> None:
+    def _select_unit(self, uid: int) -> None:
+        if uid <= 0:
+            return
+        self._selected = uid
+        self._style_units()
+
+    def _style_units(self) -> None:
+        for uid, hdr in self.snap_headers.items():
+            chosen = uid == self._selected
+            border = "#F8FAFC" if chosen else "#555555"
+            style = (
+                "color: white; font-size: 12px; font-weight: 600; background: #000000;"
+                f"border: 1px solid {border}; padding: 1px 3px;"
+            )
+            hdr.setText(self._titles.get(uid, f"U{uid}") + ("  已选中" if chosen else ""))
+            if hdr.styleSheet() == style:
+                continue
+            hdr.setStyleSheet(style)
+            if uid > 0:
+                curve = self.zoom_tpl_curves[uid]
+                curve.setZValue(30 if chosen else 12)
+                curve.setPen(
+                    pg.mkPen(
+                        "#FFFFFF" if chosen else get_unit_color_rgba(uid),
+                        width=2.2 if chosen else 1.5,
+                    )
+                )
+
+    def _update_titles(self, epoch: EpochSnapshot | None, ch: int) -> None:
+        row = epoch.channels[ch] if epoch and ch < len(epoch.channels) else None
+        groups = {}
+        if row:
+            joint = epoch.grouping != "单通道独立"
+            groups = {u.unit_id: u for u in epoch.units_by_channel.get(ch, ())}
+        for uid in self.snap_headers:
+            if uid == 0:
+                n = row.unassigned if row else 0
+                reasons = " · ".join(
+                    f"{reason} {count}" for i, reason, count in epoch.u0_counts if i == ch
+                ) if row else ""
+                self._titles[uid] = f"U0  未分组 · {n} 峰" + (f"\n{reasons}" if reasons else "")
+                self.snap_headers[uid].setToolTip(reasons or "本段未分组峰")
+                continue
+            unit = groups.get(uid)
+            label = f"{unit_glyph(uid)} U{uid}"
+            if unit:
+                rate = "未知" if unit.local_rate_hz is None else f"{unit.local_rate_hz:.2f} Hz"
+                scope = "联合" if joint else ""
+                self._titles[uid] = (
+                    f"{label}  {scope}{unit.n_spikes} 峰 · {rate}\n{GRADE_NAMES[unit.grade_code]}"
+                )
+                self.snap_headers[uid].setToolTip(
+                    "点击高亮均值。U 是组号。峰数和发放率为本段累计。" + unit.grade_reason
+                )
+            else:
+                self._titles[uid] = f"{label}  本段暂无统计"
+        self._style_units()
+
+    def _refresh_spectra(self, state: UIStateStore, ch: int) -> None:
+        voltage, ticks = state.spectral_window(ch)
+        fs = state.sample_rate_hz
+        duration = len(voltage) / fs
+        ready = duration >= 0.1
+        time_text = f"近 {duration:.2f} 秒" if ready else "等待连续有效电压"
+        self.voltage_plot.setTitle(
+            f"本道电压功率谱 · {time_text} · 虚线 50 Hz 奇次谐波", color=PLOT_MUTED, size="9pt"
+        )
+        rhythm = time_text if len(ticks) >= 2 or not ready else "有效窗内少于 2 峰"
+        self.event_plot.setTitle(
+            f"本道事件节律谱 · {rhythm} · 本地检出", color=PLOT_MUTED, size="9pt"
+        )
+        if not ready:
+            self.voltage_curve.setData([], [])
+            self.event_curve.setData([], [])
+            return
+        freq, power = periodogram(voltage, fs, window="hann")
+        keep = (freq > 0) & (freq <= 3000)
+        self.voltage_curve.setData(freq[keep], 10 * np.log10(np.maximum(power[keep], 1e-12)))
+        if len(ticks) < 2:
+            self.event_curve.setData([], [])
+            return
+        # 每毫秒的本地峰数，包含未分组峰；只使用完整的毫秒窗。
+        bins = int(duration * 1000)
+        counts = np.bincount((ticks * 1000 / fs).astype(int), minlength=bins)[:bins]
+        freq, power = periodogram(counts * 1000.0, 1000.0, window="hann")
+        keep = (freq > 0) & (freq <= 200)
+        self.event_curve.setData(freq[keep], 10 * np.log10(np.maximum(power[keep], 1e-12)))
+
+    def refresh_from_state(
+        self,
+        state: UIStateStore,
+        rates_hz: np.ndarray,
+        epoch: EpochSnapshot | None = None,
+        metric: str = "本地",
+        default_threshold: float = -50.0,
+    ) -> None:
+        """Refresh the independent viewer and keep preview size separate from epoch totals."""
         self._sync_channel_items(state)
-
-        # 本面板的通道只由自己的下拉框决定，不跟随左侧选择/热图点击。
         ch = self._channel_index
-
-        snap = state.get_channel_snapshot(ch)
+        self.identity_label.setText(state.channel_identity(ch))
+        snap = state.get_channel_snapshot(ch, detail=True)
         self.zoom_empty_text.setVisible(not snap.raw_waveforms and not snap.templates)
         trace_snap = state.get_channel_trace_snapshot(ch, max_points=2000)
         if trace_snap.version != self._last_trace_version:
@@ -614,38 +787,54 @@ class TDTSnapsWorkbench(QFrame):
             else:
                 self.trace_curve.setData([], [])
 
-        rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
-        version, unit_count = state.get_channel_version_and_unit_count(ch)
-        ch_name = state.get_channel_name(ch)
-        is_active = ch in set(state.get_active_channels())
+        row = epoch.channels[ch] if epoch and ch < len(epoch.channels) else None
+        rate = rates_hz[ch] if 0 <= ch < rates_hz.size else np.nan
+        value = format_firing_rate(rate)
+        selected = ch in state.get_active_channels()
+        active = selected or bool(trace_snap.samples_uv.size)
+        connected = state.get_status_snapshot().connected
+        self.disabled = not state.channel_enabled(ch)
+        missing = self.output_missing or self.disabled
+        self.join_btn.setVisible(connected and not selected and not missing)
+        self._set_empty_hint(active, bool(epoch and epoch.sealed))
+        if row and row.status == "已屏蔽" and not missing:
+            self._snap_empty_label.setText("已屏蔽 · 可在预处理菜单核对坏道设置")
+            self._empty_hint = ""
+        threshold = state.get_channel_threshold(ch, default_threshold)
+        if threshold != self._threshold_uv:
+            self.set_threshold_uv(threshold)
+        mode = "本道独立" if self.independent else "跟随"
+        self.threshold_label.setText(f"{mode} {threshold:.1f} µV")
+        editable = self.can_edit and active and connected and not missing
+        self.minus_btn.setEnabled(editable)
+        self.plus_btn.setEnabled(editable)
+        self.follow_btn.setEnabled(editable and self.independent)
+        status = "未激活" if not active else row.status if row else "等待数据"
+        if status == "无事件":
+            status = "本地无峰"
+        if epoch and epoch.sealed and status == "观察中":
+            status = "已结束"
+        if missing:
+            status = "RHX 已禁用" if self.disabled else "RHX 未开输出"
+        self._info_label.setText(f"本段{metric} {value}  ·  {status}")
+        now = time.monotonic()
+        if now - self._last_spectrum_t >= 0.5 or epoch is not self._last_epoch:
+            self._refresh_spectra(state, ch)
+            self._last_spectrum_t = now
 
-        info_text = (
-            f"当前通道：{ch_name} (Ch {ch}) | "
-            f"发放率 {rate:.1f} Hz | 已分选 {unit_count} 单元"
-        )
-        if not is_active:
-            info_text += " | 未激活"
-        if info_text != self._last_rate_text:
-            self._last_rate_text = info_text
-            self._info_label.setText(info_text)
-
-        self._set_empty_hint(is_active)
-
-        # 只显示真实存在的单元：U0 也只有当该通道存在未分选片段时才出现。
-        wanted: set[int] = set()
-        wanted.update(int(uid) for uid in snap.unit_waveforms)
-        wanted.update(int(tpl.unit_id) for tpl in snap.templates)
-        self._ensure_units(wanted)
-
-        if version == self._last_channel_version:
+        if snap.version == self._last_channel_version and epoch is self._last_epoch:
             return
 
         detail = state.get_channel_detail_snapshot(ch)
-        wanted.update(int(uid) for uid in detail.timestamps_by_unit)
-        wanted.update(int(uid) for uid in detail.feature_coords_by_unit)
+        wanted = set(snap.unit_waveforms) | {tpl.unit_id for tpl in snap.templates}
+        wanted.update(detail.timestamps_by_unit)
+        wanted.update(detail.feature_coords_by_unit)
+        if row:
+            wanted.update(u.unit_id for u in epoch.units_by_channel.get(ch, ()))
+            if row.unassigned:
+                wanted.add(0)
+
         self._ensure_units(wanted)
-        if snap.version == self._last_channel_version:
-            return
         self._last_channel_version = snap.version
 
         sample_len = 0
@@ -662,8 +851,6 @@ class TDTSnapsWorkbench(QFrame):
             for uid in list(self.snap_wave_curves):
                 self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
                 self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
-                lbl = "U0 离群" if uid == 0 else f"Unit {uid}"
-                self.snap_headers[uid].setText(f"{lbl} (0)")
         else:
             x_axis = self._get_x_axis(sample_len, snap.sample_rate_hz)
             self._update_auto_y_range(snap.raw_waveforms[-MAX_SNAP_WAVEFORMS:])
@@ -683,10 +870,6 @@ class TDTSnapsWorkbench(QFrame):
                     "snap_u0", self.snap_wave_curves[0], s0x, s0y, connect="finite"
                 )
                 self._set_curve_data("snap_t0", self.snap_tpl_curves[0], [], [])
-                self.snap_headers[0].setText(
-                    f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})"
-                )
-
             tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
             for uid in sorted(u for u in self.zoom_unit_curves if u > 0):
                 wfs = snap.unit_waveforms.get(uid, [])[-MAX_SNAP_WAVEFORMS:]
@@ -703,19 +886,22 @@ class TDTSnapsWorkbench(QFrame):
                     self._set_curve_data(f"snap_u{uid}", self.snap_wave_curves[uid], [], [])
 
                 tpl = tpl_by_uid.get(uid)
-                if tpl is not None and tpl.mean_waveform_uv.shape[0] == sample_len:
-                    self._set_curve_data(
-                        f"zoom_t{uid}", self.zoom_tpl_curves[uid], x_axis, tpl.mean_waveform_uv
-                    )
-                    self._set_curve_data(
-                        f"snap_t{uid}", self.snap_tpl_curves[uid], x_axis, tpl.mean_waveform_uv
-                    )
-                else:
-                    self._set_curve_data(f"zoom_t{uid}", self.zoom_tpl_curves[uid], [], [])
-                    self._set_curve_data(f"snap_t{uid}", self.snap_tpl_curves[uid], [], [])
+                mean = (
+                    np.mean(wfs, axis=0)
+                    if wfs
+                    else (tpl.mean_waveform_uv if tpl is not None else None)
+                )
+                for key, curve in (
+                    ("zoom", self.zoom_tpl_curves[uid]),
+                    ("snap", self.snap_tpl_curves[uid]),
+                ):
+                    if mean is not None and mean.size == sample_len:
+                        self._set_curve_data(f"{key}_t{uid}", curve, x_axis, mean)
+                    else:
+                        self._set_curve_data(f"{key}_t{uid}", curve, [], [])
 
-                total_u = len(detail.timestamps_by_unit.get(uid, ()))
-                self.snap_headers[uid].setText(f"Unit {uid} ({total_u})")
+        self._update_titles(epoch, ch)
+        self._last_epoch = epoch
 
         # 更新 3D 特征簇散点图（2 维展示）
         has_pts = False

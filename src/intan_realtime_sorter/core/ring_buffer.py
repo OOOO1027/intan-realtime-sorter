@@ -31,6 +31,14 @@ class BoundedRingBuffer(Generic[T]):
                 self._dropped_count += 1
             return not evicted
 
+    def push_many(self, items: list[T]) -> None:
+        """Append a batch in FIFO order and count each eviction, including within the batch."""
+        with self._lock:
+            size = len(items)
+            self._dropped_count += max(0, len(self._buffer) + size - self._capacity)
+            self._buffer.extend(items)
+            self._total_pushed += size
+
     def pop_all(self, max_items: int | None = None) -> list[T]:
         """按 FIFO 顺序一次性取出最多 max_items 个元素（None 表示全部取出）。"""
         with self._lock:

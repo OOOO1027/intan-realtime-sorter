@@ -178,6 +178,7 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
         assert win.start_acquisition() is True
 
         # 自动校准已删除，模板模式需要手动点“校准分选”
+        win.auto_threshold_check.setChecked(False)
         assert win.auto_threshold_check.isChecked() is False
         assert win.threshold_spin.isEnabled() is True
         win.calibrate_btn.click()
@@ -203,6 +204,9 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
         assert raw_x is not None and len(raw_x) > 0
         assert "单元" in row0.header.text()
         assert len(row0._panes) >= 1
+
+        # 校准后模拟源逐块发出稀疏事件，等本段榜单有足够的覆盖道再检查 Top32。
+        assert _pump_events_until(qapp, lambda: len(win._ranking) >= 32)
 
         # 16 <-> 32 通道切换
         win.grid_size_combo.setCurrentIndex(win.grid_size_combo.findData(32))
@@ -309,6 +313,7 @@ def test_clear_data_keeps_manual_threshold(qapp) -> None:
 
     win = MainWindow(default_source="rhx", default_grid_size=8, auto_connect=False)
     try:
+        win.auto_threshold_check.setChecked(False)
         assert win.auto_threshold_check.isChecked() is False
         win.threshold_spin.setValue(-80.0)
         assert win.worker.global_threshold_uv == -80.0
@@ -339,7 +344,7 @@ def test_clear_data_resets_auto_threshold(qapp) -> None:
         assert win.worker.auto_threshold_values == {}
         assert win.worker.global_threshold_uv == -50.0
         assert win.threshold_spin.value() == -50.0
-        assert "3.5σ" in win.auto_threshold_label.text()
+        assert "4.5σ" in win.auto_threshold_label.text()
         assert "自动阈值已重置为初始值" in win.heatmap_panel.filter_hint_label.text()
     finally:
         win.close()

@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.statistics import EpochSnapshot
 from ..core.types import ChannelConfig, UnitTemplate
-from .state import UIStateStore, build_nan_joined_curves
+from .state import UIStateStore, build_nan_joined_curves, format_firing_rate
 from .theme import (
     BG_PLOT,
     PLOT_BORDER,
@@ -28,6 +29,8 @@ from .theme import (
     PLOT_MUTED,
     combo_style_rules,
     get_unit_color_rgba,
+    unit_glyph,
+    unit_symbol,
 )
 
 ROW_HEIGHT = 136
@@ -72,7 +75,7 @@ class _UnitPane(QFrame):
             [], [], pen=pg.mkPen(_unit_color(unit_id), width=1.0), connect="finite"
         )
         self._template_curve = self.plot.plot(
-            [], [], pen=pg.mkPen((255, 255, 255, 170), width=1.4), connect="finite"
+            [], [], pen=pg.mkPen("#FFFFFF", width=1.6), connect="finite"
         )
         self._template_has_data = False
         self._threshold_line = pg.InfiniteLine(
@@ -102,22 +105,24 @@ class _UnitPane(QFrame):
         x_axis: np.ndarray,
         waveforms: Sequence[np.ndarray],
         template: UnitTemplate | None,
+        total: int = 0,
     ) -> None:
+        """Plot a limited history with a high-contrast mean or calibration template."""
         wfs = list(waveforms)[:MAX_WAVEFORMS]
         xs, ys = build_nan_joined_curves(wfs, x_axis)
         self._curve.setData(xs, ys)
-        if template is not None and template.mean_waveform_uv.size == x_axis.size:
+        if wfs:
+            self._template_curve.setData(x_axis, np.mean(wfs, axis=0))
+            self._template_has_data = True
+        elif template is not None and template.mean_waveform_uv.size == x_axis.size:
             self._template_curve.setData(x_axis, template.mean_waveform_uv)
             self._template_has_data = True
         elif self._template_has_data:
             # 在线 GMM 没有模板曲线；曲线本来就空时不必每帧再 setData 一次。
             self._template_curve.setData([], [])
             self._template_has_data = False
-
-        n = len(wfs)
-        rate = float(template.firing_rate_hz) if template is not None else 0.0
-        suffix = f" {rate:.1f} Hz" if rate > 0 else ""
-        self.title.setText(f"U{self.unit_id} · {n} 条{suffix}")
+        name = "U0 未分组" if not self.unit_id else f"{unit_glyph(self.unit_id)} U{self.unit_id}"
+        self.title.setText(f"{name}\n预览 {len(wfs)} 条 / 共 {total} 条")
 
 
 class ChannelSpikeRow(QWidget):
@@ -183,6 +188,8 @@ class ChannelSpikeRow(QWidget):
         self._raw_curve = self.overlay_plot.plot(
             [], [], pen=pg.mkPen((226, 232, 240, 90)), connect="finite"
         )
+        self._drag_mean = self.overlay_plot.plot(pen=pg.mkPen("#FFFFFF", width=2))
+        self._preview = False
         body.addWidget(self.overlay_plot, stretch=3)
 
         self.feature_plot = pg.PlotWidget()
@@ -233,6 +240,10 @@ class ChannelSpikeRow(QWidget):
         # _ensure_units 丢掉 previous 集合，旧单元窗（U1/U2…）就再也删不掉。
         self._ensure_units(())
         self._unit_ids = (-1,)
+        self._last_feature_t = 0
+        self._drag_mean.setData([], [])
+        self._preview = False
+        self.unit_scroll.show()
         self._raw_curve.setData([], [])
         self._feature_hint.setVisible(True)
         self.header.setText(self._header_text(0.0, 0))
@@ -242,7 +253,8 @@ class ChannelSpikeRow(QWidget):
             name = self._channels[self.channel_index].native_name
         else:
             name = f"Ch-{self.channel_index:03d}"
-        return f"Ch {self.channel_index:02d} · {name} | {rate_hz:.1f} Hz | {unit_count} 单元"
+        rate = format_firing_rate(rate_hz)
+        return f"Ch {self.channel_index:02d} · {name} | {rate} | {unit_count} 单元组"
 
     def _on_overlay_clicked(self, event) -> None:
         if event.double():
@@ -267,7 +279,7 @@ class ChannelSpikeRow(QWidget):
             )
             self._unit_curve_slots.append(curve)
             scatter = pg.ScatterPlotItem(
-                size=3.5, pen=None, brush=pg.mkBrush(_unit_color(1, 200))
+                size=6, pen=None, brush=pg.mkBrush(_unit_color(1, 200))
             )
             scatter.setVisible(False)
             self.feature_plot.addItem(scatter)
@@ -278,6 +290,10 @@ class ChannelSpikeRow(QWidget):
             if i >= len(wanted):
                 if not pane.isHidden():
                     pane.hide()
+                    # 小窗隐藏后，叠加曲线和散点仍在另两个图上，需一起清掉。
+                    self._unit_curve_slots[i].setData([], [])
+                    self._unit_scatter_slots[i].setData([], [])
+                    self._unit_scatter_slots[i].hide()
                 continue
             uid = wanted[i]
             if old_slot_for_uid.get(uid) != i:
@@ -285,7 +301,8 @@ class ChannelSpikeRow(QWidget):
                 pane.bind_unit(uid)
                 self._unit_curve_slots[i].setPen(pg.mkPen(_unit_color(uid), width=1.0))
                 scatter = self._unit_scatter_slots[i]
-                scatter.setBrush(pg.mkBrush(_unit_color(uid, 200)))
+                scatter.setBrush(pg.mkBrush(_unit_color(uid, 230)))
+                scatter.setSymbol(unit_symbol(uid))
                 scatter.setData([], [])
                 scatter.setVisible(False)
             if uid == 0:
@@ -306,23 +323,81 @@ class ChannelSpikeRow(QWidget):
         self._features_ready = False
         self.overlay_plot.setYRange(-260.0, 140.0, padding=0.0)
 
-    def update_from_state(self, state: UIStateStore, rate_hz: float) -> None:
+    def show_mean(self, state: UIStateStore, rate_hz: float) -> None:
+        """Keep a reused row cheap during a drag, with no stale feature points."""
+        if self._preview:
+            return
+        self._preview = True
+        snap = state.get_channel_snapshot(self.channel_index)
+        name = state.get_channel_name(self.channel_index)
+        rate = format_firing_rate(rate_hz)
+        self.header.setText(f"{name}   |   本段 {rate}   ·   拖动预览")
+        self._raw_curve.setData([], [])
+        for curve in self._unit_curves.values():
+            if curve is not None:
+                curve.setData([], [])
+        for scatter in self._scatters.values():
+            scatter.hide()
+        self._feature_hint.hide()
+        self.unit_scroll.hide()
+        if snap.raw_waveforms:
+            mean = np.mean(snap.raw_waveforms[-MAX_WAVEFORMS:], axis=0)
+            x = np.arange(len(mean)) * 1000 / snap.sample_rate_hz
+            self.overlay_plot.setXRange(0, x[-1], padding=0.02)
+            self.overlay_plot.setYRange(-260, 140, padding=0)
+            self._drag_mean.setData(x, mean)
+
+    def update_from_state(
+        self,
+        state: UIStateStore,
+        rate_hz: float,
+        epoch: EpochSnapshot | None = None,
+        metric: str = "本地",
+    ) -> None:
+        """Pair the live waveform preview with counts from the displayed epoch."""
+        if self._preview:
+            self._preview = False
+            self._drag_mean.setData([], [])
+            self.unit_scroll.show()
+            self._last_feature_t = 0
+            self._version = -1
         snapshot = state.get_channel_snapshot(self.channel_index)
-        units = sorted(set(snapshot.unit_waveforms) | {t.unit_id for t in snapshot.templates})
+        units = sorted(
+            set(snapshot.unit_totals) | set(snapshot.unit_waveforms)
+            | {t.unit_id for t in snapshot.templates}
+        )
         if not units:
             units = [0]
         self._ensure_units(units)
-        threshold_uv = state.get_channel_threshold(
-            self.channel_index, self._threshold_line.value()
-        )
+        threshold_uv = state.get_channel_threshold(self.channel_index, self._threshold_line.value())
         self._threshold_line.setValue(threshold_uv)
         for pane in self._panes.values():
             pane.set_threshold(threshold_uv)
+        count = snapshot.unit_count
+        result = snapshot.result_label
+        # 波形和各组总数同取一次快照。分级仍用最近结算的联合组。
+        total = sum(snapshot.unit_totals.values())
+        unassigned = snapshot.unit_totals.get(0, 0)
+        if total:
+            result = f"{total} 峰 · 未分组 {unassigned}"
+        if epoch and self.channel_index < len(epoch.channels):
+            channel = epoch.channels[self.channel_index]
+            groups = epoch.units_by_channel.get(self.channel_index, ())
+            count = len(groups)
+            good = sum(u.grade_code == "SUA" for u in groups)
+            result = (
+                f"{total} 峰 · 未分组 {unassigned} · 良好分离 {good}"
+                if total or channel.status == "观察中"
+                else "本地无峰" if channel.status == "无事件" else channel.status
+            )
+        title = self._header_text(rate_hz, count).replace(" | ", f" | 本段{metric} ", 1)
+        if result:
+            title += "  |  " + result
+        self.header.setText(title)
         if snapshot.version == self._version:
             return
         self._version = snapshot.version
 
-        self.header.setText(self._header_text(rate_hz, snapshot.unit_count))
         n_samples = (
             int(snapshot.raw_waveforms[0].size)
             if snapshot.raw_waveforms
@@ -330,9 +405,8 @@ class ChannelSpikeRow(QWidget):
             if snapshot.templates
             else 60
         )
-        x_axis = (
-            np.arange(n_samples, dtype=np.float32)
-            * (1000.0 / max(1.0, float(snapshot.sample_rate_hz)))
+        x_axis = np.arange(n_samples, dtype=np.float32) * (
+            1000.0 / max(1.0, float(snapshot.sample_rate_hz))
         )
         self.overlay_plot.setXRange(0.0, max(0.1, float(x_axis[-1])), padding=0.02)
 
@@ -349,7 +423,10 @@ class ChannelSpikeRow(QWidget):
             curve.setData(xs, ys)
 
         for uid, pane in self._panes.items():
-            pane.set_data(x_axis, snapshot.unit_waveforms.get(uid, []), tpl_by_unit.get(uid))
+            pane.set_data(
+                x_axis, snapshot.unit_waveforms.get(uid, []), tpl_by_unit.get(uid),
+                snapshot.unit_totals.get(uid, 0),
+            )
 
         now = time.monotonic()
         if now - self._last_feature_t >= 0.5:
@@ -410,6 +487,11 @@ class ChannelSpikePanel(QFrame):
         self._last_refresh = 0.0
         self._row_cursor = 0
         self._metadata_dirty = False
+        self.dragging = False
+        self.epoch: EpochSnapshot | None = None
+        self.rate_source = "本地"
+        self._state: UIStateStore | None = None
+        self._rates = np.empty(0)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -418,8 +500,11 @@ class ChannelSpikePanel(QFrame):
         self._header_row = QHBoxLayout()
         self._header_row.setContentsMargins(0, 0, 0, 0)
         self._header_row.setSpacing(8)
-        header = QLabel("逐通道 Spike 视图：叠加波形 | PCA 3D特征空间(2维展示) | 各分类波形")
+        header = QLabel(
+            "逐通道 Spike 视图：叠加波形 | 波形特征 | 分组预览 · 灰白原波形 · 彩色分组 · 白线均值"
+        )
         header.setStyleSheet(f"color: {PLOT_MUTED}; font-size: 13px; font-weight: 600;")
+        header.setToolTip("Ch 是通道编号，U 是分组编号。U0 未分组。µV 是微伏，ms 是毫秒。")
         self._header_row.addWidget(header)
         self._header_row.addStretch(1)
         layout.addLayout(self._header_row)
@@ -435,6 +520,25 @@ class ChannelSpikePanel(QFrame):
         self._container_layout.addStretch(1)
         self._scroll.setWidget(self._container)
         layout.addWidget(self._scroll, stretch=1)
+        bar = self._scroll.verticalScrollBar()
+        bar.sliderPressed.connect(self._start_drag)
+        bar.valueChanged.connect(self._preview_visible)
+        bar.sliderReleased.connect(self._end_drag)
+
+    def _start_drag(self) -> None:
+        self.dragging = True
+        self._preview_visible()
+
+    def _preview_visible(self) -> None:
+        if self.dragging and self._state is not None:
+            for ch, row in self._visible_rows():
+                row.show_mean(self._state, self._rates[ch] if ch < len(self._rates) else np.nan)
+
+    def _end_drag(self) -> None:
+        self.dragging = False
+        self._last_refresh = 0.0
+        if self._state is not None:
+            self.refresh_from_state(self._state, self._rates)
 
     def add_header_widgets(self, *widgets: QWidget) -> None:
         """在“逐通道 Spike 视图”标题栏右侧追加控件（例如网格通道选择）。"""
@@ -511,6 +615,9 @@ class ChannelSpikePanel(QFrame):
     def refresh_from_state(
         self, state: UIStateStore, rates: np.ndarray, *, paced: bool = False
     ) -> None:
+        self._state, self._rates = state, rates
+        if self.dragging:
+            return
         now = time.monotonic()
         if not self._rows:
             return
@@ -528,7 +635,7 @@ class ChannelSpikePanel(QFrame):
                 return
             row._last_update_t = now
             rate = float(rates[ch_idx]) if 0 <= ch_idx < rates.size else 0.0
-            row.update_from_state(state, rate)
+            row.update_from_state(state, rate, self.epoch, self.rate_source)
             return
 
         if now - self._last_refresh < REFRESH_INTERVAL_S:
@@ -537,16 +644,16 @@ class ChannelSpikePanel(QFrame):
 
         for ch_idx, row in visible:
             rate = float(rates[ch_idx]) if 0 <= ch_idx < rates.size else 0.0
-            row._last_update_t = now
-            row.update_from_state(state, rate)
+            row.update_from_state(state, rate, self.epoch, self.rate_source)
 
     def _visible_rows(self) -> list[tuple[int, ChannelSpikeRow]]:
         if not self._rows:
             return []
         scroll_y = self._scroll.verticalScrollBar().value()
         viewport_h = max(ROW_HEIGHT, self._scroll.viewport().height())
-        first = max(0, scroll_y // ROW_HEIGHT)
-        last = min(len(self._rows), first + viewport_h // ROW_HEIGHT + 2)
+        pitch = ROW_HEIGHT + self._container_layout.spacing()
+        first = max(0, scroll_y // pitch)
+        last = min(len(self._rows), (scroll_y + viewport_h) // pitch + 1)
         return list(self._rows.items())[first:last]
 
 
