@@ -1,4 +1,4 @@
-﻿"""浅色（白底黑字）电生理界面配色方案、颜色表与 Qt 样式表。
+"""浅色（白底黑字）电生理界面配色方案、颜色表与 Qt 样式表。
 
 颜色参考 Intan RHX：窗口浅灰 #F0F0F0、输入/列表纯白、黑色文字、Windows 蓝 #0078D7。
 """
@@ -295,8 +295,14 @@ def build_light_stylesheet() -> str:
     QSplitter::handle {{
         background-color: {BORDER_COLOR};
     }}
-    QSplitter#RowViewPage {{
+    QSplitter#RowViewPage, QSplitter#MultiViewPage {{
         background-color: {BG_PLOT};
+    }}
+    QToolTip {{
+        color: #000000;
+        background-color: #F5F5F5;
+        border: 1px solid #ADADAD;
+        padding: 3px 5px;
     }}
     """
 

@@ -28,7 +28,9 @@ _REFIT_EVERY = 96
 _PCA_DIM = 3
 _CONFIDENCE = 0.55
 
-_FIT_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="online-fit")
+# GMM/PCA 拟合是 CPU 密集且各通道模型相互独立，用多线程并行拟合，
+# 避免全通道分选时单线程拟合排队拖慢分类（模型就绪前一律输出 U0）。
+_FIT_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="online-fit")
 
 
 class _RollingModel:

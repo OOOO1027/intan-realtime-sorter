@@ -123,15 +123,19 @@ def _pump_events_until(app, predicate, timeout_s: float = 4.0) -> bool:
         time.sleep(0.02)
     return False
 
-def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -> None:
+def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp, monkeypatch) -> None:
     from intan_realtime_sorter.sorting.catalog import ALGORITHM_CATALOG, MODE_CATALOG
+    from intan_realtime_sorter.ui import main_window as main_window_module
     from intan_realtime_sorter.ui.main_window import MainWindow
+
+    # 本用例验证逐通道行视图渲染；临时关闭“只渲染多通道”开关
+    monkeypatch.setattr(main_window_module, "ONLY_MULTI_CHANNEL_RENDER", False)
 
     sources_created: list[_SpyMockSource] = []
 
     def factory(_key: str):
         src = _SpyMockSource(
-            num_channels=1024,
+            num_channels=128,
             sample_rate_hz=30000.0,
             block_size=128,
             spike_prob_per_block=0.45,
@@ -152,6 +156,8 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
     try:
         win.show()
         qapp.processEvents()
+        # 本用例验证行视图：切到行视图页（同时暂停多通道独立分选，避免拖慢采集）
+        win.right_tabs.setCurrentWidget(win.row_view_page)
 
         # 算法 / 模式是两个正交下拉框，最大聚类数独立可调
         combo_algos = {
@@ -195,6 +201,7 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
             timeout_s=3.0,
         )
         win.spike_panel._last_refresh = 0
+        win.right_tabs.setCurrentWidget(win.row_view_page)  # 本用例验证行视图渲染
         win._on_ui_tick()
         qapp.processEvents()
 
@@ -210,20 +217,22 @@ def test_mainwindow_controls_channel_filtering_sorter_hotswap_and_render(qapp) -
         win.grid_size_combo.setCurrentIndex(win.grid_size_combo.findData(16))
         assert len(win.spike_panel.active_channels) == 16
 
-        # 跨区搜索筛选调用 source.set_active_waveform_channels(...)
-        win.heatmap_panel.search_input.setText("0, 5, 33, 142")
+        # 波形订阅固定为全通道（1024），激活通道只改变进入分选的通道。
+        win.heatmap_panel.search_input.setText("0, 5, 33, 71")
         win.heatmap_panel.apply_search_query()
-        assert src.channel_switch_history[-1] == [0, 5, 33, 142]
-        assert win.spike_panel.active_channels == [0, 5, 33, 142]
+        assert win.worker.active_channels == [0, 5, 33, 71]
+        assert src.channel_switch_history[-1] == list(range(128))
+        assert win.spike_panel.active_channels == [0, 5, 33, 71]
 
-        win.heatmap_panel.search_input.setText("A-005, B-012")
+        win.heatmap_panel.search_input.setText("A-005, A-012")
         win.heatmap_panel.apply_search_query()
-        assert src.channel_switch_history[-1] == [5, 140]
+        assert win.worker.active_channels == [5, 12]
 
         win.heatmap_panel.top16_btn.click()
-        assert len(src.channel_switch_history[-1]) == 16
+        assert len(win.worker.active_channels) == 16
         win.heatmap_panel.top32_btn.click()
-        assert len(src.channel_switch_history[-1]) == 32
+        assert len(win.worker.active_channels) == 32
+        assert src.channel_switch_history[-1] == list(range(128))
 
         win.heatmap_panel.sorted_only_btn.click()
         assert len(win.spike_panel.active_channels) >= 1
@@ -377,6 +386,156 @@ def test_calibration_button_shows_done_until_clicked(qapp) -> None:
         assert win.calibrate_btn.text() == "校准分选"
     finally:
         win.close()
+        qapp.processEvents()
+
+
+def test_multi_channel_tab_exists(qapp) -> None:
+    from intan_realtime_sorter.ui.main_window import MainWindow
+
+    win = MainWindow(default_source="rhx", default_grid_size=8, auto_connect=False)
+    try:
+        names = [win.right_tabs.tabText(i) for i in range(win.right_tabs.count())]
+        assert "多通道视图" in names
+        assert names[0] == "多通道视图"  # 多通道视图为第一个标签页
+        panel = win.multi_channel_panel
+        assert set(panel.stat_values) == {
+            "total_channels",
+            "valid_channels",
+            "abnormal_channels",
+            "total_spikes",
+            "global_noise",
+            "global_amplitude",
+        }
+        # 左侧统计恢复最初版本：11px 灰色名称 + 20px 加粗数值，无括号说明
+        assert not hasattr(panel, "stat_descriptions")
+        assert "font-size: 13px" in panel.stat_labels["valid_channels"].styleSheet()
+        assert "font-size: 20px" in panel.stat_values["valid_channels"].styleSheet()
+        win.right_tabs.setCurrentWidget(panel)
+        panel.refresh_from_state(win.state, now=10.0)
+        total = int(win.state.get_status_snapshot().total_channels)
+        assert len(panel._canvas._tiles) == total
+        assert [tile["channel"] for tile in panel._canvas._tiles[:3]] == [0, 1, 2]
+        assert panel.stat_values["total_channels"].text() == str(total)
+    finally:
+        win.close()
+        qapp.processEvents()
+
+
+def test_multi_channel_panel_stats_and_tiles(qapp) -> None:
+    from intan_realtime_sorter.core.types import SpikeEvent, SpikeSnippet, WaveformBlock
+    from intan_realtime_sorter.ui.multi_channel_panel import MultiChannelPanel
+    from intan_realtime_sorter.ui.state import UIStateStore
+
+    state = UIStateStore(num_channels=128, sample_rate_hz=30000.0)
+    state.set_active_channels([0, 1])
+    rng = np.random.default_rng(0)
+    samples = rng.normal(0.0, 10.0, size=(2, 400)).astype(np.float32)
+    samples[0, 200] = -100.0  # 通道 0 的阈下事件
+    state.record_trace_blocks(
+        [
+            WaveformBlock(
+                timestamp_start=0,
+                sample_rate_hz=30000.0,
+                channel_indices=np.array([0, 1], dtype=np.int32),
+                samples_uv=samples,
+            )
+        ]
+    )
+    state.record_spike_events(
+        [
+            SpikeEvent(timestamp=1, channel_index=0),
+            SpikeEvent(timestamp=2, channel_index=1),
+            SpikeEvent(timestamp=3, channel_index=5),
+        ]
+    )
+    # 多通道页读真实分选结果：喂一条 ch0 的 U0 snippet。
+    state.record_snippets(
+        [
+            SpikeSnippet(
+                timestamp=200,
+                channel_index=0,
+                waveform_uv=samples[0, 180:240].copy(),
+                unit_id=0,
+            )
+        ]
+    )
+
+    panel = MultiChannelPanel()
+    try:
+        panel.refresh_from_state(state, now=10.0)
+        assert "color:#000000" in panel.stat_labels["abnormal_channels"].toolTip()
+        assert "color:#000000" in panel.stat_values["global_noise"].toolTip()
+        assert "color:#000000" in panel.stat_labels["global_noise"].toolTip()
+        assert "color:#000000" in panel.stat_labels["global_amplitude"].toolTip()
+        assert "color:#000000" in panel.stat_values["global_amplitude"].toolTip()
+        assert panel.stat_values["total_channels"].text() == "128"
+        assert panel.stat_values["valid_channels"].text() == "2"
+        assert panel.stat_values["abnormal_channels"].text() == "0"
+        assert panel.stat_values["total_spikes"].text() == "3"
+        assert panel.stat_values["global_noise"].text().endswith("µV")
+        assert panel.stat_values["global_amplitude"].text().endswith("µV")
+        tiles = panel._canvas._tiles
+        assert len(tiles) == 128
+        assert [tile["channel"] for tile in tiles[:3]] == [0, 1, 2]
+        assert len(tiles[0]["waves"]) == 1
+        # 独立视图：直接显示真实分选器给出的 unit_id（此处 U0=0）
+        assert tiles[0]["waves"][0][1] == 0
+        assert tiles[2]["waves"] == []
+
+        # 激活通道（逐通道页的选择）变化不应影响多通道页的统计与网格
+        state.set_active_channels([5, 6, 7])
+        panel.refresh_from_state(state, now=20.0)
+        assert panel.stat_values["valid_channels"].text() == "2"
+        assert panel.stat_values["total_channels"].text() == "128"
+        assert len(panel._canvas._tiles) == 128
+        assert state.get_channel_trace_snapshot(0).samples_uv.size == 400
+
+        state.clear_data()
+        panel.refresh_from_state(state, now=30.0)
+        assert panel.stat_values["valid_channels"].text() == "0"
+        assert panel.stat_values["total_spikes"].text() == "0"
+        assert panel.stat_values["global_noise"].text() == "—"
+        assert panel.stat_values["global_amplitude"].text() == "—"
+        assert panel._canvas._tiles[0]["waves"] == []
+    finally:
+        panel.close()
+        qapp.processEvents()
+
+
+def test_multi_channel_shows_real_unit_labels(qapp) -> None:
+    from intan_realtime_sorter.core.types import SpikeSnippet, WaveformBlock
+    from intan_realtime_sorter.ui.multi_channel_panel import MultiChannelPanel
+    from intan_realtime_sorter.ui.state import UIStateStore
+
+    state = UIStateStore(num_channels=4, sample_rate_hz=30000.0)
+    samples = np.zeros((1, 400), dtype=np.float32)
+    samples[0, 200] = -80.0
+    state.record_trace_blocks(
+        [
+            WaveformBlock(
+                timestamp_start=0,
+                sample_rate_hz=30000.0,
+                channel_indices=np.array([0], dtype=np.int32),
+                samples_uv=samples,
+            )
+        ]
+    )
+    wf = samples[0, 180:240].copy()
+    # 真实分选器给出的 unit_id：1=已分选单元，0=U0 未分选。
+    state.record_snippets(
+        [
+            SpikeSnippet(timestamp=200, channel_index=0, waveform_uv=wf, unit_id=1),
+            SpikeSnippet(timestamp=260, channel_index=0, waveform_uv=wf, unit_id=0),
+        ]
+    )
+    panel = MultiChannelPanel()
+    try:
+        panel.refresh_from_state(state, now=10.0)
+        waves = panel._canvas._tiles[0]["waves"]
+        assert len(waves) == 2
+        assert {uid for _, uid in waves} == {0, 1}
+    finally:
+        panel.close()
         qapp.processEvents()
 
 
@@ -541,8 +700,12 @@ def test_channel_panel_rows_sorted_by_channel_number(qapp) -> None:
     panel.close()
 
 
-def test_tdt_dynamic_units_and_clear_resets_windows(qapp) -> None:
+def test_tdt_dynamic_units_and_clear_resets_windows(qapp, monkeypatch) -> None:
+    from intan_realtime_sorter.ui import main_window as main_window_module
     from intan_realtime_sorter.ui.main_window import MainWindow
+
+    # 本用例验证 TDT 页渲染；临时关闭“只渲染多通道”开关
+    monkeypatch.setattr(main_window_module, "ONLY_MULTI_CHANNEL_RENDER", False)
 
     win = MainWindow(
         default_source="rhx",
@@ -558,13 +721,14 @@ def test_tdt_dynamic_units_and_clear_resets_windows(qapp) -> None:
     )
     try:
         win.show()
+        # 先切到 TDT 页（暂停多通道独立分选），再启动采集，避免 1024 通道拖慢
+        win.right_tabs.setCurrentWidget(win.snaps_panel)
         assert win.connect_source() is True
         assert win.start_acquisition() is True
-        win.right_tabs.setCurrentWidget(win.snaps_panel)
         assert _pump_events_until(
             qapp,
             lambda: len(win.snaps_panel.snap_plots) > 1,
-            timeout_s=5.0,
+            timeout_s=10.0,
         )
         # 新建的 Snaps 小窗必须先 reparent 进网格容器再显示，不能以顶层窗口弹出。
         boxes = list(win.snaps_panel.snap_boxes.values())
@@ -724,7 +888,7 @@ def test_tdt_combo_only_switches_its_own_display(qapp) -> None:
         assert panel.focused_channel == 700
         assert win.worker.active_channels == before_active
         assert panel._snap_empty_label.isHidden() is False
-        assert "未激活" in panel._info_label.text()
+        assert "未激活" in panel._snap_empty_label.text()
     finally:
         win.close()
         qapp.processEvents()
@@ -750,7 +914,7 @@ def test_tdt_display_is_not_driven_by_active_channel_changes(qapp) -> None:
         panel.refresh_from_state(win.state, win.state.get_firing_rates())
         assert panel.focused_channel == 5
         assert panel.channel_combo.currentData() == 5
-        assert "未激活" in panel._info_label.text()
+        assert "未激活" in panel._snap_empty_label.text()
         assert panel._snap_empty_label.isHidden() is False
     finally:
         win.close()

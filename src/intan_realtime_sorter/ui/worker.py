@@ -105,6 +105,19 @@ class AcquisitionWorker:
         with self._control_lock:
             return list(self._active_channels)
 
+    def _all_waveform_channels(self) -> list[int]:
+        """全部采集通道。
+
+        波形订阅固定为全通道，与“激活通道”（只决定哪些通道进入分选）解耦：
+        多通道展示/统计独立使用全通道数据，不随逐通道页的通道选择变化。
+        """
+        total = (
+            self._metadata.num_channels
+            if self._metadata is not None
+            else self._state.num_channels
+        )
+        return list(range(int(total)))
+
     @property
     def global_threshold_uv(self) -> float:
         with self._control_lock:
@@ -133,11 +146,12 @@ class AcquisitionWorker:
             self._state.set_active_channels(valid_active)
 
             try:
-                source.set_active_waveform_channels(valid_active)
+                source.set_active_waveform_channels(self._all_waveform_channels())
             except NotImplementedError:
                 pass
 
             self._apply_threshold_to_source_locked(valid_active, self._global_threshold_uv)
+            self._state.set_global_threshold_uv(self._global_threshold_uv)
             self._state.set_channel_thresholds(
                 {
                     ch: self._effective_threshold(ch, self._global_threshold_uv)
@@ -187,7 +201,7 @@ class AcquisitionWorker:
                 raise RuntimeError("请先连接数据源，再开始采集。")
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._source.set_active_waveform_channels(self._active_channels)
+            self._source.set_active_waveform_channels(self._all_waveform_channels())
             self._source.start_acquisition()
             self._auto_threshold_blocks.clear()
             self._auto_threshold_start_t = time.monotonic()
@@ -251,7 +265,8 @@ class AcquisitionWorker:
             self._state.set_active_channels(cleaned)
 
             if self._source is not None and self._source.is_connected():
-                self._source.set_active_waveform_channels(cleaned)
+                # 波形订阅固定全通道，不随激活通道（分选范围）变化。
+                self._source.set_active_waveform_channels(self._all_waveform_channels())
                 # 只给新增通道补下阈值；已有通道的阈值不必每次点击都重发。
                 added = [ch for ch in cleaned if ch not in previous]
                 if added:
@@ -274,6 +289,7 @@ class AcquisitionWorker:
         thr = float(threshold_uv)
         with self._control_lock:
             self._global_threshold_uv = thr
+            self._state.set_global_threshold_uv(thr)
             active = list(self._active_channels)
             self._apply_threshold_to_source_locked(active, thr)
             self._state.set_channel_thresholds({ch: thr for ch in active})
@@ -477,6 +493,31 @@ class AcquisitionWorker:
             )
         return thresholds
 
+    def _filter_active_blocks(self, blocks: Sequence[WaveformBlock]) -> list[WaveformBlock]:
+        """从全通道波形块中只挑出激活通道的行，供分选、校准和自动阈值使用。"""
+        active = list(self._active_channels)
+        if not active:
+            return []
+        active_arr = np.asarray(active, dtype=np.int32)
+        out: list[WaveformBlock] = []
+        for block in blocks:
+            channels = block.channel_indices
+            mask = np.isin(channels, active_arr)
+            if not mask.any():
+                continue
+            if bool(mask.all()):
+                out.append(block)
+                continue
+            out.append(
+                WaveformBlock(
+                    timestamp_start=block.timestamp_start,
+                    sample_rate_hz=block.sample_rate_hz,
+                    channel_indices=np.ascontiguousarray(channels[mask], dtype=np.int32),
+                    samples_uv=np.ascontiguousarray(block.samples_uv[mask]),
+                )
+            )
+        return out
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             with self._control_lock:
@@ -499,9 +540,12 @@ class AcquisitionWorker:
 
             if blocks:
                 self._state.record_trace_blocks(blocks[-16:])
-                self._maybe_apply_auto_threshold(blocks, source)
+                active_blocks = self._filter_active_blocks(blocks)
+                self._maybe_apply_auto_threshold(active_blocks, source)
+            else:
+                active_blocks = []
 
-            self._handle_calibration_step(blocks)
+            self._handle_calibration_step(active_blocks)
 
             if not blocks:
                 if not events:
@@ -514,6 +558,7 @@ class AcquisitionWorker:
             collected_snippets = []
             with self._sorter_lock:
                 sorter = self._sorter
+                # 单一分选器分选全部通道，结果统一写入 state，三个页面共享读取。
                 for block in blocks:
                     collected_snippets.extend(sorter.process_block(block))
             latency_ms = (time.perf_counter() - t_start) * 1000.0
@@ -546,6 +591,10 @@ class AcquisitionWorker:
             with self._control_lock:
                 self._auto_threshold_values = dict(thresholds)
                 self._state.set_channel_thresholds(thresholds)
+                # 独立视图（多通道展示）读全局阈值：自动模式下取自动阈值中位数。
+                self._state.set_global_threshold_uv(
+                    float(np.median(list(thresholds.values())))
+                )
                 self._auto_threshold_done = True
                 if source.is_connected():
                     for ch, thr in thresholds.items():
