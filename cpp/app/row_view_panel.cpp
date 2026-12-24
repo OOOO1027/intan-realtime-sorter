@@ -158,45 +158,51 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         std::set<int> uset;
         for (const auto& w : waves) if (w.unit_id > 0) uset.insert(w.unit_id);
         int units = static_cast<int>(uset.size());
-        // 头
+        // 头（与原版一致：Ch XX · F-XXX | rate Hz | N 单元）
         p.setPen(QColor(theme::PLOT_FG));
         p.setFont(QFont("Microsoft YaHei", 9, QFont::Bold));
-        p.drawText(6, y + 14, QString("Ch %1 | %2 Hz | %3 单元").arg(ch, 2, 10, QChar('0'))
+        p.drawText(6, y + 14, QString("Ch %1 · F-%2 | %3 Hz | %4 单元")
+                   .arg(ch, 2, 10, QChar('0')).arg(ch, 3, 10, QChar('0'))
                    .arg(rate, 0, 'f', 1).arg(units));
         int body_top = y + 20, body_h = kRowHeight - 24;
-        int overlay_w = std::min(300, width() / 4);
-        int feature_w = std::min(200, width() / 5);
+        int overlay_w = std::min(320, width() / 4);
+        int feature_w = std::min(230, width() / 5);
         int unit_left = 6 + overlay_w + 6 + feature_w + 6;
-        // 叠加波形（带坐标刻度）
+        const QColor frame(theme::PLOT_BORDER);  // #8A8A8A，原版框色
+        // 叠加波形（照搬原版：Y 固定 -260~140、网格 alpha0.16、轴字 PLOT_FG 雅黑7pt、
+        // 阈值 #94A3B8 虚线、PLOT_BORDER 框）
         QRectF ov(6, body_top, overlay_w, body_h);
-        float scale = 1.0f;
-        for (const auto& w : waves) for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
-        float nice = std::max(50.0f, std::ceil(scale / 50.0f) * 50.0f);
-        float pl = ov.left() + 30, pr = ov.right() - 3;
-        float pt = ov.top() + 3, pb = ov.bottom() - 13;
-        float mid = (pt + pb) / 2, amp = (pb - pt) / 2 - 1;
-        auto yof = [&](float v) { return mid - amp * (v / nice); };
-        p.setFont(QFont("Microsoft YaHei", 6));
-        // Y 刻度
-        for (int k = -1; k <= 1; ++k) {
-            float val = nice * k;
-            float yy = yof(val);
-            p.setPen(QColor(50, 50, 50));
-            p.drawLine(QPointF(pl, yy), QPointF(pr, yy));
-            p.setPen(QColor(theme::PLOT_MUTED));
-            p.drawText(static_cast<int>(ov.left() + 1), static_cast<int>(yy + 3), QString::number(static_cast<int>(val)));
-        }
+        const float ytop = 140.0f, ybot = -260.0f;
+        float pl = ov.left() + 34, pr = ov.right() - 6;
+        float pt = ov.top() + 4, pb = ov.bottom() - 16;
+        auto yof = [&](float v) { return pt + (pb - pt) * (ytop - v) / (ytop - ybot); };
         int W0 = waves.empty() ? 60 : static_cast<int>(waves.front().waveform.size());
-        auto xof = [&](float ms) { return pl + (pr - pl) * (ms * 30.0f) / float(W0 - 1); };
-        // X 刻度 0/1/2 ms
-        for (int t = 0; t <= 2; ++t) {
-            float xx = xof(static_cast<float>(t));
-            if (xx > pr) break;
-            p.setPen(QColor(50, 50, 50));
-            p.drawLine(QPointF(xx, pt), QPointF(xx, pb));
-            p.setPen(QColor(theme::PLOT_MUTED));
-            p.drawText(static_cast<int>(xx - 3), static_cast<int>(ov.bottom() - 2), QString::number(t));
+        float xmax_ms = (W0 - 1) / 30.0f;
+        auto xof = [&](float ms) { return pl + (pr - pl) * ms / xmax_ms; };
+        p.setFont(QFont("Microsoft YaHei", 7));
+        QPen grid(QColor(255, 255, 255, 41));  // alpha≈0.16
+        // Y 刻度 -200/-100/0/100
+        for (float val = -200.0f; val <= 100.5f; val += 100.0f) {
+            float yy = yof(val);
+            p.setPen(grid);
+            p.drawLine(QPointF(pl, yy), QPointF(pr, yy));
+            p.setPen(QColor(theme::PLOT_FG));
+            p.drawText(static_cast<int>(ov.left() + 2), static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
         }
+        // X 刻度 0/0.5/1/1.5/2 ms
+        for (float ms = 0.0f; ms <= xmax_ms + 0.01f; ms += 0.5f) {
+            float xx = xof(ms);
+            p.setPen(grid);
+            p.drawLine(QPointF(xx, pt), QPointF(xx, pb));
+            p.setPen(QColor(theme::PLOT_FG));
+            QString lab = (static_cast<int>(ms * 2) % 2 == 0) ? QString::number(ms, 'f', 0) : QString::number(ms, 'f', 1);
+            p.drawText(static_cast<int>(xx - 6), static_cast<int>(ov.bottom() - 4), lab);
+        }
+        // 阈值虚线（#94A3B8）
+        p.setPen(QPen(QColor("#94A3B8"), 1, Qt::DashLine));
+        float ty = yof(threshold_);
+        if (ty > pt && ty < pb) p.drawLine(QPointF(pl, ty), QPointF(pr, ty));
+        // 波形
         for (const auto& w : waves) {
             QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
             int W = static_cast<int>(w.waveform.size());
@@ -204,10 +210,14 @@ void ChannelRows::paintEvent(QPaintEvent*) {
                 p.drawLine(QPointF(pl + (pr - pl) * (i - 1) / (W - 1), yof(w.waveform[i - 1])),
                            QPointF(pl + (pr - pl) * i / (W - 1), yof(w.waveform[i])));
         }
-        // 特征散点
+        p.setBrush(Qt::NoBrush);
+        p.setPen(frame); p.drawRect(ov);
+        p.setPen(QColor(theme::PLOT_FG));
+        p.drawText(static_cast<int>(ov.left() + 2), static_cast<int>(ov.top() + 10), QStringLiteral("µV"));
+        p.drawText(static_cast<int>((pl + pr) / 2 - 8), static_cast<int>(ov.bottom() - 4), QStringLiteral("ms"));
+        // 特征散点（白框）
         QRectF ft(6 + overlay_w + 6, body_top, feature_w, body_h);
-        p.setPen(QColor(60, 60, 60));
-        p.drawRect(ft);
+        p.setPen(frame); p.drawRect(ft);
         float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f; int cnt = 0;
         for (const auto& w : waves) if (w.coords.size() >= 2) {
             mnx = std::min(mnx, w.coords[0]); mxx = std::max(mxx, w.coords[0]);
@@ -224,37 +234,39 @@ void ChannelRows::paintEvent(QPaintEvent*) {
             }
         } else {
             p.setPen(QColor(theme::PLOT_MUTED));
-            p.drawText(ft, Qt::AlignCenter, QStringLiteral("无特征"));
+            p.drawText(ft, Qt::AlignCenter, QStringLiteral("无特征（未校准）"));
         }
-        p.setBrush(Qt::NoBrush);  // 复位画刷，避免后续 drawRect 被散点颜色填充
-        // unit 小窗
-        std::set<int> us;
-        for (const auto& w : waves) if (w.unit_id > 0) us.insert(w.unit_id);
+        p.setBrush(Qt::NoBrush);
+        // unit 小窗（白框 + 阈值虚线）
+        std::map<int, int> ucount;
+        for (const auto& w : waves) if (w.unit_id > 0) ucount[w.unit_id]++;
         int ux = unit_left;
-        int pane_w = 120;
+        int pane_w = 130;
         p.setFont(QFont("Microsoft YaHei", 8));
-        for (int uid : us) {
+        for (const auto& kv : ucount) {
+            int uid = kv.first;
             if (ux + pane_w > width()) break;
-            QRectF pane(ux, body_top, pane_w - 4, body_h);
-            p.setPen(QColor(60, 60, 60));
-            p.drawRect(pane);
+            QRectF pane(ux, body_top, pane_w - 6, body_h);
+            p.setPen(frame); p.drawRect(pane);
             p.setPen(theme::unit_color(uid));
-            p.drawText(pane.left() + 3, pane.top() + 12, QString("U%1").arg(uid));
-            float uscale = 1.0f;
-            for (const auto& w : waves) if (w.unit_id == uid)
-                for (float v : w.waveform) uscale = std::max(uscale, std::fabs(v));
-            float umid = pane.center().y() + 6, uamp = pane.height() / 2 - 12;
+            p.drawText(pane.left() + 4, pane.top() + 12, QString("U%1 · %2 条").arg(uid).arg(kv.second));
+            // Y 固定 -260~140（与原版 _UnitPane 一致）
+            float upt = pane.top() + 16, upb = pane.bottom() - 2;
+            auto uyof = [&](float v) { return upt + (upb - upt) * (140.0f - v) / 400.0f; };
+            // 阈值虚线（#94A3B8）
+            p.setPen(QPen(QColor("#94A3B8"), 1, Qt::DashLine));
+            float uthy = uyof(threshold_);
+            if (uthy > upt && uthy < upb)
+                p.drawLine(QPointF(pane.left(), uthy), QPointF(pane.right(), uthy));
             QColor c = theme::unit_color(uid); c.setAlpha(160); p.setPen(c);
             for (const auto& w : waves) if (w.unit_id == uid) {
                 int W = static_cast<int>(w.waveform.size());
                 for (int i = 1; i < W; ++i)
-                    p.drawLine(QPointF(pane.left() + pane.width() * (i - 1) / (W - 1), umid - uamp * w.waveform[i - 1] / uscale),
-                               QPointF(pane.left() + pane.width() * i / (W - 1), umid - uamp * w.waveform[i] / uscale));
+                    p.drawLine(QPointF(pane.left() + pane.width() * (i - 1) / (W - 1), uyof(w.waveform[i - 1])),
+                               QPointF(pane.left() + pane.width() * i / (W - 1), uyof(w.waveform[i])));
             }
             ux += pane_w;
         }
-        p.setPen(QColor(40, 40, 40));
-        p.drawLine(0, y + kRowHeight - 1, width(), y + kRowHeight - 1);
     }
 }
 
@@ -266,8 +278,8 @@ RowViewPanel::RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     auto* splitter = new QSplitter(Qt::Horizontal, this);
 
     auto* left = new QWidget(splitter);
-    left->setMinimumWidth(220);
-    left->setMaximumWidth(360);
+    left->setMinimumWidth(150);
+    left->setMaximumWidth(240);
     auto* ll = new QVBoxLayout(left);
     ll->setContentsMargins(8, 8, 8, 8);
     ll->setSpacing(6);
@@ -353,7 +365,7 @@ RowViewPanel::RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     splitter->addWidget(right);
     splitter->setStretchFactor(0, 1);
     splitter->setStretchFactor(1, 4);
-    splitter->setSizes({260, 880});
+    splitter->setSizes({180, 960});
     root->addWidget(splitter, 1);
     apply_filter();
 }

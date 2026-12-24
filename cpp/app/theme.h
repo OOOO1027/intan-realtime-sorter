@@ -12,6 +12,7 @@ inline const QString BG_PLOT = "#000000";
 inline const QString BORDER_COLOR = "#C8C8C8";
 inline const QString PLOT_FG = "#D0D0D0";
 inline const QString PLOT_MUTED = "#9A9A9A";
+inline const QString PLOT_BORDER = "#8A8A8A";
 inline const QString TEXT_PRIMARY = "#000000";
 inline const QString TEXT_MUTED = "#555555";
 inline const QString ACCENT_PRIMARY = "#0067C0";

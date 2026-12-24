@@ -46,12 +46,14 @@ public:
     void refresh();
     void set_channels(std::vector<int> chans);
     void set_default_count(int n) { default_count_ = n; }
+    void set_threshold(float t) { threshold_ = t; }
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
     std::shared_ptr<StateStore> state_;
     std::vector<int> chans_;
     int default_count_ = 32;
+    float threshold_ = -50.0f;
 };
 
 class RowViewPanel : public QWidget {
@@ -59,6 +61,7 @@ class RowViewPanel : public QWidget {
 public:
     explicit RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
+    void set_threshold(float t) { rows_->set_threshold(t); }
 signals:
     void channelSelected(int ch);
 private slots:

@@ -65,7 +65,7 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
     p.setFont(QFont("Microsoft YaHei", 9));
     p.drawText(6, 14, QStringLiteral("叠加波形"));
     const int left = 46, right = width() - 8, top = 22, bottom = height() - 20;
-    p.setPen(QColor(60, 60, 60));
+    p.setPen(QColor(theme::PLOT_BORDER));
     p.drawRect(left, top, right - left, bottom - top);
     if (waves_.empty()) {
         p.setPen(QColor(theme::PLOT_MUTED));
@@ -79,14 +79,15 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
     if (nice < 50.0f) nice = 50.0f;
     float mid = (top + bottom) / 2.0f, amp = (bottom - top) / 2.0f - 3;
     auto yof = [&](float v) { return mid - amp * (v / nice); };
-    // Y 刻度
-    p.setFont(QFont("Microsoft YaHei", 7));
+    // Y 刻度（网格 alpha≈0.16，轴字 PLOT_FG）
+    p.setFont(QFont("Microsoft YaHei", 8));
+    QPen grid(QColor(255, 255, 255, 41));
     for (int k = -2; k <= 2; ++k) {
         float val = nice * k / 2.0f;
         float yy = yof(val);
-        p.setPen(QColor(50, 50, 50));
+        p.setPen(grid);
         p.drawLine(QPointF(left, yy), QPointF(right, yy));
-        p.setPen(QColor(theme::PLOT_MUTED));
+        p.setPen(QColor(theme::PLOT_FG));
         p.drawText(2, static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
     }
     int W = static_cast<int>(waves_.front().waveform.size());
@@ -96,13 +97,17 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
         float ms = t * 0.5f;
         float xx = xof_ms(ms);
         if (xx > right) break;
-        p.setPen(QColor(50, 50, 50));
+        p.setPen(grid);
         p.drawLine(QPointF(xx, top), QPointF(xx, bottom));
-        p.setPen(QColor(theme::PLOT_MUTED));
+        p.setPen(QColor(theme::PLOT_FG));
         QString lab = (t % 2 == 0) ? QString("%1").arg(ms, 0, 'f', 0) : QString("%1").arg(ms, 0, 'f', 1);
         p.drawText(static_cast<int>(xx - 8), height() - 6, lab);
     }
     p.drawText(right - 14, height() - 6, QStringLiteral("ms"));
+    // 阈值虚线（原版 zoom 用 #E2E8F0）
+    p.setPen(QPen(QColor("#E2E8F0"), 1, Qt::DashLine));
+    float ty = yof(threshold_);
+    if (ty > top && ty < bottom) p.drawLine(QPointF(left, ty), QPointF(right, ty));
     for (const auto& w : waves_) {
         QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
         int n = static_cast<int>(w.waveform.size());
@@ -125,7 +130,7 @@ void FeaturePlot::paintEvent(QPaintEvent*) {
     p.setFont(QFont("Microsoft YaHei", 9));
     p.drawText(6, 14, QStringLiteral("3D 特征簇（2 维展示）"));
     const int left = 10, right = width() - 10, top = 22, bottom = height() - 10;
-    p.setPen(QColor(40, 40, 40));
+    p.setPen(QColor(theme::PLOT_BORDER));
     p.drawRect(left, top, right - left, bottom - top);
     float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
     int cnt = 0;
@@ -348,6 +353,7 @@ void SingleChannelPanel::refresh() {
     auto waves = state_->channel_waveforms(channel_, 80);
     auto trace = state_->channel_trace(channel_, 1500);
     trace_->set_trace(trace, threshold_);
+    overlay_->set_threshold(threshold_);
     overlay_->set_waves(waves);
     feature_->set_waves(waves);
     rebuild_unit_row(state_->channel_detail(channel_, 600));

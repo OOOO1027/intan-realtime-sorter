@@ -37,10 +37,12 @@ class OverlayPlot : public QWidget {
 public:
     explicit OverlayPlot(QWidget* parent = nullptr);
     void set_waves(std::vector<LabeledWave> waves);
+    void set_threshold(float t) { threshold_ = t; }
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
     std::vector<LabeledWave> waves_;
+    float threshold_ = -50.0f;
 };
 
 class FeaturePlot : public QWidget {

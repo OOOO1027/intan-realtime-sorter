@@ -179,6 +179,8 @@ void MainWindow::on_clear_clicked() { state_->clear(); }
 
 void MainWindow::on_threshold_changed(double v) {
     worker_->set_threshold(static_cast<float>(v));
+    single_->set_threshold(static_cast<float>(v));
+    row_view_->set_threshold(static_cast<float>(v));
 }
 
 void MainWindow::on_sorter_changed(int index) {

@@ -23,29 +23,36 @@ constexpr int kTileH = 150;
 
 QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
     QImage img(kTileW, kTileH, QImage::Format_RGB32);
-    img.fill(QColor(theme::BG_PLOT));
+    img.fill(QColor("#0E0E0E"));  // 原版 tile 底色
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, false);
     if (waves.empty()) { p.end(); return img; }
     float scale = 1.0f;
     for (const auto& w : waves)
         for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
-    const int top = 8, bottom = kTileH - 6;
-    const float mid = (top + bottom) / 2.0f;
-    const float amp = (bottom - top) / 2.0f;
+    // 原版几何：usable_w=W-8, usable_h=H-21, center_y=17+usable_h/2, half_h=usable_h*0.43
+    const float usable_w = kTileW - 8.0f, usable_h = kTileH - 21.0f;
+    const float center_y = 17.0f + usable_h * 0.5f, half_h = usable_h * 0.43f;
     int W = static_cast<int>(waves.front().waveform.size());
-    for (const auto& w : waves) {
-        QColor c = theme::unit_color(w.unit_id);
-        c.setAlpha(160);
-        p.setPen(c);
+    auto draw_wave = [&](const LabeledWave& w) {
         int n = static_cast<int>(w.waveform.size());
         for (int i = 1; i < n; ++i) {
-            float x0 = 4.0f + (kTileW - 8) * (i - 1) / float(W - 1);
-            float x1 = 4.0f + (kTileW - 8) * i / float(W - 1);
-            float y0 = mid - amp * (w.waveform[i - 1] / scale);
-            float y1 = mid - amp * (w.waveform[i] / scale);
+            float x0 = 4.0f + usable_w * (i - 1) / float(W - 1);
+            float x1 = 4.0f + usable_w * i / float(W - 1);
+            float y0 = center_y - (w.waveform[i - 1] / scale) * half_h;
+            float y1 = center_y - (w.waveform[i] / scale) * half_h;
             p.drawLine(QPointF(x0, y0), QPointF(x1, y1));
         }
+    };
+    // 灰色底层：全部 spike
+    p.setPen(QPen(QColor(210, 214, 220, 90), 1.0));
+    for (const auto& w : waves) draw_wave(w);
+    // 彩色聚类层：unit>0 叠上面
+    for (const auto& w : waves) {
+        if (w.unit_id <= 0) continue;
+        QColor c = theme::unit_color(w.unit_id); c.setAlpha(200);
+        p.setPen(QPen(c, 1.0));
+        draw_wave(w);
     }
     p.end();
     return img;
@@ -81,14 +88,14 @@ void ChannelGrid::paintEvent(QPaintEvent*) {
         float top = kMargin + row * (th + kGap);
         p.drawPixmap(QRectF(left, top, tw, th), tiles_[i],
                      QRectF(0, 0, tiles_[i].width(), tiles_[i].height()));
-        p.setPen(QColor(68, 68, 68));
+        p.setPen(QColor("#4C4C4C"));
         p.setBrush(Qt::NoBrush);
         p.drawRect(QRectF(left, top, tw, th));
         if (i < static_cast<int>(channels_.size())) {
             p.setFont(label_font);
             p.setPen(QColor(theme::PLOT_FG));
-            p.drawText(QRectF(left + 3, top + 1, tw - 6, 16), Qt::AlignLeft | Qt::AlignTop,
-                       QString("Ch-%1").arg(channels_[i], 3, 10, QChar('0')));
+            p.drawText(QRectF(left + 5, top + 1, tw - 10, 15), Qt::AlignLeft | Qt::AlignVCenter,
+                       QString::number(channels_[i]));
         }
     }
 }
