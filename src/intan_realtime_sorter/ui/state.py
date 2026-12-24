@@ -502,6 +502,7 @@ class UIStateStore:
         self._templates_by_channel: dict[int, list[UnitTemplate]] = {}
         self._template_version: int = 0
         self._channel_thresholds: dict[int, float] = {}
+        self._global_threshold_uv: float = -50.0
         self._raster_version: int = 0
         self._raster_events: deque[tuple[int, int, int]] = deque(maxlen=MAX_RASTER_EVENTS)
         self._latest_timestamp: int = 0
@@ -509,7 +510,11 @@ class UIStateStore:
         # 连续波形按通道缓存：TDT 面板是独立的单通道展示，不再依赖全局“聚焦通道”。
         self._trace_chunks: dict[int, deque[np.ndarray]] = {}
         self._trace_totals: dict[int, int] = {}
+        self._trace_rx_totals: dict[int, int] = {}
         self._trace_version: int = 0
+        # 全部通道累计检测到的 Spike 事件数（clear_data 时归零）。
+        self._total_spike_count: int = 0
+        self._channel_spike_counts: dict[int, int] = {}
         self._latency_window: deque[float] = deque(maxlen=30)
         self._status = StatusSnapshot(
             active_channel_count=len(self._active_channels),
@@ -548,7 +553,10 @@ class UIStateStore:
             # 清空前缓存的旧波形原样画回来，看起来像“没清除”。
             self._trace_chunks.clear()
             self._trace_totals.clear()
+            self._trace_rx_totals.clear()
             self._trace_version += 1
+            self._total_spike_count = 0
+            self._channel_spike_counts.clear()
             self._latest_timestamp = 0
             self._latency_window.clear()
             self._rate_tracker.clear()
@@ -591,16 +599,21 @@ class UIStateStore:
         with self._lock:
             return float(self._channel_thresholds.get(int(channel_index), fallback))
 
+    def set_global_threshold_uv(self, threshold_uv: float) -> None:
+        """记录全局检波阈值（µV）。独立视图（如多通道展示）直接读它，不依赖激活通道。"""
+        with self._lock:
+            self._global_threshold_uv = float(threshold_uv)
+
+    def get_global_threshold_uv(self) -> float:
+        with self._lock:
+            return float(self._global_threshold_uv)
+
     def set_active_channels(self, channel_indices: Sequence[int]) -> None:
         with self._lock:
             self._active_channels = [int(ch) for ch in channel_indices]
             self._status.active_channel_count = len(self._active_channels)
-            # 只保留仍在激活列表内的连续波形，避免已移除通道的采样长期占用内存。
-            keep = set(self._active_channels)
-            for ch in [c for c in self._trace_chunks if c not in keep]:
-                self._trace_chunks.pop(ch, None)
-                self._trace_totals.pop(ch, None)
-                self._trace_version += 1
+            # 连续波形现在按全通道订阅/缓存（多通道展示独立于激活通道），
+            # 切换激活通道只改变分选范围，不再裁掉非激活通道的波形缓存。
 
     def record_spike_events(
         self, events: Sequence[SpikeEvent], now_s: float | None = None
@@ -610,6 +623,20 @@ class UIStateStore:
             for ev in events:
                 if ev.timestamp > self._latest_timestamp:
                     self._latest_timestamp = ev.timestamp
+                ch = int(ev.channel_index)
+                if 0 <= ch < self._num_channels:
+                    self._total_spike_count += 1
+                    self._channel_spike_counts[ch] = self._channel_spike_counts.get(ch, 0) + 1
+
+    def get_total_spike_count(self) -> int:
+        """全部通道自上次清除数据以来累计检测到的 Spike 事件总数。"""
+        with self._lock:
+            return int(self._total_spike_count)
+
+    def get_channel_spike_count(self, channel_index: int) -> int:
+        """该通道自上次清除数据以来累计检测到的 Spike 数。"""
+        with self._lock:
+            return int(self._channel_spike_counts.get(int(channel_index), 0))
 
     def record_snippets(self, snippets: Sequence[SpikeSnippet]) -> None:
         if not snippets:
@@ -625,6 +652,17 @@ class UIStateStore:
                 if snip.timestamp > self._latest_timestamp:
                     self._latest_timestamp = snip.timestamp
             self._raster_version += 1
+
+    def get_channel_labeled_waveforms(self, channel_index: int) -> list[tuple[np.ndarray, int]]:
+        """返回该通道最近的 (波形, 真实 unit_id) 列表，供多通道页直接上色。
+
+        与逐通道/TDT 读取同一份分选结果（单一分选管线写入的共享缓冲）。
+        """
+        with self._lock:
+            buf = self._channel_buffers.get(int(channel_index))
+            if buf is None:
+                return []
+            return [(s.waveform_uv, int(s.unit_id)) for s in buf.grid_snippets]
 
     def set_templates(self, templates: Sequence[UnitTemplate], is_calibrated: bool) -> None:
         with self._lock:
@@ -680,29 +718,53 @@ class UIStateStore:
         with self._lock:
             return self._raster_version
 
+    def _append_trace_row(self, ch: int, row: np.ndarray) -> None:
+        """把一段连续采样追加到单通道 trace 环形缓存（调用方需持锁）。"""
+        chunks = self._trace_chunks.get(ch)
+        if chunks is None:
+            chunks = deque()
+            self._trace_chunks[ch] = chunks
+            self._trace_totals[ch] = 0
+        row = np.ascontiguousarray(row, dtype=np.float32)
+        chunks.append(row)
+        total = self._trace_totals[ch] + int(row.shape[0])
+        while total > self._trace_maxlen and len(chunks) > 1:
+            total -= int(chunks.popleft().shape[0])
+        self._trace_totals[ch] = total
+        # 单调累计接收采样数（不随环形缓存截断），供独立视图增量检波/积累 spike。
+        self._trace_rx_totals[ch] = self._trace_rx_totals.get(ch, 0) + int(row.shape[0])
+
     def record_trace_blocks(self, blocks: Sequence[WaveformBlock]) -> None:
         """按通道累积连续高通波形（每通道保留最近 ``_trace_maxlen`` 个采样）。"""
         if not blocks:
             return
         with self._lock:
+            channels0 = blocks[0].channel_indices
+            same_layout = all(
+                block.channel_indices.shape == channels0.shape
+                and bool(np.array_equal(block.channel_indices, channels0))
+                for block in blocks[1:]
+            )
             appended = False
-            for block in blocks:
-                for row_idx, ch_raw in enumerate(block.channel_indices.tolist()):
-                    ch = int(ch_raw)
-                    row = block.samples_uv[row_idx].astype(np.float32, copy=True)
-                    chunks = self._trace_chunks.get(ch)
-                    if chunks is None:
-                        chunks = deque()
-                        self._trace_chunks[ch] = chunks
-                        self._trace_totals[ch] = 0
-                    chunks.append(row)
-                    total = self._trace_totals[ch] + int(row.shape[0])
-                    while total > self._trace_maxlen and len(chunks) > 1:
-                        total -= int(chunks.popleft().shape[0])
-                    self._trace_totals[ch] = total
+            if same_layout:
+                # 全通道订阅后每批 block 有 128 行；同布局时沿时间拼成一整段，
+                # 每通道每次只 append 一次（原逐 block×通道的 16×128 次小循环太慢）。
+                stacked = np.concatenate([block.samples_uv for block in blocks], axis=1)
+                for row_idx, ch_raw in enumerate(channels0.tolist()):
+                    self._append_trace_row(int(ch_raw), stacked[row_idx])
                     appended = True
+            else:
+                for block in blocks:
+                    for row_idx, ch_raw in enumerate(block.channel_indices.tolist()):
+                        self._append_trace_row(int(ch_raw), block.samples_uv[row_idx])
+                        appended = True
             if appended:
                 self._trace_version += 1
+
+    def get_trace_rx_total(self, channel_index: int) -> int:
+        """该通道单调累计接收的采样数（清除数据时归零），用于增量检波。"""
+        with self._lock:
+            return int(self._trace_rx_totals.get(int(channel_index), 0))
 
     def get_channel_trace_snapshot(
         self, channel_index: int, max_points: int = 2400
@@ -795,19 +857,21 @@ class UIStateStore:
             return f"Ch-{channel_index:03d}"
 
     def get_channel_version_and_unit_count(self, channel_index: int) -> tuple[int, int]:
-        """O(1) 获取通道渲染版本号与单元数，避免版本号未变时拷贝全量波形。"""
+        """获取通道渲染版本号与「当前」单元数（与 unit 窗一致）。
+
+        单元数统计当前滚动缓冲里实际存在的 unit_id>0（加模板单元），而非累计观测集合——
+        在线重聚类移除/换号后，旧 unit 不再计入，避免统计数多于当前 unit 窗。
+        """
         with self._lock:
             tpls = self._templates_by_channel.get(channel_index)
             buf = self._channel_buffers.get(channel_index)
             tpl_ver = self._template_version << 24
             if buf is None:
                 return tpl_ver, (len(tpls) if tpls else 0)
-            if not tpls:
-                return buf.version + tpl_ver, len(buf.observed_units)
-            unit_ids = {t.unit_id for t in tpls}
-            for u in buf.observed_units:
-                if u > 0:
-                    unit_ids.add(u)
+            unit_ids = {t.unit_id for t in tpls} if tpls else set()
+            for snip in buf.grid_snippets:
+                if snip.unit_id > 0:
+                    unit_ids.add(snip.unit_id)
             return buf.version + tpl_ver, len(unit_ids)
 
     def get_firing_rates(self, now_s: float | None = None) -> np.ndarray:

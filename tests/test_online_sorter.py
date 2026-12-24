@@ -673,3 +673,50 @@ def test_coincident_artifact_rejection_blocks_r08_style_stim_and_preserves_neura
     baseline.configure(sample_rate_hz=30000.0, thresholds_uv=-50.0)
     base_out = baseline.process_block(blocks[60])
     assert any(s.channel_index >= 15 for s in base_out)
+
+
+def test_sharded_sorter_matches_single_sorter_per_channel() -> None:
+    """通道分片并行不改变逐通道检波结果（通道间模型独立）。"""
+    from intan_realtime_sorter.sorting.sharded_sorter import ShardedSorter
+
+    rng = np.random.default_rng(7)
+    t1, t2 = _build_synthetic_templates(rng)
+    num_channels = 128
+    block_size = 128
+    sr = 30000.0
+    blocks = []
+    ts = 0
+    for b in range(40):
+        samples = rng.normal(0.0, 8.0, size=(num_channels, block_size)).astype(np.float32)
+        for ch in range(num_channels):
+            if (b + ch) % 5 == 0:
+                tpl = t1 if ch % 2 == 0 else t2
+                samples[ch, 30:90] += tpl
+        blocks.append(
+            WaveformBlock(
+                timestamp_start=ts,
+                sample_rate_hz=sr,
+                channel_indices=np.arange(num_channels, dtype=np.int32),
+                samples_uv=samples,
+            )
+        )
+        ts += block_size
+
+    def run(sorter) -> dict[int, int]:
+        sorter.configure(sample_rate_hz=sr, thresholds_uv=-50.0)
+        counts: dict[int, int] = {}
+        for blk in blocks:
+            for s in sorter.process_block(blk):
+                counts[s.channel_index] = counts.get(s.channel_index, 0) + 1
+        return counts
+
+    single = run(create_sorter("online_gmm", max_units=4))
+    sharded_sorter = ShardedSorter(
+        lambda: create_sorter("online_gmm", max_units=4), num_channels, 64
+    )
+    try:
+        sharded = run(sharded_sorter)
+    finally:
+        sharded_sorter.close()
+    assert single == sharded
+    assert len(sharded) == num_channels

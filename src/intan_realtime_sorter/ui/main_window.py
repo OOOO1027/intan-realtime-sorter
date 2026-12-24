@@ -43,6 +43,7 @@ from .app_settings import load_settings, save_settings, settings_path
 from .channel_detail_dialog import ChannelDetailDialog
 from .channel_spike_panel import ChannelSpikePanel
 from .heatmap_panel import HeatmapOverviewPanel
+from .multi_channel_panel import MultiChannelPanel
 from .snaps_panel import TDTSnapsWorkbench
 from .state import (
     UIStateStore,
@@ -59,6 +60,10 @@ from .theme import (
     build_light_stylesheet,
 )
 from .worker import AcquisitionWorker
+
+# 临时开关：True 时只渲染「多通道展示」页，暂停逐通道行视图与 TDT 的刷新。
+# False 恢复按当前标签页渲染（逐通道行视图 / TDT / 多通道）。
+ONLY_MULTI_CHANNEL_RENDER = False
 
 
 def _default_source_factory(source_key: str) -> BaseDataSource:
@@ -351,9 +356,14 @@ class MainWindow(QMainWindow):
         self.snaps_panel.set_show_unsorted(True)
         self.right_tabs = QTabWidget()
         self.right_tabs.setObjectName("RightTabs")
-        self.right_tabs.addTab(self.row_view_page, "逐通道行视图")
-        self.right_tabs.addTab(self.snaps_panel, "TDT Snaps")
+        self.multi_channel_panel = MultiChannelPanel()
+        self.right_tabs.addTab(self.multi_channel_panel, "多通道视图")
+        self.right_tabs.addTab(self.row_view_page, "逐通道视图")
+        self.right_tabs.addTab(self.snaps_panel, "单通道视图")
         self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
+        if ONLY_MULTI_CHANNEL_RENDER:
+            # 性能测试期间默认显示多通道页
+            self.right_tabs.setCurrentWidget(self.multi_channel_panel)
         root_layout.addWidget(self.right_tabs, stretch=1)
 
         # 3. 底部状态栏
@@ -792,6 +802,7 @@ class MainWindow(QMainWindow):
             self._refresh_auto_threshold_label()
         else:
             self._set_threshold_display(self._manual_threshold_uv)
+            self._worker.set_global_threshold(self._manual_threshold_uv)
             self.auto_threshold_label.setText("")
 
     def _refresh_auto_threshold_label(self) -> None:
@@ -817,6 +828,8 @@ class MainWindow(QMainWindow):
         )
 
     def _on_right_tab_changed(self, _index: int) -> None:
+        if ONLY_MULTI_CHANNEL_RENDER:
+            return
         if self.right_tabs.currentWidget() is self.snaps_panel:
             self.snaps_panel.refresh_from_state(
                 self._state, self._state.get_firing_rates()
@@ -970,13 +983,23 @@ class MainWindow(QMainWindow):
         unit_counts = self._state.get_channel_unit_counts()
 
         current_tab = self.right_tabs.currentWidget()
-        if current_tab is self.row_view_page:
+        if ONLY_MULTI_CHANNEL_RENDER:
+            # 只渲染多通道页：取数/统计/聚类/渲染都在后台线程，UI 线程仅 poll + blit
+            if self._worker.is_running:
+                self.multi_channel_panel.ensure_background(self._state)
+                self.multi_channel_panel.poll()
+            else:
+                self.multi_channel_panel.stop_background()
+                self.multi_channel_panel.refresh_from_state(self._state)
+        elif current_tab is self.row_view_page:
             if now - self._last_heatmap_t >= 0.10:
                 self.heatmap_panel.update_heatmap(rates, active, unit_counts)
                 self._last_heatmap_t = now
             self.spike_panel.refresh_from_state(self._state, rates, paced=True)
         elif current_tab is self.snaps_panel:
             self.snaps_panel.refresh_from_state(self._state, rates)
+        elif current_tab is self.multi_channel_panel:
+            self.multi_channel_panel.refresh_from_state(self._state)
         self._refresh_open_dialogs()
 
         status = self._state.get_status_snapshot()
@@ -1103,6 +1126,7 @@ class MainWindow(QMainWindow):
         for dlg in list(self._detail_dialogs.values()):
             dlg.close()
         self._detail_dialogs.clear()
+        self.multi_channel_panel.stop_background()
         self._worker.disconnect()
         super().closeEvent(event)
 

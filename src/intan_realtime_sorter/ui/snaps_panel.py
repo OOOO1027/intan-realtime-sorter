@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -70,22 +71,25 @@ class TDTSnapsWorkbench(QFrame):
         self.setStyleSheet(
             f"""
             QFrame#PanelCard {{ background-color: {BG_PLOT}; border: none; border-radius: 0px; }}
+            QFrame#SnapStatsPanel {{ background-color: {BG_PLOT}; border: none; }}
             QWidget {{ background-color: {BG_PLOT}; color: {PLOT_FG}; }}
             QLabel {{ background: transparent; color: {PLOT_FG}; }}
+            QToolTip {{ color: #000000; background-color: #F5F5F5;
+                        border: 1px solid #ADADAD; padding: 3px 5px; }}
             {combo_style_rules()}
             QScrollArea {{ background-color: {BG_PLOT}; }}
             """
         )
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # 标题栏：下拉框只决定“本面板显示哪一路”，不改变左侧通道选择
+        # 通道选择下拉框（放到右侧顶部）：只决定本面板看哪一路，不改变左侧通道选择
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel("TDT 单通道分选工作台 (Snaps)")
-        title.setStyleSheet("font-size: 13px; font-weight: 600;")
-        header.addWidget(title)
+        ch_label = QLabel("通道")
+        ch_label.setStyleSheet(f"color: {PLOT_MUTED}; font-size: 12px;")
+        header.addWidget(ch_label)
 
         self.channel_combo = QComboBox()
         self.channel_combo.setEditable(False)
@@ -97,12 +101,7 @@ class TDTSnapsWorkbench(QFrame):
         )
         self.channel_combo.activated.connect(self._on_channel_combo_activated)
         header.addWidget(self.channel_combo)
-
-        self._info_label = QLabel("当前通道：Ch 0 | 发放率 0.0 Hz | 已分选 0 单元")
-        self._info_label.setStyleSheet("color: #64B5F6; font-size: 12px;")
-        header.addWidget(self._info_label)
         header.addStretch(1)
-        root.addLayout(header)
 
         self._body = QWidget()
         body_layout = QVBoxLayout(self._body)
@@ -135,9 +134,9 @@ class TDTSnapsWorkbench(QFrame):
         self.trace_plot.addItem(self.trace_thr_line)
         body_layout.addWidget(self.trace_plot)
 
-        # 2. 下方三栏：左侧放大叠加 | 中左 3D 特征簇（2 维展示） | 右侧 U0 + Unit 1..4 独立 Snaps
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(6)
+        # 2. 中间两栏并排：左 放大叠加波形 | 右 3D 特征簇（2 维展示）
+        middle_row = QHBoxLayout()
+        middle_row.setSpacing(6)
 
         # 2A. 放大叠加图
         self.zoom_plot = pg.PlotWidget()
@@ -172,7 +171,7 @@ class TDTSnapsWorkbench(QFrame):
         )
         self.zoom_plot.addItem(self.zoom_empty_text)
         self.zoom_empty_text.setPos(0.02, 0.0)
-        bottom_row.addWidget(self.zoom_plot, stretch=24)
+        middle_row.addWidget(self.zoom_plot, stretch=1)
 
         # 2B. 3D PCA 特征空间散点图（取前两维展示）
         self.pca_plot = pg.PlotWidget()
@@ -202,12 +201,14 @@ class TDTSnapsWorkbench(QFrame):
         )
         self.pca_plot.addItem(self.pca_empty_text)
         self.pca_empty_text.setPos(0.0, 0.0)
-        bottom_row.addWidget(self.pca_plot, stretch=22)
+        middle_row.addWidget(self.pca_plot, stretch=1)
 
-        # 2C. 右侧：U0 + 动态 Unit 分格 Snaps 视图（横向滚动）
+        # 3. 底部：U0 + 动态 Unit 小窗，横向一排展示（横向滚动）
         self.snap_scroll = QScrollArea()
-        self.snap_scroll.setWidgetResizable(True)
+        # 固定尺寸的 unit 窗：不随视口拉伸，超出宽度时横向滚动。
+        self.snap_scroll.setWidgetResizable(False)
         self.snap_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.snap_scroll.setFixedHeight(185)
         self.snap_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.snap_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.snap_scroll.setStyleSheet(
@@ -224,6 +225,7 @@ class TDTSnapsWorkbench(QFrame):
         self.snap_scroll.setWidget(self.snap_container)
 
         self.snap_plots: dict[int, pg.PlotWidget] = {}
+        self.snap_stats: dict[int, dict] = {}
         self.snap_wave_curves: dict[int, pg.PlotDataItem] = {}
         self.snap_tpl_curves: dict[int, pg.PlotDataItem] = {}
         self.snap_headers: dict[int, QLabel] = {}
@@ -240,17 +242,72 @@ class TDTSnapsWorkbench(QFrame):
         self._snap_empty_label.setStyleSheet(
             f"color: {PLOT_MUTED}; font-size: 11px; border: none; background: transparent;"
         )
-        self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
+        self._snap_layout.addWidget(self._snap_empty_label, 0, 0)
 
-        bottom_row.addWidget(self.snap_scroll, stretch=54)
-        body_layout.addLayout(bottom_row, stretch=1)
-        root.addWidget(self._body, stretch=1)
+        body_layout.addLayout(middle_row, stretch=1)
+        body_layout.addWidget(self.snap_scroll)
+
+        # 左侧统计块（仿多通道视图）：发放率/已分选单元等移入此处。
+        stats_panel = QFrame()
+        stats_panel.setObjectName("SnapStatsPanel")
+        stats_panel.setMinimumWidth(200)
+        stats_panel.setMaximumWidth(320)
+        stats_layout = QVBoxLayout(stats_panel)
+        stats_layout.setContentsMargins(10, 10, 10, 10)
+        stats_layout.setSpacing(2)
+        stats_title = QLabel("单通道统计")
+        stats_title.setWordWrap(True)
+        stats_title.setStyleSheet(f"color: {PLOT_MUTED}; font-size: 15px; font-weight: 600;")
+        stats_layout.addWidget(stats_title)
+        stats_layout.addSpacing(6)
+
+        self.stat_labels: dict[str, QLabel] = {}
+        self.stat_values: dict[str, QLabel] = {}
+        for key, text in (
+            ("spikes", "检测 Spike 数"),
+            ("units", "已分选单元"),
+            ("rate", "发放率"),
+            ("noise", "噪声 σ"),
+            ("std", "波形标准差"),
+            ("amplitude", "波形幅值"),
+        ):
+            name = QLabel(text)
+            name.setWordWrap(True)
+            name.setStyleSheet(f"color: {PLOT_MUTED}; font-size: 13px;")
+            value = QLabel("—")
+            value.setWordWrap(True)
+            value.setStyleSheet(f"color: {PLOT_FG}; font-size: 20px; font-weight: 600;")
+            stats_layout.addWidget(name)
+            stats_layout.addWidget(value)
+            stats_layout.addSpacing(8)
+            self.stat_labels[key] = name
+            self.stat_values[key] = value
+        stats_layout.addStretch(1)
+
+        # 右侧：顶部通道选择 + 内容（trace/中间并排/底部 unit）；左侧统计块直通到顶。
+        right_side = QWidget()
+        right_layout = QVBoxLayout(right_side)
+        right_layout.setContentsMargins(6, 6, 6, 6)
+        right_layout.setSpacing(5)
+        right_layout.addLayout(header)
+        right_layout.addWidget(self._body, stretch=1)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setObjectName("SnapViewPage")
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(stats_panel)
+        splitter.addWidget(right_side)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 4)
+        splitter.setSizes([200, 920])
+        root.addWidget(splitter, stretch=1)
 
         self._apply_y_range(-100.0, 80.0)
 
     def _create_unit_slot(self, uid: int) -> dict:
         """创建一套单元展示控件（放大曲线、PCA 散点、Snaps 小窗），供槽位复用。"""
         box = QFrame()
+        box.setFixedSize(300, 160)  # 加宽以容纳右侧统计副窗；横向一排，超宽滚动
         box.setStyleSheet(f"border: 1px solid #555555; background-color: {BG_PLOT};")
         box_layout = QVBoxLayout(box)
         box_layout.setContentsMargins(2, 2, 2, 2)
@@ -287,7 +344,31 @@ class TDTSnapsWorkbench(QFrame):
             pen=pg.mkPen("#94A3B8", width=0.9, style=Qt.PenStyle.DashLine),
         )
         plot.addItem(thr_line)
-        box_layout.addWidget(plot, stretch=1)
+
+        # 右侧统计副窗（连着 unit 窗口）：每行一项信息。
+        content_row = QHBoxLayout()
+        content_row.setSpacing(3)
+        content_row.addWidget(plot, stretch=1)
+        stats_widget = QWidget()
+        stats_widget.setFixedWidth(98)
+        stats_layout = QVBoxLayout(stats_widget)
+        stats_layout.setContentsMargins(2, 2, 2, 2)
+        stats_layout.setSpacing(3)
+        stat_labels: dict[str, QLabel] = {}
+        for key, name in (
+            ("count", "数量"),
+            ("ratio", "占比"),
+            ("rate", "放电率"),
+            ("std", "标准差"),
+        ):
+            lbl = QLabel(f"{name} —")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color: {PLOT_FG}; font-size: 10px; border: none;")
+            stats_layout.addWidget(lbl)
+            stat_labels[key] = lbl
+        stats_layout.addStretch(1)
+        content_row.addWidget(stats_widget)
+        box_layout.addLayout(content_row, stretch=1)
 
         zoom_curve = self.zoom_plot.plot(
             pen=pg.mkPen(get_unit_color_rgba(uid, 150), width=1.0),
@@ -318,6 +399,7 @@ class TDTSnapsWorkbench(QFrame):
             "zoom_curve": zoom_curve,
             "zoom_tpl_curve": zoom_tpl_curve,
             "scatter": scatter,
+            "stats": stat_labels,
         }
 
     def _bind_unit_slot(self, slot: dict, uid: int) -> None:
@@ -344,10 +426,15 @@ class TDTSnapsWorkbench(QFrame):
         slot["thr_line"].setValue(self._threshold_uv)
         for prefix in ("zoom_u", "zoom_t", "snap_u", "snap_t"):
             self._curve_nonempty[f"{prefix}{uid}"] = False
+        for key, name in (
+            ("count", "数量"), ("ratio", "占比"), ("rate", "放电率"), ("std", "标准差")
+        ):
+            slot["stats"][key].setText(f"{name} —")
 
     def _attach_unit_slot(self, slot: dict, uid: int) -> None:
         self.snap_boxes[uid] = slot["box"]
         self.snap_plots[uid] = slot["plot"]
+        self.snap_stats[uid] = slot["stats"]
         self.snap_wave_curves[uid] = slot["wave_curve"]
         self.snap_tpl_curves[uid] = slot["tpl_curve"]
         self.snap_headers[uid] = slot["header"]
@@ -363,6 +450,7 @@ class TDTSnapsWorkbench(QFrame):
         self.pca_scatters.pop(uid, None)
         box = self.snap_boxes.pop(uid, None)
         self.snap_plots.pop(uid, None)
+        self.snap_stats.pop(uid, None)
         self.snap_wave_curves.pop(uid, None)
         self.snap_tpl_curves.pop(uid, None)
         self.snap_headers.pop(uid, None)
@@ -370,18 +458,27 @@ class TDTSnapsWorkbench(QFrame):
         if box is not None:
             self._snap_layout.removeWidget(box)
             box.hide()
+        # 在线重聚类换号后，被移除 unit 的散点/曲线必须立即清空，
+        # 否则旧颜色的特征点会残留在特征簇/叠加图里（与现存 unit 窗不一致）。
+        if slot is not None:
+            for key in ("wave_curve", "tpl_curve", "zoom_curve", "zoom_tpl_curve", "scatter"):
+                slot[key].setData([], [])
         return slot
 
     def _reflow_snap_units(self) -> None:
         ordered = sorted(self.snap_plots)
+        # 底部横向一排：每个 unit 占第 0 行的一列，固定 300px 宽（含统计副窗）。
         for index, uid in enumerate(ordered):
-            self._snap_layout.addWidget(self.snap_boxes[uid], index % 2, index // 2)
+            self._snap_layout.addWidget(self.snap_boxes[uid], 0, index)
         if not ordered:
-            self._snap_layout.addWidget(self._snap_empty_label, 0, 0, 1, 2)
-        columns = max(1, (len(ordered) + 1) // 2)
-        self.snap_container.setMinimumWidth(columns * 160)
+            self._snap_layout.addWidget(self._snap_empty_label, 0, 0)
+        # 容器按内容定宽（不随视口拉伸）：总宽超出视口时由滚动区横向滚动。
+        n = len(ordered)
+        if n:
+            self.snap_container.setFixedSize(4 + 304 * n, 168)
+        else:
+            self.snap_container.adjustSize()
         self._snap_layout.setRowStretch(0, 1)
-        self._snap_layout.setRowStretch(1, 1)
 
     def _ensure_units(self, wanted: set[int]) -> None:
         """只保留真实存在的单元窗（U0 也只在有未分选片段时才出现）。
@@ -591,6 +688,49 @@ class TDTSnapsWorkbench(QFrame):
             self._empty_hint = text
             self._snap_empty_label.setText(text)
 
+    def _update_stats(
+        self,
+        rate: float,
+        unit_count: int,
+        spike_count: int,
+        samples: np.ndarray,
+    ) -> None:
+        sv = self.stat_values
+        sv["rate"].setText(f"{rate:.1f} Hz")
+        sv["units"].setText(f"{unit_count}")
+        sv["spikes"].setText(f"{spike_count}")
+        if samples.size > 0:
+            sub = samples[-12000::8]
+            med = float(np.median(sub))
+            sigma = 1.4826 * float(np.median(np.abs(sub - med)))
+            sv["noise"].setText(f"{sigma:.1f} µV")
+            sv["std"].setText(f"{float(np.std(sub)):.1f} µV")
+            sv["amplitude"].setText(f"{float(np.percentile(np.abs(sub), 99.0)):.1f} µV")
+        else:
+            sv["noise"].setText("—")
+            sv["std"].setText("—")
+            sv["amplitude"].setText("—")
+
+    def _update_unit_stats(self, uid: int, detail, snap, total_detail: int) -> None:
+        """更新 unit 右侧统计副窗：数量/占比/放电率/波形标准差（每行一项）。"""
+        stats = self.snap_stats.get(uid)
+        if stats is None:
+            return
+        timestamps = detail.timestamps_by_unit.get(uid, ())
+        count = len(timestamps)
+        stats["count"].setText(f"数量 {count}")
+        ratio = (count / total_detail * 100.0) if total_detail > 0 else 0.0
+        stats["ratio"].setText(f"占比 {ratio:.1f}%")
+        rate = 0.0
+        if count >= 2:
+            span = (max(timestamps) - min(timestamps)) / max(snap.sample_rate_hz, 1.0)
+            if span > 1e-6:
+                rate = count / span
+        stats["rate"].setText(f"放电率 {rate:.1f}Hz")
+        wfs = snap.unit_waveforms.get(uid, [])
+        std = float(np.std(np.concatenate(wfs))) if wfs else 0.0
+        stats["std"].setText(f"标准差 {std:.1f}µV")
+
     def refresh_from_state(self, state: UIStateStore, rates_hz: np.ndarray) -> None:
         self._sync_channel_items(state)
 
@@ -616,18 +756,11 @@ class TDTSnapsWorkbench(QFrame):
 
         rate = float(rates_hz[ch]) if 0 <= ch < rates_hz.size else 0.0
         version, unit_count = state.get_channel_version_and_unit_count(ch)
-        ch_name = state.get_channel_name(ch)
         is_active = ch in set(state.get_active_channels())
 
-        info_text = (
-            f"当前通道：{ch_name} (Ch {ch}) | "
-            f"发放率 {rate:.1f} Hz | 已分选 {unit_count} 单元"
+        self._update_stats(
+            rate, unit_count, state.get_channel_spike_count(ch), trace_snap.samples_uv
         )
-        if not is_active:
-            info_text += " | 未激活"
-        if info_text != self._last_rate_text:
-            self._last_rate_text = info_text
-            self._info_label.setText(info_text)
 
         self._set_empty_hint(is_active)
 
@@ -667,6 +800,7 @@ class TDTSnapsWorkbench(QFrame):
         else:
             x_axis = self._get_x_axis(sample_len, snap.sample_rate_hz)
             self._update_auto_y_range(snap.raw_waveforms[-MAX_SNAP_WAVEFORMS:])
+            total_detail = sum(len(ts) for ts in detail.timestamps_by_unit.values())
 
             u0_wfs = snap.unit_waveforms.get(0, [])[-MAX_SNAP_WAVEFORMS:]
             if self._show_unsorted and u0_wfs:
@@ -686,6 +820,7 @@ class TDTSnapsWorkbench(QFrame):
                 self.snap_headers[0].setText(
                     f"U0 离群 ({len(snap.unit_waveforms.get(0, []))})"
                 )
+                self._update_unit_stats(0, detail, snap, total_detail)
 
             tpl_by_uid = {tpl.unit_id: tpl for tpl in snap.templates}
             for uid in sorted(u for u in self.zoom_unit_curves if u > 0):
@@ -716,6 +851,7 @@ class TDTSnapsWorkbench(QFrame):
 
                 total_u = len(detail.timestamps_by_unit.get(uid, ()))
                 self.snap_headers[uid].setText(f"Unit {uid} ({total_u})")
+                self._update_unit_stats(uid, detail, snap, total_detail)
 
         # 更新 3D 特征簇散点图（2 维展示）
         has_pts = False
