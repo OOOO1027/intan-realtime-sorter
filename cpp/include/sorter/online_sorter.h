@@ -41,7 +41,7 @@ public:
     bool begin_fit(std::vector<float>& snapshot, int& N, int& W,
                    std::vector<UnitCenter>& prev, int32_t& next_uid);
     void apply_fit(const FitResult& res);
-    int32_t predict(const float* wf);
+    int32_t predict(const float* wf, std::vector<float>* coords = nullptr);
 
     std::mutex mtx;
 private:

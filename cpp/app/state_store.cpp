@@ -13,6 +13,7 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         LabeledWave lw;
         lw.waveform = s.waveform_uv;
         lw.unit_id = s.unit_id;
+        lw.coords = s.feature_coords;
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
     }
@@ -67,6 +68,24 @@ GlobalStats StateStore::compute_stats() const {
             if (a > 3.0f * med_amp || a < 0.25f * med_amp) s.abnormal_channels++;
     }
     return s;
+}
+
+void StateStore::record_trace(int ch, const float* samples, int n) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto& dq = trace_[ch];
+    for (int i = 0; i < n; ++i) dq.push_back(samples[i]);
+    while (static_cast<int>(dq.size()) > kMaxTrace) dq.pop_front();
+}
+
+std::vector<float> StateStore::channel_trace(int ch, int max_points) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<float> out;
+    auto it = trace_.find(ch);
+    if (it == trace_.end()) return out;
+    const auto& dq = it->second;
+    int start = std::max(0, static_cast<int>(dq.size()) - max_points);
+    for (int i = start; i < static_cast<int>(dq.size()); ++i) out.push_back(dq[i]);
+    return out;
 }
 
 }  // namespace app

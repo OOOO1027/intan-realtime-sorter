@@ -15,6 +15,7 @@ namespace app {
 struct LabeledWave {
     std::vector<float> waveform;
     int32_t unit_id = 0;
+    std::vector<float> coords;
 };
 
 struct GlobalStats {
@@ -39,13 +40,17 @@ public:
     // 返回某通道近期分选波形（拷贝）。
     std::vector<LabeledWave> channel_waveforms(int ch, int max_waves) const;
     GlobalStats compute_stats() const;
+    void record_trace(int ch, const float* samples, int n);
+    std::vector<float> channel_trace(int ch, int max_points) const;
 
 private:
     mutable std::mutex mtx_;
     int num_channels_;
     int64_t total_spikes_ = 0;
     std::unordered_map<int, std::deque<LabeledWave>> waves_;
+    std::unordered_map<int, std::deque<float>> trace_;
     static constexpr int kMaxWaves = 60;
+    static constexpr int kMaxTrace = 6000;
 };
 
 }  // namespace app

@@ -1,17 +1,35 @@
-// Qt 单通道视图：通道选择 + 叠加波形图（按 unit 上色）+ 单元统计。
+// Qt 单通道视图（对应 Python TDTSnapsWorkbench）：左统计 + 连续波形条 +
+// 叠加波形/特征散点并排 + 底部 unit 行（横向滚动）。
 #ifndef APP_SINGLE_CHANNEL_PANEL_H
 #define APP_SINGLE_CHANNEL_PANEL_H
 
 #include <QWidget>
+#include <QPixmap>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "state_store.h"
 
 class QComboBox;
 class QLabel;
+class QScrollArea;
+class QHBoxLayout;
 
 namespace app {
+
+class TracePlot : public QWidget {
+    Q_OBJECT
+public:
+    explicit TracePlot(QWidget* parent = nullptr);
+    void set_trace(std::vector<float> trace, float threshold);
+protected:
+    void paintEvent(QPaintEvent* event) override;
+private:
+    std::vector<float> trace_;
+    float threshold_ = -50.0f;
+};
 
 class OverlayPlot : public QWidget {
     Q_OBJECT
@@ -24,21 +42,41 @@ private:
     std::vector<LabeledWave> waves_;
 };
 
+class FeaturePlot : public QWidget {
+    Q_OBJECT
+public:
+    explicit FeaturePlot(QWidget* parent = nullptr);
+    void set_waves(std::vector<LabeledWave> waves);
+protected:
+    void paintEvent(QPaintEvent* event) override;
+private:
+    std::vector<LabeledWave> waves_;
+};
+
 class SingleChannelPanel : public QWidget {
     Q_OBJECT
 public:
     explicit SingleChannelPanel(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
+    void set_threshold(float uv) { threshold_ = uv; }
 
 private slots:
     void on_channel_changed(int index);
 
 private:
+    void rebuild_unit_row(const std::vector<LabeledWave>& waves);
+
     std::shared_ptr<StateStore> state_;
     QComboBox* channel_combo_;
-    QLabel* stats_label_;
-    OverlayPlot* plot_;
+    TracePlot* trace_;
+    OverlayPlot* overlay_;
+    FeaturePlot* feature_;
+    QWidget* unit_container_;
+    QHBoxLayout* unit_layout_;
+    std::map<std::string, QLabel*> stat_values_;
     int channel_ = 0;
+    float threshold_ = -50.0f;
+    int last_unit_sig_ = -1;
 };
 
 }  // namespace app

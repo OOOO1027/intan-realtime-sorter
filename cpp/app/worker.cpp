@@ -58,6 +58,10 @@ void Worker::loop() {
                 std::vector<float> thr(blk.num_channels, threshold_.load());
                 auto snips = sorter_.process_block(blk, thr);
                 state_->record_snippets(snips);
+                for (int ch = 0; ch < blk.num_channels; ++ch)
+                    state_->record_trace(blk.channel_indices[ch],
+                                         blk.samples_uv.data() + static_cast<size_t>(ch) * blk.block_len,
+                                         blk.block_len);
             }
         }
         return;
@@ -72,6 +76,9 @@ void Worker::loop() {
         auto blk = mock_.next_block();
         auto snips = sorter_.process_block(blk, thresholds);
         state_->record_snippets(snips);
+        for (int ch = 0; ch < blk.num_channels; ++ch)
+            state_->record_trace(ch, blk.samples_uv.data() + static_cast<size_t>(ch) * blk.block_len,
+                                 blk.block_len);
         auto elapsed = std::chrono::steady_clock::now() - t0;
         if (elapsed < block_dur) std::this_thread::sleep_for(block_dur - elapsed);
     }

@@ -52,9 +52,9 @@ void ChannelModel::apply_fit(const FitResult& res) {
     inflight_ = false;
 }
 
-int32_t ChannelModel::predict(const float* wf) {
+int32_t ChannelModel::predict(const float* wf, std::vector<float>* coords) {
     std::lock_guard<std::mutex> lk(mtx);
-    return classifier_.predict(wf);
+    return classifier_.predict(wf, coords);
 }
 
 // ---- OnlineSorter ----
@@ -113,7 +113,7 @@ void OnlineSorter::request_one_fit() {
 void OnlineSorter::classify_snippets(std::vector<SpikeSnippet>& snips) {
     for (auto& snip : snips) {
         ChannelModel& m = model_for(snip.channel_index);
-        snip.unit_id = m.predict(snip.waveform_uv.data());
+        snip.unit_id = m.predict(snip.waveform_uv.data(), &snip.feature_coords);
         m.add(snip.waveform_uv.data(), static_cast<int>(snip.waveform_uv.size()));
     }
 }

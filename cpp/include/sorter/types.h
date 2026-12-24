@@ -27,6 +27,7 @@ struct SpikeSnippet {
     int32_t channel_index = 0;
     std::vector<float> waveform_uv;         // (W,)
     int32_t unit_id = 0;
+    std::vector<float> feature_coords;      // (D,) PCA 特征坐标（可空）
 };
 
 }  // namespace sorter
