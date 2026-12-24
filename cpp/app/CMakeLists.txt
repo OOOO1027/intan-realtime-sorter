@@ -23,6 +23,7 @@ add_executable(intan_sorter_gui
   state_store.cpp
   worker.cpp
   multi_channel_panel.cpp
+  single_channel_panel.cpp
   ${CORE_DIR}/src/detector.cpp
   ${CORE_DIR}/src/rolling_model.cpp
   ${CORE_DIR}/src/model_fit.cpp
