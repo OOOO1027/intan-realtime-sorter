@@ -55,6 +55,7 @@ void MainWindow::setup_ui() {
 
     // 顶部控制栏
     auto* control_bar = new QFrame(central);
+    control_bar->setObjectName("ControlBar");
     auto* ctrl = new QHBoxLayout(control_bar);
     ctrl->setContentsMargins(8, 6, 8, 6);
     ctrl->setSpacing(8);
@@ -130,6 +131,7 @@ void MainWindow::setup_ui() {
     ctrl->addWidget(max_clusters_spin_);
 
     calibrate_btn_ = new QPushButton(QStringLiteral("校准分选"), control_bar);
+    calibrate_btn_->setObjectName("CalibrateButton");
     calibrate_btn_->setFixedWidth(112);
     connect(calibrate_btn_, &QPushButton::clicked, this, &MainWindow::on_calibrate_clicked);
     ctrl->addWidget(calibrate_btn_);
@@ -138,6 +140,7 @@ void MainWindow::setup_ui() {
 
     // 三标签页
     tabs_ = new QTabWidget(central);
+    tabs_->setObjectName("RightTabs");
     multi_ = new MultiChannelPanel(state_, tabs_);
     row_view_ = new RowViewPanel(state_, tabs_);
     single_ = new SingleChannelPanel(state_, tabs_);

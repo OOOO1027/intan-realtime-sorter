@@ -15,6 +15,23 @@
 
 namespace app {
 
+namespace {
+QColor heat_color(float t) {
+    // 原版电生理热图色带：白 -> 浅黄 -> 橙 -> 红 -> 深红。
+    static const float stops[][4] = {
+        {0.00f, 255, 255, 255}, {0.20f, 255, 247, 204}, {0.45f, 254, 217, 118},
+        {0.70f, 253, 141, 60}, {0.88f, 227, 26, 28}, {1.00f, 153, 0, 13},
+    };
+    t = std::max(0.0f, std::min(1.0f, t));
+    int i = 0;
+    while (i < 5 && t > stops[i + 1][0]) ++i;
+    float span = stops[i + 1][0] - stops[i][0];
+    float f = span > 0 ? (t - stops[i][0]) / span : 0.0f;
+    auto lerp = [&](int c) { return static_cast<int>(stops[i][c] + f * (stops[i + 1][c] - stops[i][c])); };
+    return QColor(lerp(1), lerp(2), lerp(3));
+}
+}  // namespace
+
 HeatmapWidget::HeatmapWidget(std::shared_ptr<StateStore> state, QWidget* parent)
     : QWidget(parent), state_(std::move(state)) {
     setMinimumWidth(200);
@@ -49,9 +66,7 @@ void HeatmapWidget::paintEvent(QPaintEvent*) {
         float y = top + r * (chh + 2);
         if (y + chh > height()) break;
         float t = counts_[i] / float(maxc);
-        QColor col(static_cast<int>(30 + 200 * t), static_cast<int>(60 * (1 - t)),
-                   static_cast<int>(200 * (1 - t)));
-        p.fillRect(QRectF(x, y, cw, chh), col);
+        p.fillRect(QRectF(x, y, cw, chh), heat_color(t));
     }
 }
 
