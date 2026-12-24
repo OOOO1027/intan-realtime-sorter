@@ -16,7 +16,7 @@ namespace app {
 namespace {
 constexpr int kCols = 8;
 constexpr int kRows = 8;
-constexpr int kGap = 3;
+constexpr int kGap = 0;
 constexpr int kMargin = 3;
 constexpr int kTileW = 220;
 constexpr int kTileH = 150;
