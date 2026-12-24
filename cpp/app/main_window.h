@@ -33,6 +33,11 @@ private slots:
     void on_acquire_clicked();
     void on_clear_clicked();
     void on_threshold_changed(double v);
+    void on_sorter_changed(int index);
+    void on_max_clusters_changed(int v);
+    void on_auto_threshold_toggled(bool on);
+    void on_artifact_toggled(bool on);
+    void on_calibrate_clicked();
     void on_tick();
 
 private:
@@ -67,6 +72,7 @@ private:
 
     QTimer* timer_;
     int tick_count_ = 0;
+    sorter::ClusterMethod method_ = sorter::ClusterMethod::Gmm;
 };
 
 }  // namespace app

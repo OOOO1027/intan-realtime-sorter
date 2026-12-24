@@ -1,18 +1,55 @@
 #include "worker.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 
 namespace app {
 
 Worker::Worker(std::shared_ptr<StateStore> state, int num_channels, SourceMode mode)
-    : state_(std::move(state)), mode_(mode), mock_(num_channels) {}
+    : state_(std::move(state)), mode_(mode), mock_(num_channels) {
+    sorter::SorterConfig cfg;
+    cfg.method = method_;
+    cfg.max_units = max_units_;
+    sorter_ = std::make_unique<sorter::OnlineSorter>(cfg);
+}
 
 Worker::~Worker() { stop(); }
+
+void Worker::set_sorter(sorter::ClusterMethod method, int max_units) {
+    std::lock_guard<std::mutex> lk(sorter_mtx_);
+    method_ = method;
+    max_units_ = max_units;
+    sorter::SorterConfig cfg;
+    cfg.method = method_;
+    cfg.max_units = max_units_;
+    sorter_ = std::make_unique<sorter::OnlineSorter>(cfg);
+}
+
+std::vector<float> Worker::build_thresholds(int num_channels) {
+    if (!auto_threshold_) return std::vector<float>(num_channels, threshold_.load());
+    // 自动阈值：每通道噪声 MAD × 3.5（与 Python 一致）。
+    std::vector<float> thr(num_channels, -50.0f);
+    for (int ch = 0; ch < num_channels; ++ch) {
+        auto tr = state_->channel_trace(ch, 4000);
+        if (tr.size() < 64) { thr[ch] = threshold_.load(); continue; }
+        std::vector<float> s = tr;
+        std::sort(s.begin(), s.end());
+        float med = s[s.size() / 2];
+        std::vector<float> dev(s.size());
+        for (size_t i = 0; i < s.size(); ++i) dev[i] = std::fabs(s[i] - med);
+        std::sort(dev.begin(), dev.end());
+        float mad = dev[dev.size() / 2];
+        float sigma = 1.4826f * mad;
+        float t = -3.5f * sigma;
+        thr[ch] = std::max(-500.0f, std::min(-5.0f, t));
+    }
+    return thr;
+}
 
 void Worker::start() {
     if (running_) return;
     stop_ = false;
-
     if (mode_ == SourceMode::Rhx) {
         RhxMetadata meta;
         std::string err;
@@ -27,11 +64,9 @@ void Worker::start() {
                 return;
             }
         }
-        // RHX 不可用 -> 回退 mock
         mode_ = SourceMode::Mock;
         status_ = "RHX 不可用(" + err + ")，回退 mock";
     }
-
     mock_.start();
     status_ = "Mock 数据源";
     running_ = true;
@@ -48,15 +83,16 @@ void Worker::stop() {
 
 void Worker::loop() {
     if (mode_ == SourceMode::Rhx) {
+        int counter = 0;
+        std::vector<float> thr;
         while (!stop_) {
             auto blocks = rhx_.poll_waveform_blocks(32);
-            if (blocks.empty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                continue;
-            }
+            if (blocks.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
             for (const auto& blk : blocks) {
-                std::vector<float> thr(blk.num_channels, threshold_.load());
-                auto snips = sorter_.process_block(blk, thr);
+                if (counter++ % 32 == 0 || thr.size() != static_cast<size_t>(blk.num_channels))
+                    thr = build_thresholds(blk.num_channels);
+                std::lock_guard<std::mutex> lk(sorter_mtx_);
+                auto snips = sorter_->process_block(blk, thr);
                 state_->record_snippets(snips);
                 for (int ch = 0; ch < blk.num_channels; ++ch)
                     state_->record_trace(blk.channel_indices[ch],
@@ -66,16 +102,19 @@ void Worker::loop() {
         }
         return;
     }
-    // Mock
-    std::vector<float> thresholds(mock_.num_channels(), threshold_.load());
     const auto block_dur = std::chrono::microseconds(
         static_cast<int64_t>(mock_.block_len() / mock_.sample_rate() * 1e6));
+    int counter = 0;
+    std::vector<float> thr;
     while (!stop_) {
         auto t0 = std::chrono::steady_clock::now();
-        thresholds.assign(mock_.num_channels(), threshold_.load());
         auto blk = mock_.next_block();
-        auto snips = sorter_.process_block(blk, thresholds);
-        state_->record_snippets(snips);
+        if (counter++ % 32 == 0 || thr.empty()) thr = build_thresholds(blk.num_channels);
+        {
+            std::lock_guard<std::mutex> lk(sorter_mtx_);
+            auto snips = sorter_->process_block(blk, thr);
+            state_->record_snippets(snips);
+        }
         for (int ch = 0; ch < blk.num_channels; ++ch)
             state_->record_trace(ch, blk.samples_uv.data() + static_cast<size_t>(ch) * blk.block_len,
                                  blk.block_len);
