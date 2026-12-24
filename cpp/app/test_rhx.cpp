@@ -1,13 +1,20 @@
 // C++ RHX 客户端验证：连接真实 RHX，读元数据，采集波形并检波。
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <thread>
 
 #include "rhx_client.h"
 #include "sorter/detector.h"
 
-int main() {
-    app::RhxClient client;
+int main(int argc, char** argv) {
+    app::RhxConfig cfg;
+    if (argc > 1) {
+        cfg.command_port = std::atoi(argv[1]);
+        cfg.waveform_port = cfg.command_port + 1;
+        cfg.spike_port = cfg.command_port + 2;
+    }
+    app::RhxClient client(cfg);
     app::RhxMetadata meta;
     std::string err;
     if (!client.connect(meta, err)) { std::printf("connect FAIL: %s\n", err.c_str()); return 1; }
