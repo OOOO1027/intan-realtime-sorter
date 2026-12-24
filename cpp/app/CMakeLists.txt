@@ -19,6 +19,7 @@ set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/..)
 add_executable(intan_sorter_gui
   main.cpp
   mock_source.cpp
+  rhx_client.cpp
   state_store.cpp
   worker.cpp
   multi_channel_panel.cpp
@@ -31,7 +32,7 @@ target_include_directories(intan_sorter_gui PRIVATE
   ${CORE_DIR}/include
   ${CORE_DIR}/third_party/eigen)
 
-target_link_libraries(intan_sorter_gui PRIVATE Qt6::Widgets Threads::Threads)
+target_link_libraries(intan_sorter_gui PRIVATE Qt6::Widgets Threads::Threads ws2_32)
 
 # RHX 客户端验证程序（连接真实 RHX）
 add_executable(test_rhx

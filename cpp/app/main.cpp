@@ -22,6 +22,8 @@ int main(int argc, char** argv) {
     win.show();
 
     worker.start();
+    win.setWindowTitle(QStringLiteral("Intan 实时 Spike 分选 (C++/Qt) — ")
+                       + QString::fromStdString(worker.status()));
 
     QTimer timer;
     QObject::connect(&timer, &QTimer::timeout, panel, &app::MultiChannelPanel::refresh);

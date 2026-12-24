@@ -24,6 +24,7 @@ public:
     void record_snippets(const std::vector<sorter::SpikeSnippet>& snips);
 
     int num_channels() const { return num_channels_; }
+    void set_num_channels(int n) { std::lock_guard<std::mutex> lk(mtx_); num_channels_ = n; }
     int64_t total_spikes() const;
     // 返回某通道近期分选波形（拷贝）。
     std::vector<LabeledWave> channel_waveforms(int ch, int max_waves) const;
