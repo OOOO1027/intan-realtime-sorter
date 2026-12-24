@@ -6,6 +6,7 @@
 
 #include <QWidget>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "state_store.h"
@@ -14,6 +15,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QScrollArea;
+class QComboBox;
 
 namespace app {
 
@@ -22,6 +24,7 @@ class HeatmapCanvas : public QWidget {
 public:
     explicit HeatmapCanvas(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
+    void set_active(const std::vector<int>& chans);
 signals:
     void channelClicked(int ch);
 protected:
@@ -32,6 +35,7 @@ private:
     std::shared_ptr<StateStore> state_;
     std::vector<float> rates_;
     std::vector<int> units_;
+    std::set<int> active_;
     int cols_ = 8, rows_ = 4;
 };
 
@@ -41,11 +45,13 @@ public:
     explicit ChannelRows(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
     void set_channels(std::vector<int> chans);
+    void set_default_count(int n) { default_count_ = n; }
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
     std::shared_ptr<StateStore> state_;
     std::vector<int> chans_;
+    int default_count_ = 32;
 };
 
 class RowViewPanel : public QWidget {
@@ -61,6 +67,7 @@ private slots:
     void on_top32();
     void on_sorted_only();
     void on_reset();
+    void on_grid_changed(int index);
 private:
     void apply_filter();
     std::shared_ptr<StateStore> state_;
@@ -70,8 +77,10 @@ private:
     QLabel* summary_;
     QLabel* hint_;
     QLineEdit* search_;
+    QComboBox* grid_combo_;
     QString search_text_;
     int top_n_ = 0;
+    int grid_size_ = 32;
     bool sorted_only_ = false;
 };
 

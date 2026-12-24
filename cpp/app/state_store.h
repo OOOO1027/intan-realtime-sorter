@@ -33,28 +33,38 @@ public:
     explicit StateStore(int num_channels) : num_channels_(num_channels) {}
 
     void record_snippets(const std::vector<sorter::SpikeSnippet>& snips);
-    void clear() { std::lock_guard<std::mutex> lk(mtx_); waves_.clear(); total_spikes_ = 0; }
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        waves_.clear(); detail_.clear(); trace_.clear(); spike_ts_.clear(); channel_spikes_.clear();
+        total_spikes_ = 0; max_ts_ = 0;
+    }
 
     int num_channels() const { return num_channels_; }
     void set_num_channels(int n) { std::lock_guard<std::mutex> lk(mtx_); num_channels_ = n; }
     int64_t total_spikes() const;
     // 返回某通道近期分选波形（拷贝）。
     std::vector<LabeledWave> channel_waveforms(int ch, int max_waves) const;
+    // 较长 detail 历史（600 条），供 unit 小窗持久显示（与原版 MAX_DETAIL_SNIPPETS 一致）。
+    std::vector<LabeledWave> channel_detail(int ch, int max_waves) const;
     GlobalStats compute_stats() const;
     void record_trace(int ch, const float* samples, int n);
     std::vector<float> channel_trace(int ch, int max_points) const;
     // 滑动窗（2 秒）实时发放率 Hz，与原版 RollingRateTracker 一致。
     float channel_rate(int ch, float sample_rate = 30000.0f) const;
+    int64_t channel_spike_count(int ch) const;
 
 private:
     mutable std::mutex mtx_;
     int num_channels_;
     int64_t total_spikes_ = 0;
     std::unordered_map<int, std::deque<LabeledWave>> waves_;
+    std::unordered_map<int, std::deque<LabeledWave>> detail_;
     std::unordered_map<int, std::deque<float>> trace_;
     std::unordered_map<int, std::deque<int64_t>> spike_ts_;
+    std::unordered_map<int, int64_t> channel_spikes_;
     int64_t max_ts_ = 0;
     static constexpr int kMaxWaves = 60;
+    static constexpr int kMaxDetail = 600;
     static constexpr int kMaxTrace = 6000;
 };
 

@@ -26,17 +26,20 @@ void TracePlot::paintEvent(QPaintEvent*) {
     const int left = 46, right = width() - 6, top = 4, bottom = height() - 4;
     p.setPen(QColor(60, 60, 60));
     p.drawRect(left, top, right - left, bottom - top);
-    const float scale = 200.0f;  // 固定量程 -200~200 µV
+    // Y 轴跟数据走，向上取整到百（最小 100）：30→100，160→200，250→300。
+    float max_abs = 0.0f;
+    for (float v : trace_) max_abs = std::max(max_abs, std::fabs(v));
+    float scale = std::max(100.0f, std::ceil(max_abs / 100.0f) * 100.0f);
     float mid = (top + bottom) / 2.0f, amp = (bottom - top) / 2.0f;
     auto yof = [&](float v) { return mid - amp * (v / scale); };
-    // 刻度 -200/-100/0/100/200
+    // 刻度按 100 间隔
     p.setFont(QFont("Microsoft YaHei", 7));
-    for (int tick = -200; tick <= 200; tick += 100) {
-        float yy = yof(static_cast<float>(tick));
+    for (float tick = -scale; tick <= scale + 0.5f; tick += 100.0f) {
+        float yy = yof(tick);
         p.setPen(QColor(50, 50, 50));
         p.drawLine(QPointF(left, yy), QPointF(right, yy));
         p.setPen(QColor(theme::PLOT_MUTED));
-        p.drawText(2, static_cast<int>(yy + 4), QString::number(tick));
+        p.drawText(2, static_cast<int>(yy + 4), QString::number(static_cast<int>(tick)));
     }
     // 阈值线
     p.setPen(QPen(QColor("#F59E0B"), 1, Qt::DashLine));
@@ -87,6 +90,19 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
         p.drawText(2, static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
     }
     int W = static_cast<int>(waves_.front().waveform.size());
+    // X 时间刻度（ms）：0 / 0.5 / 1 / 1.5 / 2
+    auto xof_ms = [&](float ms) { return left + (right - left) * (ms * 30.0f) / float(W - 1); };
+    for (int t = 0; t <= 4; ++t) {
+        float ms = t * 0.5f;
+        float xx = xof_ms(ms);
+        if (xx > right) break;
+        p.setPen(QColor(50, 50, 50));
+        p.drawLine(QPointF(xx, top), QPointF(xx, bottom));
+        p.setPen(QColor(theme::PLOT_MUTED));
+        QString lab = (t % 2 == 0) ? QString("%1").arg(ms, 0, 'f', 0) : QString("%1").arg(ms, 0, 'f', 1);
+        p.drawText(static_cast<int>(xx - 8), height() - 6, lab);
+    }
+    p.drawText(right - 14, height() - 6, QStringLiteral("ms"));
     for (const auto& w : waves_) {
         QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
         int n = static_cast<int>(w.waveform.size());
@@ -97,10 +113,6 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
                        QPointF(x1, yof(w.waveform[i])));
         }
     }
-    p.setPen(QColor(theme::PLOT_MUTED));
-    p.setFont(QFont("Microsoft YaHei", 7));
-    p.drawText(left, height() - 6, QStringLiteral("0 ms"));
-    p.drawText(right - 36, height() - 6, QStringLiteral("2 ms"));
 }
 
 // ---- FeaturePlot ----
@@ -222,7 +234,12 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
     root->addWidget(splitter, 1);
 }
 
-void SingleChannelPanel::on_channel_changed(int index) { channel_ = index; last_unit_sig_ = -1; refresh(); }
+void SingleChannelPanel::on_channel_changed(int index) {
+    channel_ = index;
+    for (auto& kv : unit_boxes_) { unit_layout_->removeWidget(kv.second.box); kv.second.box->deleteLater(); }
+    unit_boxes_.clear();
+    refresh();
+}
 
 void SingleChannelPanel::set_channel(int ch) {
     if (ch < 0 || ch >= state_->num_channels()) return;
@@ -230,80 +247,94 @@ void SingleChannelPanel::set_channel(int ch) {
     channel_combo_->blockSignals(true);
     channel_combo_->setCurrentIndex(ch);
     channel_combo_->blockSignals(false);
-    last_unit_sig_ = -1;
+    for (auto& kv : unit_boxes_) { unit_layout_->removeWidget(kv.second.box); kv.second.box->deleteLater(); }
+    unit_boxes_.clear();
     refresh();
 }
 
 void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves) {
     std::map<int, std::vector<const LabeledWave*>> by_unit;
     for (const auto& w : waves) by_unit[w.unit_id].push_back(&w);
-    int sig = 0;
-    for (const auto& kv : by_unit) sig = sig * 31 + kv.first;
-    if (sig == last_unit_sig_) return;
-    last_unit_sig_ = sig;
-    // 清空旧 box
-    QLayoutItem* item;
-    while ((item = unit_layout_->takeAt(0)) != nullptr) {
-        if (item->widget()) item->widget()->deleteLater();
-        delete item;
+    int total = static_cast<int>(waves.size());
+    // 移除已不存在的 unit 盒子（槽位回收）。
+    for (auto it = unit_boxes_.begin(); it != unit_boxes_.end();) {
+        if (by_unit.find(it->first) == by_unit.end()) {
+            unit_layout_->removeWidget(it->second.box);
+            it->second.box->deleteLater();
+            it = unit_boxes_.erase(it);
+        } else {
+            ++it;
+        }
     }
+    // 新建缺失盒子；已有盒子每帧更新内容（数量/波形随数据累加）。
     for (const auto& kv : by_unit) {
         int uid = kv.first;
-        const auto& ws = kv.second;
-        auto* box = new QFrame(unit_container_);
-        box->setFixedSize(300, 160);
-        box->setStyleSheet(QString("background:%1; border:1px solid #444;").arg(theme::BG_PLOT));
-        auto* bl = new QVBoxLayout(box);
-        bl->setContentsMargins(4, 4, 4, 4); bl->setSpacing(2);
-        auto* hdr = new QLabel(QString("Unit %1").arg(uid), box);
-        hdr->setStyleSheet(QString("color:%1; font-size:12px; font-weight:600;")
-                               .arg(theme::unit_color(uid).name()));
-        bl->addWidget(hdr);
-        auto* body = new QHBoxLayout();
-        body->setSpacing(4);
-        // 波形缩略（左）
-        auto* wave_label = new QLabel(box);
-        const int img_w = 170, img_h = 120;
-        QImage img(img_w, img_h, QImage::Format_RGB32);
-        img.fill(QColor(theme::BG_PLOT));
-        QPainter pp(&img);
-        float scale = 1.0f;
-        for (const auto* w : ws) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
-        float mid = img_h / 2.0f, amp = img_h / 2.0f - 4;
-        int W = ws.front()->waveform.size();
-        for (const auto* w : ws) {
-            QColor c = theme::unit_color(uid); c.setAlpha(120); pp.setPen(c);
-            int n = static_cast<int>(w->waveform.size());
-            for (int i = 1; i < n; ++i)
-                pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
-                            QPointF(img_w * i / (W - 1), mid - amp * w->waveform[i] / scale));
+        if (unit_boxes_.find(uid) == unit_boxes_.end()) {
+            UnitBox ub;
+            ub.box = new QFrame(unit_container_);
+            ub.box->setFixedSize(300, 160);
+            ub.box->setStyleSheet(QString("background:%1; border:1px solid #444;").arg(theme::BG_PLOT));
+            auto* bl = new QVBoxLayout(ub.box);
+            bl->setContentsMargins(4, 4, 4, 4); bl->setSpacing(2);
+            auto* hdr = new QLabel(QString("Unit %1").arg(uid), ub.box);
+            hdr->setStyleSheet(QString("color:%1; font-size:12px; font-weight:600;")
+                                   .arg(theme::unit_color(uid).name()));
+            bl->addWidget(hdr);
+            auto* body = new QHBoxLayout();
+            body->setSpacing(4);
+            ub.wave = new QLabel(ub.box);
+            body->addWidget(ub.wave);
+            ub.stats = new QLabel(ub.box);
+            ub.stats->setStyleSheet(QString("color:%1; font-size:10px;").arg(theme::PLOT_FG));
+            ub.stats->setWordWrap(true);
+            ub.stats->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+            body->addWidget(ub.stats, 1);
+            bl->addLayout(body, 1);
+            unit_layout_->addWidget(ub.box);
+            unit_boxes_[uid] = ub;
         }
-        pp.end();
-        wave_label->setPixmap(QPixmap::fromImage(img));
-        body->addWidget(wave_label);
-        // 统计（右侧竖排）：数量/占比/放电率/标准差
-        double sum = 0.0, sq = 0.0; int cnt = 0;
-        int64_t tmin = INT64_MAX, tmax = INT64_MIN;
-        for (const auto* w : ws) {
-            tmin = std::min(tmin, w->timestamp); tmax = std::max(tmax, w->timestamp);
-            for (float v : w->waveform) { sum += v; sq += v * v; cnt++; }
-        }
-        float mean = cnt > 0 ? static_cast<float>(sum / cnt) : 0.0f;
-        float stdv = cnt > 0 ? static_cast<float>(std::sqrt(std::max(0.0, sq / cnt - mean * mean))) : 0.0f;
-        float rate = (tmax > tmin) ? ws.size() * 30000.0f / float(tmax - tmin) : 0.0f;
-        auto* stats = new QLabel(QString("数量 %1\n占比 %2%\n放电率 %3 Hz\n标准差 %4 µV")
-                                     .arg(ws.size())
-                                     .arg(waves.empty() ? 0 : 100.0 * ws.size() / waves.size(), 0, 'f', 0)
-                                     .arg(rate, 0, 'f', 1)
-                                     .arg(stdv, 0, 'f', 1), box);
-        stats->setStyleSheet(QString("color:%1; font-size:10px;").arg(theme::PLOT_FG));
-        stats->setWordWrap(true);
-        stats->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-        body->addWidget(stats, 1);
-        bl->addLayout(body, 1);
-        unit_layout_->addWidget(box);
+        update_unit_box(uid, kv.second, total);
     }
     unit_container_->adjustSize();
+}
+
+void SingleChannelPanel::update_unit_box(int uid, const std::vector<const LabeledWave*>& ws, int total) {
+    auto it = unit_boxes_.find(uid);
+    if (it == unit_boxes_.end() || ws.empty()) return;
+    UnitBox& ub = it->second;
+    // 波形缩略（左）
+    const int img_w = 170, img_h = 120;
+    QImage img(img_w, img_h, QImage::Format_RGB32);
+    img.fill(QColor(theme::BG_PLOT));
+    QPainter pp(&img);
+    float scale = 1.0f;
+    for (const auto* w : ws) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
+    float mid = img_h / 2.0f, amp = img_h / 2.0f - 4;
+    int W = ws.front()->waveform.size();
+    for (const auto* w : ws) {
+        QColor c = theme::unit_color(uid); c.setAlpha(120); pp.setPen(c);
+        int n = static_cast<int>(w->waveform.size());
+        for (int i = 1; i < n; ++i)
+            pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
+                        QPointF(img_w * i / (W - 1), mid - amp * w->waveform[i] / scale));
+    }
+    pp.end();
+    ub.wave->setPixmap(QPixmap::fromImage(img));
+    // 统计（右侧竖排）
+    double sum = 0.0, sq = 0.0; int cnt = 0;
+    int64_t tmin = INT64_MAX, tmax = INT64_MIN;
+    for (const auto* w : ws) {
+        tmin = std::min(tmin, w->timestamp); tmax = std::max(tmax, w->timestamp);
+        for (float v : w->waveform) { sum += v; sq += v * v; cnt++; }
+    }
+    float mean = cnt > 0 ? static_cast<float>(sum / cnt) : 0.0f;
+    float stdv = cnt > 0 ? static_cast<float>(std::sqrt(std::max(0.0, sq / cnt - mean * mean))) : 0.0f;
+    float rate = (tmax > tmin) ? ws.size() * 30000.0f / float(tmax - tmin) : 0.0f;
+    ub.stats->setText(QString("数量 %1\n占比 %2%\n放电率 %3 Hz\n标准差 %4 µV")
+                          .arg(ws.size())
+                          .arg(total > 0 ? 100.0 * ws.size() / total : 0.0, 0, 'f', 1)
+                          .arg(rate, 0, 'f', 1)
+                          .arg(stdv, 0, 'f', 1));
 }
 
 void SingleChannelPanel::refresh() {
@@ -319,21 +350,38 @@ void SingleChannelPanel::refresh() {
     trace_->set_trace(trace, threshold_);
     overlay_->set_waves(waves);
     feature_->set_waves(waves);
-    rebuild_unit_row(waves);
+    rebuild_unit_row(state_->channel_detail(channel_, 600));
 
     std::set<int> units;
-    float mx = 0.0f; double sq = 0.0f; int n = 0;
-    for (const auto& w : waves) {
-        if (w.unit_id > 0) units.insert(w.unit_id);
-        for (float v : w.waveform) { mx = std::max(mx, std::fabs(v)); sq += v * v; n++; }
+    for (const auto& w : waves) if (w.unit_id > 0) units.insert(w.unit_id);
+    // 噪声/标准差/幅值来自连续 trace（与原版一致：末尾 12000 点隔 8 抽样）。
+    auto ts = state_->channel_trace(channel_, 12000);
+    std::vector<float> sub;
+    for (size_t i = 0; i < ts.size(); i += 8) sub.push_back(ts[i]);
+    float noise = 0.0f, stdv = 0.0f, amp = 0.0f;
+    bool has = !sub.empty();
+    if (has) {
+        std::vector<float> s = sub;
+        std::sort(s.begin(), s.end());
+        float med = s[s.size() / 2];
+        std::vector<float> dev(s.size());
+        for (size_t i = 0; i < s.size(); ++i) dev[i] = std::fabs(s[i] - med);
+        std::sort(dev.begin(), dev.end());
+        noise = 1.4826f * dev[dev.size() / 2];
+        double mean = 0; for (float v : sub) mean += v; mean /= sub.size();
+        double sq = 0; for (float v : sub) sq += (v - mean) * (v - mean);
+        stdv = static_cast<float>(std::sqrt(sq / sub.size()));
+        std::vector<float> ax(sub.size());
+        for (size_t i = 0; i < sub.size(); ++i) ax[i] = std::fabs(sub[i]);
+        std::sort(ax.begin(), ax.end());
+        amp = ax[static_cast<size_t>(0.99 * (ax.size() - 1))];
     }
-    float rms = n > 0 ? static_cast<float>(std::sqrt(sq / n)) : 0.0f;
-    stat_values_["spikes"]->setText(QString::number(state_->total_spikes()));
+    stat_values_["spikes"]->setText(QString::number(state_->channel_spike_count(channel_)));
     stat_values_["units"]->setText(QString::number(units.size()));
-    stat_values_["rate"]->setText(QStringLiteral("—"));
-    stat_values_["noise"]->setText(QString("%1 µV").arg(rms, 0, 'f', 1));
-    stat_values_["std"]->setText(QString("%1 µV").arg(rms, 0, 'f', 1));
-    stat_values_["amplitude"]->setText(QString("%1 µV").arg(mx, 0, 'f', 1));
+    stat_values_["rate"]->setText(QString("%1 Hz").arg(state_->channel_rate(channel_), 0, 'f', 1));
+    stat_values_["noise"]->setText(has ? QString("%1 µV").arg(noise, 0, 'f', 1) : QStringLiteral("—"));
+    stat_values_["std"]->setText(has ? QString("%1 µV").arg(stdv, 0, 'f', 1) : QStringLiteral("—"));
+    stat_values_["amplitude"]->setText(has ? QString("%1 µV").arg(amp, 0, 'f', 1) : QStringLiteral("—"));
 }
 
 }  // namespace app

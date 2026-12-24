@@ -16,6 +16,7 @@ class QComboBox;
 class QLabel;
 class QScrollArea;
 class QHBoxLayout;
+class QFrame;
 
 namespace app {
 
@@ -66,7 +67,9 @@ private slots:
 
 private:
     void rebuild_unit_row(const std::vector<LabeledWave>& waves);
+    void update_unit_box(int uid, const std::vector<const LabeledWave*>& ws, int total);
 
+    struct UnitBox { QFrame* box; QLabel* wave; QLabel* stats; };
     std::shared_ptr<StateStore> state_;
     QComboBox* channel_combo_;
     TracePlot* trace_;
@@ -75,9 +78,9 @@ private:
     QWidget* unit_container_;
     QHBoxLayout* unit_layout_;
     std::map<std::string, QLabel*> stat_values_;
+    std::map<int, UnitBox> unit_boxes_;
     int channel_ = 0;
     float threshold_ = -50.0f;
-    int last_unit_sig_ = -1;
 };
 
 }  // namespace app

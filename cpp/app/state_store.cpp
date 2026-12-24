@@ -9,12 +9,17 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
     std::lock_guard<std::mutex> lk(mtx_);
     for (const auto& s : snips) {
         total_spikes_++;
+        channel_spikes_[s.channel_index]++;
         auto& dq = waves_[s.channel_index];
         LabeledWave lw;
         lw.waveform = s.waveform_uv;
         lw.unit_id = s.unit_id;
         lw.coords = s.feature_coords;
         lw.timestamp = s.timestamp;
+        // detail 长历史（unit 小窗持久显示）——先拷贝，再 move 进小窗缓冲。
+        auto& dd = detail_[s.channel_index];
+        dd.push_back(lw);
+        if (static_cast<int>(dd.size()) > kMaxDetail) dd.pop_front();
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
         // 滑动窗发放率：记录时间戳，修剪窗外旧值。
@@ -36,6 +41,12 @@ float StateStore::channel_rate(int ch, float sample_rate) const {
     return cnt / 2.0f;
 }
 
+int64_t StateStore::channel_spike_count(int ch) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = channel_spikes_.find(ch);
+    return it == channel_spikes_.end() ? 0 : it->second;
+}
+
 int64_t StateStore::total_spikes() const {
     std::lock_guard<std::mutex> lk(mtx_);
     return total_spikes_;
@@ -46,6 +57,17 @@ std::vector<LabeledWave> StateStore::channel_waveforms(int ch, int max_waves) co
     std::vector<LabeledWave> out;
     auto it = waves_.find(ch);
     if (it == waves_.end()) return out;
+    const auto& dq = it->second;
+    int start = std::max(0, static_cast<int>(dq.size()) - max_waves);
+    for (int i = start; i < static_cast<int>(dq.size()); ++i) out.push_back(dq[i]);
+    return out;
+}
+
+std::vector<LabeledWave> StateStore::channel_detail(int ch, int max_waves) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<LabeledWave> out;
+    auto it = detail_.find(ch);
+    if (it == detail_.end()) return out;
     const auto& dq = it->second;
     int start = std::max(0, static_cast<int>(dq.size()) - max_waves);
     for (int i = start; i < static_cast<int>(dq.size()); ++i) out.push_back(dq[i]);

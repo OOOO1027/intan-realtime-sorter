@@ -81,6 +81,9 @@ void ChannelGrid::paintEvent(QPaintEvent*) {
         float top = kMargin + row * (th + kGap);
         p.drawPixmap(QRectF(left, top, tw, th), tiles_[i],
                      QRectF(0, 0, tiles_[i].width(), tiles_[i].height()));
+        p.setPen(QColor(68, 68, 68));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(QRectF(left, top, tw, th));
         if (i < static_cast<int>(channels_.size())) {
             p.setFont(label_font);
             p.setPen(QColor(theme::PLOT_FG));
