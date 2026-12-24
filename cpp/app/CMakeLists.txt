@@ -15,6 +15,10 @@ set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
 add_executable(intan_sorter_gui
   main.cpp
+  mock_source.cpp
+  state_store.cpp
+  worker.cpp
+  multi_channel_panel.cpp
   ${CORE_DIR}/src/detector.cpp
   ${CORE_DIR}/src/rolling_model.cpp
   ${CORE_DIR}/src/model_fit.cpp
