@@ -2,6 +2,7 @@
 #ifndef APP_STATE_STORE_H
 #define APP_STATE_STORE_H
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -56,6 +57,9 @@ public:
     int64_t channel_spike_count(int ch) const;
     // 各 unit 累计计数（自清除以来），unit 小窗「数量」用此累加，总和=通道 spike 总数。
     std::map<int, int64_t> channel_unit_counts(int ch) const;
+    // detail 波形窗大小（可配置，默认 600，仿 TDT 可调窗）。
+    void set_detail_window(int n) { std::lock_guard<std::mutex> lk(mtx_); detail_window_ = std::max(16, n); }
+    int detail_window() const { std::lock_guard<std::mutex> lk(mtx_); return detail_window_; }
 
 private:
     mutable std::mutex mtx_;
@@ -68,8 +72,8 @@ private:
     std::unordered_map<int, int64_t> channel_spikes_;
     std::unordered_map<int, std::map<int, int64_t>> unit_counts_;
     int64_t max_ts_ = 0;
+    int detail_window_ = 600;
     static constexpr int kMaxWaves = 60;
-    static constexpr int kMaxDetail = 600;
     static constexpr int kMaxTrace = 6000;
 };
 

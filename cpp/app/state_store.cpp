@@ -29,7 +29,7 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         // detail 长历史（unit 小窗持久显示）——先拷贝，再 move 进小窗缓冲。
         auto& dd = detail_[s.channel_index];
         dd.push_back(lw);
-        if (static_cast<int>(dd.size()) > kMaxDetail) dd.pop_front();
+        if (static_cast<int>(dd.size()) > detail_window_) dd.pop_front();
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
         // 滑动窗发放率：用墙钟到达时间（停发后窗会随 now 前移，自动褪色）。

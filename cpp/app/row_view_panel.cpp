@@ -154,7 +154,7 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         int y = static_cast<int>(idx) * kRowHeight;
         if (y + kRowHeight > height()) break;
         auto waves = state_->channel_waveforms(ch, 30);
-        auto dwaves = state_->channel_detail(ch, 600);  // 特征散点用长历史，点更密
+        auto dwaves = state_->channel_detail(ch, state_->detail_window());  // 特征散点用长历史，点更密
         float rate = state_->channel_rate(ch);
         std::set<int> uset;
         for (const auto& w : waves) if (w.unit_id > 0) uset.insert(w.unit_id);
