@@ -22,11 +22,12 @@ class ChannelGrid : public QWidget {
     Q_OBJECT
 public:
     explicit ChannelGrid(QWidget* parent = nullptr);
-    void set_tiles(std::vector<QPixmap> tiles);
+    void set_tiles(std::vector<QPixmap> tiles, std::vector<int> channels);
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
     std::vector<QPixmap> tiles_;
+    std::vector<int> channels_;
 };
 
 class MultiChannelPanel : public QWidget {

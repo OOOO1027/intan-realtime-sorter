@@ -26,14 +26,11 @@ QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
     img.fill(QColor(theme::BG_PLOT));
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, false);
-    p.setPen(QColor(theme::PLOT_MUTED));
-    p.setFont(QFont("Microsoft YaHei", 8));
-    p.drawText(4, 12, QString("Ch-%1").arg(channel, 3, 10, QChar('0')));
     if (waves.empty()) { p.end(); return img; }
     float scale = 1.0f;
     for (const auto& w : waves)
         for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
-    const int top = 18, bottom = kTileH - 6;
+    const int top = 8, bottom = kTileH - 6;
     const float mid = (top + bottom) / 2.0f;
     const float amp = (bottom - top) / 2.0f;
     int W = static_cast<int>(waves.front().waveform.size());
@@ -59,8 +56,9 @@ ChannelGrid::ChannelGrid(QWidget* parent) : QWidget(parent) {
     setMinimumSize(400, 300);
 }
 
-void ChannelGrid::set_tiles(std::vector<QPixmap> tiles) {
+void ChannelGrid::set_tiles(std::vector<QPixmap> tiles, std::vector<int> channels) {
     tiles_ = std::move(tiles);
+    channels_ = std::move(channels);
     update();
 }
 
@@ -74,12 +72,21 @@ void ChannelGrid::paintEvent(QPaintEvent*) {
     }
     const float tw = (width() - 2.0f * kMargin - (kCols - 1) * kGap) / kCols;
     const float th = (height() - 2.0f * kMargin - (kRows - 1) * kGap) / kRows;
+    QFont label_font("Microsoft YaHei");
+    label_font.setPixelSize(12);
+    label_font.setBold(true);
     for (int i = 0; i < static_cast<int>(tiles_.size()); ++i) {
         int row = i / kCols, col = i % kCols;
         float left = kMargin + col * (tw + kGap);
         float top = kMargin + row * (th + kGap);
         p.drawPixmap(QRectF(left, top, tw, th), tiles_[i],
                      QRectF(0, 0, tiles_[i].width(), tiles_[i].height()));
+        if (i < static_cast<int>(channels_.size())) {
+            p.setFont(label_font);
+            p.setPen(QColor(theme::PLOT_FG));
+            p.drawText(QRectF(left + 3, top + 1, tw - 6, 16), Qt::AlignLeft | Qt::AlignTop,
+                       QString("Ch-%1").arg(channels_[i], 3, 10, QChar('0')));
+        }
     }
 }
 
@@ -182,9 +189,12 @@ void MultiChannelPanel::render_page() {
     const int total = state_->num_channels();
     const int end = std::min(start + kPageSize, total);
     std::vector<QPixmap> tiles;
-    for (int ch = start; ch < end; ++ch)
+    std::vector<int> channels;
+    for (int ch = start; ch < end; ++ch) {
         tiles.push_back(QPixmap::fromImage(render_tile(ch, state_->channel_waveforms(ch, 30))));
-    grid_->set_tiles(std::move(tiles));
+        channels.push_back(ch);
+    }
+    grid_->set_tiles(std::move(tiles), std::move(channels));
     page_label_->setText(QStringLiteral("第 %1 / %2 页 · 通道 %3-%4")
                              .arg(page_ + 1).arg(pages).arg(start).arg(std::max(start, end - 1)));
     prev_btn_->setEnabled(page_ > 0);
