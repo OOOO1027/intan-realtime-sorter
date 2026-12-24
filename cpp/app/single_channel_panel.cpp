@@ -26,10 +26,18 @@ void TracePlot::paintEvent(QPaintEvent*) {
     const int left = 46, right = width() - 6, top = 4, bottom = height() - 4;
     p.setPen(QColor(60, 60, 60));
     p.drawRect(left, top, right - left, bottom - top);
-    float scale = 120.0f;
-    for (float v : trace_) scale = std::max(scale, std::fabs(v));
+    const float scale = 200.0f;  // 固定量程 -200~200 µV
     float mid = (top + bottom) / 2.0f, amp = (bottom - top) / 2.0f;
     auto yof = [&](float v) { return mid - amp * (v / scale); };
+    // 刻度 -200/-100/0/100/200
+    p.setFont(QFont("Microsoft YaHei", 7));
+    for (int tick = -200; tick <= 200; tick += 100) {
+        float yy = yof(static_cast<float>(tick));
+        p.setPen(QColor(50, 50, 50));
+        p.drawLine(QPointF(left, yy), QPointF(right, yy));
+        p.setPen(QColor(theme::PLOT_MUTED));
+        p.drawText(2, static_cast<int>(yy + 4), QString::number(tick));
+    }
     // 阈值线
     p.setPen(QPen(QColor("#F59E0B"), 1, Qt::DashLine));
     float ty = yof(threshold_);
@@ -42,10 +50,6 @@ void TracePlot::paintEvent(QPaintEvent*) {
         float x1 = left + (right - left) * i / float(std::max(1, n - 1));
         p.drawLine(QPointF(x0, yof(trace_[i - 1])), QPointF(x1, yof(trace_[i])));
     }
-    p.setPen(QColor(theme::PLOT_MUTED));
-    p.setFont(QFont("Microsoft YaHei", 7));
-    p.drawText(2, top + 10, QString("+%1").arg(scale, 0, 'f', 0));
-    p.drawText(2, bottom, QString("-%1").arg(scale, 0, 'f', 0));
 }
 
 // ---- OverlayPlot ----
@@ -67,7 +71,21 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
     }
     float scale = 1.0f;
     for (const auto& w : waves_) for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
+    // 取整到便于读数的量程
+    float nice = std::ceil(scale / 50.0f) * 50.0f;
+    if (nice < 50.0f) nice = 50.0f;
     float mid = (top + bottom) / 2.0f, amp = (bottom - top) / 2.0f - 3;
+    auto yof = [&](float v) { return mid - amp * (v / nice); };
+    // Y 刻度
+    p.setFont(QFont("Microsoft YaHei", 7));
+    for (int k = -2; k <= 2; ++k) {
+        float val = nice * k / 2.0f;
+        float yy = yof(val);
+        p.setPen(QColor(50, 50, 50));
+        p.drawLine(QPointF(left, yy), QPointF(right, yy));
+        p.setPen(QColor(theme::PLOT_MUTED));
+        p.drawText(2, static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
+    }
     int W = static_cast<int>(waves_.front().waveform.size());
     for (const auto& w : waves_) {
         QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
@@ -75,8 +93,8 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
         for (int i = 1; i < n; ++i) {
             float x0 = left + (right - left) * (i - 1) / float(W - 1);
             float x1 = left + (right - left) * i / float(W - 1);
-            p.drawLine(QPointF(x0, mid - amp * w.waveform[i - 1] / scale),
-                       QPointF(x1, mid - amp * w.waveform[i] / scale));
+            p.drawLine(QPointF(x0, yof(w.waveform[i - 1])),
+                       QPointF(x1, yof(w.waveform[i])));
         }
     }
     p.setPen(QColor(theme::PLOT_MUTED));
@@ -241,26 +259,29 @@ void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves)
         hdr->setStyleSheet(QString("color:%1; font-size:12px; font-weight:600;")
                                .arg(theme::unit_color(uid).name()));
         bl->addWidget(hdr);
-        // 波形缩略
+        auto* body = new QHBoxLayout();
+        body->setSpacing(4);
+        // 波形缩略（左）
         auto* wave_label = new QLabel(box);
-        QImage img(290, 90, QImage::Format_RGB32);
+        const int img_w = 170, img_h = 120;
+        QImage img(img_w, img_h, QImage::Format_RGB32);
         img.fill(QColor(theme::BG_PLOT));
         QPainter pp(&img);
         float scale = 1.0f;
         for (const auto* w : ws) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
-        float mid = 45, amp = 40;
+        float mid = img_h / 2.0f, amp = img_h / 2.0f - 4;
         int W = ws.front()->waveform.size();
         for (const auto* w : ws) {
             QColor c = theme::unit_color(uid); c.setAlpha(120); pp.setPen(c);
             int n = static_cast<int>(w->waveform.size());
             for (int i = 1; i < n; ++i)
-                pp.drawLine(QPointF(290.0 * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
-                            QPointF(290.0 * i / (W - 1), mid - amp * w->waveform[i] / scale));
+                pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
+                            QPointF(img_w * i / (W - 1), mid - amp * w->waveform[i] / scale));
         }
         pp.end();
         wave_label->setPixmap(QPixmap::fromImage(img));
-        bl->addWidget(wave_label);
-        // 统计：数量/占比/放电率/标准差
+        body->addWidget(wave_label);
+        // 统计（右侧竖排）：数量/占比/放电率/标准差
         double sum = 0.0, sq = 0.0; int cnt = 0;
         int64_t tmin = INT64_MAX, tmax = INT64_MIN;
         for (const auto* w : ws) {
@@ -270,14 +291,16 @@ void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves)
         float mean = cnt > 0 ? static_cast<float>(sum / cnt) : 0.0f;
         float stdv = cnt > 0 ? static_cast<float>(std::sqrt(std::max(0.0, sq / cnt - mean * mean))) : 0.0f;
         float rate = (tmax > tmin) ? ws.size() * 30000.0f / float(tmax - tmin) : 0.0f;
-        auto* stats = new QLabel(QString("数量 %1 · 占比 %2% · 放电率 %3 Hz · 标准差 %4 µV")
+        auto* stats = new QLabel(QString("数量 %1\n占比 %2%\n放电率 %3 Hz\n标准差 %4 µV")
                                      .arg(ws.size())
                                      .arg(waves.empty() ? 0 : 100.0 * ws.size() / waves.size(), 0, 'f', 0)
                                      .arg(rate, 0, 'f', 1)
                                      .arg(stdv, 0, 'f', 1), box);
         stats->setStyleSheet(QString("color:%1; font-size:10px;").arg(theme::PLOT_FG));
         stats->setWordWrap(true);
-        bl->addWidget(stats);
+        stats->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+        body->addWidget(stats, 1);
+        bl->addLayout(body, 1);
         unit_layout_->addWidget(box);
     }
     unit_container_->adjustSize();
