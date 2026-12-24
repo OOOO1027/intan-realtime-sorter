@@ -4,6 +4,9 @@ project(intan_sorter_gui CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -29,6 +32,14 @@ target_include_directories(intan_sorter_gui PRIVATE
   ${CORE_DIR}/third_party/eigen)
 
 target_link_libraries(intan_sorter_gui PRIVATE Qt6::Widgets Threads::Threads)
+
+# RHX 客户端验证程序（连接真实 RHX）
+add_executable(test_rhx
+  test_rhx.cpp
+  rhx_client.cpp
+  ${CORE_DIR}/src/detector.cpp)
+target_include_directories(test_rhx PRIVATE ${CORE_DIR}/include)
+target_link_libraries(test_rhx PRIVATE Threads::Threads ws2_32)
 
 # Windows 子系统：GUI 应用（不弹控制台）
 if(WIN32)
