@@ -92,6 +92,11 @@ void ChannelGrid::paintEvent(QPaintEvent*) {
 
 MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     : QWidget(parent), state_(std::move(state)) {
+    setStyleSheet(QString(
+        "QWidget { background-color: %1; color: %2; }"
+        "QLabel { background: transparent; color: %2; }"
+        "QToolTip { color: #000000; background-color: #F5F5F5; border: 1px solid #ADADAD; padding: 3px 5px; }")
+        .arg(theme::BG_PLOT, theme::PLOT_FG));
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
@@ -128,6 +133,19 @@ MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget*
         stats_layout->addWidget(value);
         stats_layout->addSpacing(8);
         stat_values_[kv.first] = value;
+        stat_labels_[kv.first] = name;
+    }
+    // 统计描述说明（悬停 tooltip，与原版一致）
+    const std::map<std::string, QString> tips = {
+        {"global_noise", QStringLiteral("全部通道的连续波形稳健噪声 σ（迭代 MAD 估计）的中位数")},
+        {"global_amplitude", QStringLiteral("全部通道 |波形| 的 99 分位幅值取中位数")},
+        {"valid_channels", QStringLiteral("有效通道：全部采集通道中有连续波形数据的通道")},
+        {"abnormal_channels", QStringLiteral("异常通道：噪声 σ 超过全局中位数 3 倍、低于中位数 1/4 或为 0 的有效通道")},
+        {"total_spikes", QStringLiteral("全部通道自连接/清除数据以来累计检测到的 Spike 事件数")},
+    };
+    for (const auto& kv : tips) {
+        if (stat_labels_.count(kv.first)) stat_labels_[kv.first]->setToolTip(kv.second);
+        if (stat_values_.count(kv.first)) stat_values_[kv.first]->setToolTip(kv.second);
     }
     stats_layout->addStretch(1);
 

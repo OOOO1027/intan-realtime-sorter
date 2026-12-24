@@ -41,32 +41,54 @@ GlobalStats StateStore::compute_stats() const {
     GlobalStats s;
     s.total_channels = num_channels_;
     s.total_spikes = total_spikes_;
-    std::vector<float> amps;
-    std::vector<float> noises;
-    for (const auto& kv : waves_) {
-        if (kv.second.empty()) continue;
+    // 与原版一致：每通道连续波形稳健噪声 σ（迭代 MAD）+ |波形| 99 分位幅值。
+    auto robust_sigma = [](std::vector<float> x) {
+        if (x.empty()) return 0.0f;
+        auto median = [](std::vector<float>& v) {
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        float med = median(x);
+        std::vector<float> dev(x.size());
+        for (size_t i = 0; i < x.size(); ++i) dev[i] = std::fabs(x[i] - med);
+        float sigma = 1.4826f * median(dev);
+        for (int it = 0; it < 3; ++it) {
+            if (sigma <= 1e-6f) break;
+            std::vector<float> kept;
+            for (float v : x) if (std::fabs(v - med) < 3.0f * sigma) kept.push_back(v);
+            if (kept.size() < std::max<size_t>(64, x.size() / 2)) break;
+            x = kept;
+            med = median(x);
+            std::vector<float> d2(x.size());
+            for (size_t i = 0; i < x.size(); ++i) d2[i] = std::fabs(x[i] - med);
+            sigma = 1.4826f * median(d2);
+        }
+        return sigma;
+    };
+    std::vector<float> noises, amps;
+    for (int ch = 0; ch < num_channels_; ++ch) {
+        auto it = trace_.find(ch);
+        if (it == trace_.end() || it->second.empty()) continue;
         s.valid_channels++;
-        float mx = 0.0f;
-        double sq = 0.0f;
-        int n = 0;
-        for (const auto& w : kv.second)
-            for (float v : w.waveform) { mx = std::max(mx, std::fabs(v)); sq += v * v; n++; }
-        float amp = mx;
-        float rms = n > 0 ? static_cast<float>(std::sqrt(sq / n)) : 0.0f;
-        amps.push_back(amp);
-        noises.push_back(rms);
+        std::vector<float> x(it->second.begin(), it->second.end());
+        noises.push_back(robust_sigma(x));
+        std::vector<float> ax(x.size());
+        for (size_t i = 0; i < x.size(); ++i) ax[i] = std::fabs(x[i]);
+        std::sort(ax.begin(), ax.end());
+        amps.push_back(ax[static_cast<size_t>(0.99 * (ax.size() - 1))]);
     }
     auto median = [](std::vector<float> v) {
         if (v.empty()) return 0.0f;
         std::sort(v.begin(), v.end());
         return v[v.size() / 2];
     };
-    float med_amp = median(amps);
-    s.global_amplitude = med_amp;
-    s.global_noise = median(noises);
-    if (med_amp > 1e-6f) {
-        for (float a : amps)
-            if (a > 3.0f * med_amp || a < 0.25f * med_amp) s.abnormal_channels++;
+    float med_noise = median(noises);
+    s.global_noise = med_noise;
+    s.global_amplitude = median(amps);
+    if (med_noise > 1e-9f && noises.size() >= 2) {
+        for (float sig : noises)
+            if (sig <= 0.0f || sig > 3.0f * med_noise || sig < 0.25f * med_noise)
+                s.abnormal_channels++;
     }
     return s;
 }

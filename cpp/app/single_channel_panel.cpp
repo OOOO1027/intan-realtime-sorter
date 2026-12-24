@@ -123,6 +123,12 @@ void FeaturePlot::paintEvent(QPaintEvent*) {
 // ---- SingleChannelPanel ----
 SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     : QWidget(parent), state_(std::move(state)) {
+    setStyleSheet(QString(
+        "QWidget { background-color: %1; color: %2; }"
+        "QLabel { background: transparent; color: %2; }"
+        "QComboBox { background-color: #F5F5F5; color: #000000; border: 1px solid #ADADAD; border-radius: 4px; padding: 3px 8px; }"
+        "QToolTip { color: #000000; background-color: #F5F5F5; border: 1px solid #ADADAD; padding: 3px 5px; }")
+        .arg(theme::BG_PLOT, theme::PLOT_FG));
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);

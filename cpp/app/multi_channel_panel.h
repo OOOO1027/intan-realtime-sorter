@@ -50,6 +50,7 @@ private:
     QPushButton* next_btn_;
     QLabel* page_label_;
     std::map<std::string, QLabel*> stat_values_;
+    std::map<std::string, QLabel*> stat_labels_;
     int page_ = 0;
     static constexpr int kPageSize = 64;
     static constexpr int kCols = 8;
