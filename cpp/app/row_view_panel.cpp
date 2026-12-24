@@ -173,30 +173,30 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         // 阈值 #94A3B8 虚线、PLOT_BORDER 框）
         QRectF ov(6, body_top, overlay_w, body_h);
         const float ytop = 140.0f, ybot = -260.0f;
-        float pl = ov.left() + 34, pr = ov.right() - 6;
-        float pt = ov.top() + 4, pb = ov.bottom() - 16;
+        float pl = ov.left() + 38, pr = ov.right() - 6;
+        float pt = ov.top() + 4, pb = ov.bottom() - 20;
         auto yof = [&](float v) { return pt + (pb - pt) * (ytop - v) / (ytop - ybot); };
         int W0 = waves.empty() ? 60 : static_cast<int>(waves.front().waveform.size());
         float xmax_ms = (W0 - 1) / 30.0f;
         auto xof = [&](float ms) { return pl + (pr - pl) * ms / xmax_ms; };
         p.setFont(QFont("Microsoft YaHei", 7));
         QPen grid(QColor(255, 255, 255, 41));  // alpha≈0.16
-        // Y 刻度 -200/-100/0/100
+        // Y 刻度 -200/-100/0/100（数字右移，给竖排 µV 让位）
         for (float val = -200.0f; val <= 100.5f; val += 100.0f) {
             float yy = yof(val);
             p.setPen(grid);
             p.drawLine(QPointF(pl, yy), QPointF(pr, yy));
             p.setPen(QColor(theme::PLOT_FG));
-            p.drawText(static_cast<int>(ov.left() + 2), static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
+            p.drawText(static_cast<int>(ov.left() + 16), static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
         }
-        // X 刻度 0/0.5/1/1.5/2 ms
+        // X 刻度 0/0.5/1/1.5/2 ms（独立行，下方再放 ms 单位）
         for (float ms = 0.0f; ms <= xmax_ms + 0.01f; ms += 0.5f) {
             float xx = xof(ms);
             p.setPen(grid);
             p.drawLine(QPointF(xx, pt), QPointF(xx, pb));
             p.setPen(QColor(theme::PLOT_FG));
             QString lab = (static_cast<int>(ms * 2) % 2 == 0) ? QString::number(ms, 'f', 0) : QString::number(ms, 'f', 1);
-            p.drawText(static_cast<int>(xx - 6), static_cast<int>(ov.bottom() - 4), lab);
+            p.drawText(static_cast<int>(xx - 6), static_cast<int>(ov.bottom() - 11), lab);
         }
         // 阈值虚线（#94A3B8）
         p.setPen(QPen(QColor("#94A3B8"), 1, Qt::DashLine));
@@ -215,8 +215,14 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         p.setPen(QColor(theme::PLOT_FG));
         p.drawLine(QPointF(pl, pt), QPointF(pl, pb));
         p.drawLine(QPointF(pl, pb), QPointF(pr, pb));
-        p.drawText(static_cast<int>(ov.left() + 2), static_cast<int>(ov.top() + 10), QStringLiteral("µV"));
-        p.drawText(static_cast<int>((pl + pr) / 2 - 8), static_cast<int>(ov.bottom() - 4), QStringLiteral("ms"));
+        // µV 竖排左轴（与刻度数字分离）
+        p.save();
+        p.translate(ov.left() + 7, (pt + pb) / 2);
+        p.rotate(-90);
+        p.drawText(QRectF(-18, -7, 36, 14), Qt::AlignCenter, QStringLiteral("µV"));
+        p.restore();
+        // ms 单位放刻度下方独立行
+        p.drawText(QRectF(pl, ov.bottom() - 10, pr - pl, 10), Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("ms"));
         // 特征散点（白框）
         QRectF ft(6 + overlay_w + 6, body_top, feature_w, body_h);
         p.setPen(frame); p.drawRect(ft);

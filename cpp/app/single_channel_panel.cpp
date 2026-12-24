@@ -90,8 +90,14 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
         p.setPen(grid);
         p.drawLine(QPointF(left, yy), QPointF(right, yy));
         p.setPen(QColor(theme::PLOT_FG));
-        p.drawText(2, static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
+        p.drawText(14, static_cast<int>(yy + 4), QString::number(static_cast<int>(val)));
     }
+    // µV 竖排左轴（与刻度数字分离）
+    p.save();
+    p.translate(7, (top + bottom) / 2);
+    p.rotate(-90);
+    p.drawText(QRectF(-18, -7, 36, 14), Qt::AlignCenter, QStringLiteral("µV"));
+    p.restore();
     int W = static_cast<int>(waves_.front().waveform.size());
     // X 时间刻度（ms）：0 / 0.5 / 1 / 1.5 / 2
     auto xof_ms = [&](float ms) { return left + (right - left) * (ms * 30.0f) / float(W - 1); };
@@ -103,9 +109,10 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
         p.drawLine(QPointF(xx, top), QPointF(xx, bottom));
         p.setPen(QColor(theme::PLOT_FG));
         QString lab = (t % 2 == 0) ? QString("%1").arg(ms, 0, 'f', 0) : QString("%1").arg(ms, 0, 'f', 1);
-        p.drawText(static_cast<int>(xx - 8), height() - 6, lab);
+        p.drawText(static_cast<int>(xx - 8), height() - 12, lab);
     }
-    p.drawText(right - 14, height() - 6, QStringLiteral("ms"));
+    // ms 单位放刻度下方独立行（避免与刻度数字重合）
+    p.drawText(QRectF(left, height() - 10, right - left, 10), Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("ms"));
     // 阈值虚线（原版 zoom 用 #E2E8F0）
     p.setPen(QPen(QColor("#E2E8F0"), 1, Qt::DashLine));
     float ty = yof(threshold_);
