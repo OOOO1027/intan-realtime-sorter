@@ -371,7 +371,7 @@ void SingleChannelPanel::refresh() {
     trace_->set_trace(trace, threshold_);
     overlay_->set_threshold(threshold_);
     overlay_->set_waves(waves);
-    feature_->set_waves(waves);
+    feature_->set_waves(state_->channel_detail(channel_, 600));
     rebuild_unit_row(state_->channel_detail(channel_, 600));
 
     std::set<int> units;
