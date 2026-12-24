@@ -15,8 +15,9 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
+    QHBoxLayout,
     QLabel,
-    QScrollArea,
+    QPushButton,
     QSizePolicy,
     QSplitter,
     QVBoxLayout,
@@ -37,6 +38,9 @@ NOISE_STRIDE = 8
 GRID_COLUMNS = 8
 GRID_GAP = 3
 GRID_MARGIN = 3
+# 分页：每页 64 通道（8 列 × 8 行），格子按可用宽高自适应，一页恰好放下。
+PAGE_SIZE = 64
+PAGE_ROWS = PAGE_SIZE // GRID_COLUMNS
 
 # (key, 显示名)
 STAT_SPECS: tuple[tuple[str, str], ...] = (
@@ -154,20 +158,19 @@ class _WaveformGridCanvas(QWidget):
         self._tiles: list[dict] = []
         self._font = QFont("Microsoft YaHei", 8)
         self._cached_width = -1
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._cached_height = -1
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumHeight(160)
 
     def set_prepared(self, tile_datas: list[dict]) -> None:
         """tile_datas 为已备好的 dict（含 waves/gray/scale），现场渲染成 pixmap。"""
         self._tiles = tile_datas
-        self._update_min_height()
         self._render_all()
         self.update()
 
     def set_prebuilt(self, tiles: list[dict]) -> None:
         """tiles 已带 pixmap（后台渲染好），直接缓存，不再现场渲染。"""
         self._tiles = tiles
-        self._update_min_height()
         self.update()
 
     @staticmethod
@@ -199,38 +202,32 @@ class _WaveformGridCanvas(QWidget):
         return {"channel": int(channel), "waves": waves, "gray": gray, "scale": max_abs}
 
     def _render_all(self) -> None:
-        width = self.width()
-        if width <= 0 or not self._tiles:
+        width, height = self.width(), self.height()
+        if width <= 0 or height <= 0 or not self._tiles:
             return
         self._cached_width = int(width)
-        tile_w, tile_h = self._tile_size(width)
+        self._cached_height = int(height)
+        tile_w, tile_h = self._tile_size(width, height)
         for tile in self._tiles:
             if "waves" in tile:
                 img = _render_tile_image(tile, tile_w, tile_h)
                 tile["pixmap"] = QPixmap.fromImage(img)
 
-    def _tile_size(self, width: int) -> tuple[float, float]:
+    def _tile_size(self, width: int, height: int) -> tuple[float, float]:
+        """按可用宽高自适应：8 列 × 8 行恰好铺满一页（无滚动）。"""
         width = max(int(width), GRID_COLUMNS * 24 + 2 * GRID_MARGIN)
+        height = max(int(height), PAGE_ROWS * 24 + 2 * GRID_MARGIN)
         tile_w = (width - 2 * GRID_MARGIN - (GRID_COLUMNS - 1) * GRID_GAP) / GRID_COLUMNS
-        return tile_w, tile_w * 0.94
-
-    def _content_height(self, width: int) -> int:
-        if not self._tiles:
-            return 0
-        rows = math.ceil(len(self._tiles) / GRID_COLUMNS)
-        _tw, th = self._tile_size(width)
-        return int(math.ceil(2 * GRID_MARGIN + rows * th + (rows - 1) * GRID_GAP))
-
-    def _update_min_height(self) -> None:
-        need = max(160, self._content_height(self.width()))
-        if need != self.minimumHeight():
-            self.setMinimumHeight(need)
+        tile_h = (height - 2 * GRID_MARGIN - (PAGE_ROWS - 1) * GRID_GAP) / PAGE_ROWS
+        return tile_w, tile_h
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 回调
         super().resizeEvent(event)
-        self._update_min_height()
         # 同步路径（有原始波形）才现场重渲染；后台路径靠缩放 blit 过渡。
-        if int(self.width()) != self._cached_width and self._tiles and "waves" in self._tiles[0]:
+        if (
+            int(self.width()) != self._cached_width
+            or int(self.height()) != self._cached_height
+        ) and self._tiles and "waves" in self._tiles[0]:
             self._render_all()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 回调
@@ -246,7 +243,7 @@ class _WaveformGridCanvas(QWidget):
             )
             painter.end()
             return
-        tile_w, tile_h = self._tile_size(self.width())
+        tile_w, tile_h = self._tile_size(self.width(), self.height())
         for index, tile in enumerate(self._tiles):
             row, col = divmod(index, GRID_COLUMNS)
             left = GRID_MARGIN + col * (tile_w + GRID_GAP)
@@ -286,6 +283,11 @@ class MultiChannelPanel(QFrame):
         self._bg_result = None
         self._bg_dirty = False
         self._bg_width = 0
+        self._bg_height = 0
+        # 分页状态
+        self._page = 0
+        self._all_tiles: list[dict] = []
+        self._total_channels = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -327,16 +329,37 @@ class MultiChannelPanel(QFrame):
             self.stat_values[key] = value
         stats_layout.addStretch(1)
 
-        # ---- 右侧：每个通道的叠加波形网格 ----
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # ---- 右侧：分页通道网格（每页 64 通道，一页恰好放下） ----
+        right_widget = QWidget()
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+
         self._canvas = _WaveformGridCanvas()
-        self._scroll.setWidget(self._canvas)
+        right_layout.addWidget(self._canvas, stretch=1)
+
+        # 翻页控件置于右下角
+        page_bar = QHBoxLayout()
+        page_bar.setSpacing(8)
+        self._prev_btn = QPushButton("◀ 上一页")
+        self._next_btn = QPushButton("下一页 ▶")
+        for btn in (self._prev_btn, self._next_btn):
+            btn.setStyleSheet(
+                f"color: {PLOT_FG}; background-color: #1E1E1E; border: 1px solid #444;"
+                " border-radius: 3px; padding: 3px 10px; font-size: 12px;"
+            )
+        self._page_label = QLabel("第 1 / 1 页 · 通道 0-0")
+        self._page_label.setStyleSheet(f"color: {PLOT_MUTED}; font-size: 12px;")
+        self._prev_btn.clicked.connect(self._prev_page)
+        self._next_btn.clicked.connect(self._next_page)
+        page_bar.addStretch(1)
+        page_bar.addWidget(self._page_label)
+        page_bar.addWidget(self._prev_btn)
+        page_bar.addWidget(self._next_btn)
+        right_layout.addLayout(page_bar)
 
         self.splitter.addWidget(stats_panel)
-        self.splitter.addWidget(self._scroll)
+        self.splitter.addWidget(right_widget)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 4)
         self.splitter.setSizes([200, 920])
@@ -374,8 +397,36 @@ class MultiChannelPanel(QFrame):
             return
         self._last_refresh_t = current
         tile_datas, noises, amplitudes, total_spikes, total_channels = self._compute_frame(state)
-        self._canvas.set_prepared(tile_datas)
+        self._all_tiles = tile_datas
+        self._total_channels = total_channels
         self._update_stats(total_channels, noises, amplitudes, total_spikes)
+        self._show_page()
+
+    def _total_pages(self) -> int:
+        return max(1, math.ceil(self._total_channels / PAGE_SIZE))
+
+    def _show_page(self) -> None:
+        pages = self._total_pages()
+        self._page = max(0, min(self._page, pages - 1))
+        start = self._page * PAGE_SIZE
+        page_tiles = self._all_tiles[start:start + PAGE_SIZE]
+        self._canvas.set_prepared(page_tiles)
+        end = min(start + PAGE_SIZE, self._total_channels)
+        self._page_label.setText(
+            f"第 {self._page + 1} / {pages} 页 · 通道 {start}-{max(start, end - 1)}"
+        )
+        self._prev_btn.setEnabled(self._page > 0)
+        self._next_btn.setEnabled(self._page < pages - 1)
+
+    def _prev_page(self) -> None:
+        if self._page > 0:
+            self._page -= 1
+            self._show_page()
+
+    def _next_page(self) -> None:
+        if self._page < self._total_pages() - 1:
+            self._page += 1
+            self._show_page()
 
     # ---- 后台渲染：把重活移出 UI 线程，保住刷新率 ----
     def ensure_background(self, state: UIStateStore) -> None:
@@ -403,15 +454,10 @@ class MultiChannelPanel(QFrame):
                 self._bg_stop.wait(0.1)
                 continue
             try:
+                # 后台只做重活（全通道 trace 读取/统计/取波形），渲染当前页放到 UI 线程。
                 tile_datas, noises, amps, spikes, total = self._compute_frame(state)
-                width = self._bg_width
-                images = []
-                if width > 0:
-                    tw, th = self._canvas._tile_size(width)
-                    for td in tile_datas:
-                        images.append((td["channel"], _render_tile_image(td, tw, th)))
                 with self._bg_lock:
-                    self._bg_result = (images, noises, amps, spikes, total)
+                    self._bg_result = (tile_datas, noises, amps, spikes, total)
                     self._bg_dirty = True
             except Exception:
                 pass
@@ -419,8 +465,7 @@ class MultiChannelPanel(QFrame):
             self._bg_stop.wait(max(0.05, REFRESH_INTERVAL_S - elapsed))
 
     def poll(self) -> None:
-        """UI 线程调用：把后台渲染好的 QImage 转 QPixmap 并 blit，开销很小。"""
-        self._bg_width = self._canvas.width()
+        """UI 线程调用：取后台算好的数据，渲染当前页 64 格（开销小）。"""
         with self._bg_lock:
             if not self._bg_dirty:
                 return
@@ -428,10 +473,11 @@ class MultiChannelPanel(QFrame):
             self._bg_dirty = False
         if result is None:
             return
-        images, noises, amps, spikes, total = result
-        tiles = [{"channel": ch, "pixmap": QPixmap.fromImage(img)} for ch, img in images]
-        self._canvas.set_prebuilt(tiles)
+        tile_datas, noises, amps, spikes, total = result
+        self._all_tiles = tile_datas
+        self._total_channels = total
         self._update_stats(total, noises, amps, spikes)
+        self._show_page()
 
     def _set_stat(self, key: str, text: str, number: float | int | None) -> None:
         self.stat_values[key].setText(text)

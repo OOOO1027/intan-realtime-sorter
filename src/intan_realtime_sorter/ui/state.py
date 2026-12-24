@@ -857,19 +857,21 @@ class UIStateStore:
             return f"Ch-{channel_index:03d}"
 
     def get_channel_version_and_unit_count(self, channel_index: int) -> tuple[int, int]:
-        """O(1) 获取通道渲染版本号与单元数，避免版本号未变时拷贝全量波形。"""
+        """获取通道渲染版本号与「当前」单元数（与 unit 窗一致）。
+
+        单元数统计当前滚动缓冲里实际存在的 unit_id>0（加模板单元），而非累计观测集合——
+        在线重聚类移除/换号后，旧 unit 不再计入，避免统计数多于当前 unit 窗。
+        """
         with self._lock:
             tpls = self._templates_by_channel.get(channel_index)
             buf = self._channel_buffers.get(channel_index)
             tpl_ver = self._template_version << 24
             if buf is None:
                 return tpl_ver, (len(tpls) if tpls else 0)
-            if not tpls:
-                return buf.version + tpl_ver, len(buf.observed_units)
-            unit_ids = {t.unit_id for t in tpls}
-            for u in buf.observed_units:
-                if u > 0:
-                    unit_ids.add(u)
+            unit_ids = {t.unit_id for t in tpls} if tpls else set()
+            for snip in buf.grid_snippets:
+                if snip.unit_id > 0:
+                    unit_ids.add(snip.unit_id)
             return buf.version + tpl_ver, len(unit_ids)
 
     def get_firing_rates(self, now_s: float | None = None) -> np.ndarray:

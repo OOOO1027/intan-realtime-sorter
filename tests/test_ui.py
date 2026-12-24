@@ -413,7 +413,8 @@ def test_multi_channel_tab_exists(qapp) -> None:
         win.right_tabs.setCurrentWidget(panel)
         panel.refresh_from_state(win.state, now=10.0)
         total = int(win.state.get_status_snapshot().total_channels)
-        assert len(panel._canvas._tiles) == total
+        # 分页：每页最多 64 通道
+        assert len(panel._canvas._tiles) == min(64, total)
         assert [tile["channel"] for tile in panel._canvas._tiles[:3]] == [0, 1, 2]
         assert panel.stat_values["total_channels"].text() == str(total)
     finally:
@@ -475,19 +476,27 @@ def test_multi_channel_panel_stats_and_tiles(qapp) -> None:
         assert panel.stat_values["global_noise"].text().endswith("µV")
         assert panel.stat_values["global_amplitude"].text().endswith("µV")
         tiles = panel._canvas._tiles
-        assert len(tiles) == 128
+        # 分页：128 通道分 2 页，每页 64
+        assert len(tiles) == 64
+        assert panel._total_pages() == 2
         assert [tile["channel"] for tile in tiles[:3]] == [0, 1, 2]
         assert len(tiles[0]["waves"]) == 1
         # 独立视图：直接显示真实分选器给出的 unit_id（此处 U0=0）
         assert tiles[0]["waves"][0][1] == 0
         assert tiles[2]["waves"] == []
+        # 翻到第 2 页：通道 64-127
+        panel._next_page()
+        assert panel._page == 1
+        assert [tile["channel"] for tile in panel._canvas._tiles[:2]] == [64, 65]
+        panel._prev_page()
+        assert panel._page == 0
 
         # 激活通道（逐通道页的选择）变化不应影响多通道页的统计与网格
         state.set_active_channels([5, 6, 7])
         panel.refresh_from_state(state, now=20.0)
         assert panel.stat_values["valid_channels"].text() == "2"
         assert panel.stat_values["total_channels"].text() == "128"
-        assert len(panel._canvas._tiles) == 128
+        assert len(panel._canvas._tiles) == 64
         assert state.get_channel_trace_snapshot(0).samples_uv.size == 400
 
         state.clear_data()

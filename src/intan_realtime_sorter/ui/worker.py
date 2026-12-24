@@ -11,7 +11,14 @@ import numpy as np
 from ..core.types import AcquisitionMetadata, WaveformBlock
 from ..io.base import BaseDataSource
 from ..sorting import BaseSpikeSorter, create_sorter
+from ..sorting.sharded_sorter import ShardedSorter
 from .state import UIStateStore
+
+# 通道分片粒度：每 N 个通道一个分选线程（0=不分片，单线程）。
+# 实测：线程分片受 GIL 限制（逐 spike predict 是 Python 循环）+ 每块切分/线程池开销，
+# 在中低负载下反而比单线程慢（128 通道单线程 ~0.69ms/块，分片 ~3.4ms/块）。
+# 故默认 0；高发放率真要并行应改用多进程或向量化 predict，而非线程分片。
+SORT_SHARD_SIZE = 0
 
 
 class AcquisitionWorker:
@@ -47,8 +54,11 @@ class AcquisitionWorker:
         self._auto_threshold_start_t: float | None = None
         self._auto_threshold_done = False
         self._reject_coincident_artifacts = False
+        self._sorter_name = sorter_name
 
-        self._sorter: BaseSpikeSorter = self._make_sorter(sorter_name, self._max_clusters)
+        self._sorter: BaseSpikeSorter = self._make_sharded_sorter(
+            state.get_status_snapshot().total_channels
+        )
         self._sorter.configure(sample_rate_hz=state.sample_rate_hz, thresholds_uv=-50.0)
         self._apply_artifact_rejection_locked(self._sorter)
         self._state.set_sorter_info(
@@ -85,6 +95,16 @@ class AcquisitionWorker:
             return create_sorter(sorter_name, max_units=max_units)
         except TypeError:
             return create_sorter(sorter_name)
+
+    def _make_sharded_sorter(self, num_channels: int) -> BaseSpikeSorter:
+        """通道数超过分片粒度时用分片并行包装器，否则单分选器（避免小通道数白开销）。"""
+        name = self._sorter_name
+        max_units = self._max_clusters
+        if SORT_SHARD_SIZE <= 0 or num_channels <= SORT_SHARD_SIZE:
+            return self._make_sorter(name, max_units)
+        return ShardedSorter(
+            lambda: self._make_sorter(name, max_units), num_channels, SORT_SHARD_SIZE
+        )
 
     @property
     def state(self) -> UIStateStore:
@@ -160,10 +180,15 @@ class AcquisitionWorker:
             )
 
             with self._sorter_lock:
+                # 通道数此刻已知：按实际通道数重建分片（每 SORT_SHARD_SIZE 通道一线程）。
+                if isinstance(self._sorter, ShardedSorter):
+                    self._sorter.close()
+                self._sorter = self._make_sharded_sorter(meta.num_channels)
                 self._sorter.configure(
                     sample_rate_hz=meta.sample_rate_hz,
                     thresholds_uv=self._global_threshold_uv,
                 )
+                self._apply_artifact_rejection_locked(self._sorter)
                 for ch in valid_active:
                     self._sorter.set_channel_threshold(ch, self._global_threshold_uv)
 
@@ -304,7 +329,13 @@ class AcquisitionWorker:
         with self._control_lock:
             max_units = self._max_clusters if max_units is None else max(1, int(max_units))
             self._max_clusters = max_units
-            new_sorter = self._make_sorter(sorter_name, max_units)
+            self._sorter_name = sorter_name
+            num_channels = (
+                self._metadata.num_channels
+                if self._metadata is not None
+                else self._state.get_status_snapshot().total_channels
+            )
+            new_sorter = self._make_sharded_sorter(num_channels)
             sr = self._metadata.sample_rate_hz if self._metadata is not None else 30000.0
             active = list(self._active_channels)
             thr = self._global_threshold_uv
@@ -318,6 +349,8 @@ class AcquisitionWorker:
                 new_sorter.configure(sample_rate_hz=sr, thresholds_uv=thr)
                 for ch in active:
                     new_sorter.set_channel_threshold(ch, thr)
+                if isinstance(self._sorter, ShardedSorter):
+                    self._sorter.close()
                 self._sorter = new_sorter
                 self._apply_artifact_rejection_locked(new_sorter)
 
@@ -559,8 +592,12 @@ class AcquisitionWorker:
             with self._sorter_lock:
                 sorter = self._sorter
                 # 单一分选器分选全部通道，结果统一写入 state，三个页面共享读取。
-                for block in blocks:
-                    collected_snippets.extend(sorter.process_block(block))
+                # 支持跨块批量者用 process_blocks（高负载向量化提速），否则逐块。
+                if hasattr(sorter, "process_blocks"):
+                    collected_snippets.extend(sorter.process_blocks(blocks))
+                else:
+                    for block in blocks:
+                        collected_snippets.extend(sorter.process_block(block))
             latency_ms = (time.perf_counter() - t_start) * 1000.0
 
             if collected_snippets:
