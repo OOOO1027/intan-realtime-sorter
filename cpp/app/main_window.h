@@ -37,7 +37,6 @@ private slots:
     void on_max_clusters_changed(int v);
     void on_auto_threshold_toggled(bool on);
     void on_artifact_toggled(bool on);
-    void on_calibrate_clicked();
     void on_tick();
 
 private:
@@ -58,7 +57,6 @@ private:
     QComboBox* mode_combo_;
     QLabel* max_clusters_label_;
     QSpinBox* max_clusters_spin_;
-    QPushButton* calibrate_btn_;
 
     QTabWidget* tabs_;
     MultiChannelPanel* multi_;

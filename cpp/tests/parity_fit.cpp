@@ -24,7 +24,8 @@ int main(int argc, char** argv) {
     f.close();
 
     auto res = sorter::fit_model(feats, N, W,
-        method == 1 ? sorter::ClusterMethod::Kmeans : sorter::ClusterMethod::Gmm,
+        method == 1 ? sorter::ClusterMethod::Kmeans
+                    : (method == 2 ? sorter::ClusterMethod::Bayes : sorter::ClusterMethod::Gmm),
         max_units, {}, 1);
     sorter::RollingModel model;
     model.set_params(res.params);

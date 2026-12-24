@@ -8,7 +8,7 @@
 
 namespace sorter {
 
-enum class ClusterMethod { Gmm = 0, Kmeans = 1 };
+enum class ClusterMethod { Gmm = 0, Kmeans = 1, Bayes = 2 };
 
 // 拟合后的模型参数（由拟合阶段产出；对拍时从 Python 导出）。
 struct ModelParams {

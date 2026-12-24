@@ -172,6 +172,36 @@ bool gmm_em(const std::vector<float>& X, int N, int D, int k,
     return true;
 }
 
+// Bayesian GMM（diag）：以 EM 拟合 + Dirichlet 过程先验剪枝弱分量（自动确定簇数），
+// 对应 sklearn BayesianGaussianMixture(diag, dirichlet_process, weight_concentration_prior=1e-2)
+// 的功能等价（predict 用 means/variances/weights，与 GMM 一致）。
+bool bayes_em(const std::vector<float>& X, int N, int D, int k,
+              std::vector<float>& means, std::vector<float>& vars, std::vector<float>& weights,
+              std::vector<int>& labels, double& ll) {
+    if (!gmm_em(X, N, D, k, means, vars, weights, labels, ll, 0)) return false;
+    // Dirichlet 过程效应：剪掉几乎无样本的分量（浓度先验 1e-2 很小 -> 弱分量被 prune）。
+    std::vector<double> nk(k, 0.0);
+    for (int n = 0; n < N; ++n) nk[labels[n]] += 1.0;
+    const double alpha0 = 1e-2;
+    std::vector<int> keep;
+    for (int c = 0; c < k; ++c) if (nk[c] > std::max(1.0, alpha0 * N)) keep.push_back(c);
+    if (keep.empty()) keep.push_back(0);
+    std::vector<float> nm, nv, nw;
+    std::vector<int> remap(k, -1);
+    for (size_t i = 0; i < keep.size(); ++i) {
+        int c = keep[i];
+        remap[c] = static_cast<int>(i);
+        nw.push_back(static_cast<float>((nk[c] + alpha0) / (N + keep.size() * alpha0)));
+        for (int d = 0; d < D; ++d) {
+            nm.push_back(means[static_cast<size_t>(c) * D + d]);
+            nv.push_back(vars[static_cast<size_t>(c) * D + d]);
+        }
+    }
+    means = nm; vars = nv; weights = nw;
+    for (int n = 0; n < N; ++n) labels[n] = remap[labels[n]] >= 0 ? remap[labels[n]] : 0;
+    return true;
+}
+
 }  // namespace
 
 FitResult fit_model(const std::vector<float>& features, int N, int W,
@@ -199,6 +229,11 @@ FitResult fit_model(const std::vector<float>& features, int N, int W,
         K = max_k;
         kmeans(proj, N, D, K, centers, labels, 30);
         means = centers;
+    } else if (method == ClusterMethod::Bayes) {
+        double ll;
+        bayes_em(proj, N, D, max_units, means, vars, weights, labels, ll);
+        K = static_cast<int>(weights.size());
+        centers = means;
     } else {
         for (int k = 1; k <= max_k; ++k) {
             std::vector<float> m, v, w; std::vector<int> lb; double ll;

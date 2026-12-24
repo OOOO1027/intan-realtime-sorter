@@ -111,7 +111,6 @@ void MainWindow::setup_ui() {
     sorter_combo_->addItem(QStringLiteral("PCA + GMM"), QStringLiteral("pca_gmm"));
     sorter_combo_->addItem(QStringLiteral("PCA + K-means"), QStringLiteral("pca_kmeans"));
     sorter_combo_->addItem(QStringLiteral("PCA + Bayesian EM"), QStringLiteral("pca_bayes"));
-    sorter_combo_->addItem(QStringLiteral("模板匹配（校准）"), QStringLiteral("template"));
     sorter_combo_->setMinimumWidth(90);
     connect(sorter_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::on_sorter_changed);
@@ -132,12 +131,6 @@ void MainWindow::setup_ui() {
     connect(max_clusters_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &MainWindow::on_max_clusters_changed);
     ctrl->addWidget(max_clusters_spin_);
-
-    calibrate_btn_ = new QPushButton(QStringLiteral("校准分选"), control_bar);
-    calibrate_btn_->setObjectName("CalibrateButton");
-    calibrate_btn_->setFixedWidth(112);
-    connect(calibrate_btn_, &QPushButton::clicked, this, &MainWindow::on_calibrate_clicked);
-    ctrl->addWidget(calibrate_btn_);
     ctrl->addStretch(1);
     root->addWidget(control_bar);
 
@@ -186,7 +179,9 @@ void MainWindow::on_threshold_changed(double v) {
 
 void MainWindow::on_sorter_changed(int index) {
     QString key = sorter_combo_->itemData(index).toString();
-    method_ = (key == "pca_kmeans") ? sorter::ClusterMethod::Kmeans : sorter::ClusterMethod::Gmm;
+    if (key == "pca_kmeans") method_ = sorter::ClusterMethod::Kmeans;
+    else if (key == "pca_bayes") method_ = sorter::ClusterMethod::Bayes;
+    else method_ = sorter::ClusterMethod::Gmm;
     worker_->set_sorter(method_, max_clusters_spin_->value());
     update_algorithm_controls();
 }
@@ -197,8 +192,6 @@ void MainWindow::update_algorithm_controls() {
     bool show_max_clusters = (key == "pca_kmeans");
     max_clusters_label_->setVisible(show_max_clusters);
     max_clusters_spin_->setVisible(show_max_clusters);
-    // 校准按钮仅「模板匹配（校准）」算法需要。
-    calibrate_btn_->setVisible(key == "template");
 }
 
 void MainWindow::on_max_clusters_changed(int v) {
@@ -212,10 +205,6 @@ void MainWindow::on_auto_threshold_toggled(bool on) {
 
 void MainWindow::on_artifact_toggled(bool on) {
     worker_->set_artifact_rejection(on);
-}
-
-void MainWindow::on_calibrate_clicked() {
-    calib_status_label_->setText(QStringLiteral("校准状态: 在线分选无需校准"));
 }
 
 void MainWindow::on_tick() {
