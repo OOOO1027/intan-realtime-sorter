@@ -1,0 +1,287 @@
+#include "sorter/model_fit.h"
+
+#include <Eigen/Dense>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <numeric>
+#include <random>
+
+namespace sorter {
+namespace {
+
+constexpr float kTwoPi = 6.283185307179586f;
+constexpr float kRegCovar = 1e-2f;
+
+// PCA：协方差特征分解取前 D 主成分（与 sklearn PCA 方向等价，符号任意）。
+void pca_fit(const std::vector<float>& feats, int N, int W, int D,
+             std::vector<float>& mean, std::vector<float>& comps, std::vector<float>& proj) {
+    Eigen::Map<const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
+        X(feats.data(), N, W);
+    Eigen::VectorXf mu = X.colwise().mean();
+    Eigen::MatrixXf centered = X.rowwise() - mu.transpose();
+    Eigen::MatrixXf cov = (centered.transpose() * centered) / std::max(1, N - 1);
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(cov);
+    // 特征值升序，取最大的 D 个对应特征向量。
+    mean.assign(mu.data(), mu.data() + W);
+    comps.assign(static_cast<size_t>(D) * W, 0.0f);
+    for (int d = 0; d < D; ++d) {
+        int idx = W - 1 - d;  // 第 d 大
+        Eigen::VectorXf v = es.eigenvectors().col(idx);
+        for (int w = 0; w < W; ++w) comps[static_cast<size_t>(d) * W + w] = v[w];
+    }
+    Eigen::MatrixXf compMat(D, W);
+    for (int d = 0; d < D; ++d)
+        for (int w = 0; w < W; ++w) compMat(d, w) = comps[static_cast<size_t>(d) * W + w];
+    // 行优先存储投影 (N*D,)，与下游按 proj[n*D+d] 访问一致。
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> projected =
+        centered * compMat.transpose();
+    proj.assign(projected.data(), projected.data() + projected.size());
+}
+
+// KMeans++ 播种 + Lloyd 迭代，用于 KMeans 法及 GMM 初始化。
+void kmeans(const std::vector<float>& X, int N, int D, int k,
+            std::vector<float>& centers, std::vector<int>& labels, int iters = 20, int seed = 0) {
+    std::mt19937 rng(seed);
+    centers.assign(static_cast<size_t>(k) * D, 0.0f);
+    auto dist2 = [&](int n, const float* c) {
+        float s = 0;
+        for (int d = 0; d < D; ++d) { float diff = X[static_cast<size_t>(n) * D + d] - c[d]; s += diff * diff; }
+        return s;
+    };
+    // kmeans++ 播种
+    std::uniform_int_distribution<int> uni(0, N - 1);
+    int first = uni(rng);
+    for (int d = 0; d < D; ++d) centers[d] = X[static_cast<size_t>(first) * D + d];
+    std::vector<float> closest(N, 1e30f);
+    for (int c = 1; c < k; ++c) {
+        float total = 0;
+        for (int n = 0; n < N; ++n) {
+            closest[n] = std::min(closest[n], dist2(n, centers.data() + static_cast<size_t>(c - 1) * D));
+            total += closest[n];
+        }
+        std::uniform_real_distribution<float> real(0, total > 0 ? total : 1.0f);
+        float target = real(rng);
+        int pick = N - 1; float acc = 0;
+        for (int n = 0; n < N; ++n) { acc += closest[n]; if (acc >= target) { pick = n; break; } }
+        for (int d = 0; d < D; ++d)
+            centers[static_cast<size_t>(c) * D + d] = X[static_cast<size_t>(pick) * D + d];
+    }
+    labels.assign(N, 0);
+    for (int it = 0; it < iters; ++it) {
+        for (int n = 0; n < N; ++n) {
+            int best = 0; float bd = 1e30f;
+            for (int c = 0; c < k; ++c) {
+                float s = dist2(n, centers.data() + static_cast<size_t>(c) * D);
+                if (s < bd) { bd = s; best = c; }
+            }
+            labels[n] = best;
+        }
+        std::vector<float> sum(static_cast<size_t>(k) * D, 0.0f);
+        std::vector<int> cnt(k, 0);
+        for (int n = 0; n < N; ++n) {
+            int c = labels[n]; cnt[c]++;
+            for (int d = 0; d < D; ++d) sum[static_cast<size_t>(c) * D + d] += X[static_cast<size_t>(n) * D + d];
+        }
+        for (int c = 0; c < k; ++c)
+            if (cnt[c] > 0)
+                for (int d = 0; d < D; ++d)
+                    centers[static_cast<size_t>(c) * D + d] = sum[static_cast<size_t>(c) * D + d] / cnt[c];
+    }
+}
+
+// GMM EM（diag 协方差），返回 means/variances/weights/labels 与对数似然。
+bool gmm_em(const std::vector<float>& X, int N, int D, int k,
+            std::vector<float>& means, std::vector<float>& vars, std::vector<float>& weights,
+            std::vector<int>& labels, double& ll, int seed = 0) {
+    // 多次 kmeans 初始化选最小惯量，得到分离良好的初始中心（缓解 EM 局部最优）。
+    float best_inertia = 1e30f;
+    for (int s = 0; s < 5; ++s) {
+        std::vector<float> tc; std::vector<int> tl;
+        kmeans(X, N, D, k, tc, tl, 30, seed + s);
+        float inertia = 0;
+        for (int n = 0; n < N; ++n)
+            for (int d = 0; d < D; ++d) {
+                float diff = X[static_cast<size_t>(n) * D + d] - tc[static_cast<size_t>(tl[n]) * D + d];
+                inertia += diff * diff;
+            }
+        if (inertia < best_inertia) { best_inertia = inertia; means = tc; labels = tl; }
+    }
+    vars.assign(static_cast<size_t>(k) * D, 1.0f);
+    weights.assign(k, 1.0f / k);
+    std::vector<float> resp(static_cast<size_t>(N) * k);
+    double prev_ll = -1e300;
+    ll = -1e300;
+    for (int it = 0; it < 100; ++it) {
+        double total_ll = 0;
+        for (int n = 0; n < N; ++n) {
+            float maxlp = -1e30f;
+            for (int c = 0; c < k; ++c) {
+                float s = 0;
+                for (int d = 0; d < D; ++d) {
+                    float v = std::max(vars[static_cast<size_t>(c) * D + d], 1e-6f);
+                    float diff = X[static_cast<size_t>(n) * D + d] - means[static_cast<size_t>(c) * D + d];
+                    s += diff * diff / v + std::log(kTwoPi * v);
+                }
+                float lp = -0.5f * s + std::log(std::max(weights[c], 1e-12f));
+                resp[static_cast<size_t>(n) * k + c] = lp;
+                maxlp = std::max(maxlp, lp);
+            }
+            float sum = 0;
+            for (int c = 0; c < k; ++c) {
+                float e = std::exp(resp[static_cast<size_t>(n) * k + c] - maxlp);
+                resp[static_cast<size_t>(n) * k + c] = e; sum += e;
+            }
+            for (int c = 0; c < k; ++c) resp[static_cast<size_t>(n) * k + c] /= sum;
+            total_ll += maxlp + std::log(sum);
+        }
+        ll = total_ll;
+        // M 步
+        std::vector<float> nk(k, 0.0f);
+        for (int n = 0; n < N; ++n)
+            for (int c = 0; c < k; ++c) nk[c] += resp[static_cast<size_t>(n) * k + c];
+        for (int c = 0; c < k; ++c) {
+            float nc = std::max(nk[c], 1e-6f);
+            weights[c] = nk[c] / N;
+            for (int d = 0; d < D; ++d) {
+                float m = 0, v = 0;
+                for (int n = 0; n < N; ++n) {
+                    float r = resp[static_cast<size_t>(n) * k + c];
+                    m += r * X[static_cast<size_t>(n) * D + d];
+                }
+                m /= nc;
+                for (int n = 0; n < N; ++n) {
+                    float r = resp[static_cast<size_t>(n) * k + c];
+                    float diff = X[static_cast<size_t>(n) * D + d] - m;
+                    v += r * diff * diff;
+                }
+                means[static_cast<size_t>(c) * D + d] = m;
+                vars[static_cast<size_t>(c) * D + d] = v / nc + kRegCovar;
+            }
+        }
+        if (std::abs(ll - prev_ll) < 1e-3) break;
+        prev_ll = ll;
+    }
+    labels.assign(N, 0);
+    for (int n = 0; n < N; ++n) {
+        int best = 0; float bp = -1;
+        for (int c = 0; c < k; ++c)
+            if (resp[static_cast<size_t>(n) * k + c] > bp) { bp = resp[static_cast<size_t>(n) * k + c]; best = c; }
+        labels[n] = best;
+    }
+    return true;
+}
+
+}  // namespace
+
+FitResult fit_model(const std::vector<float>& features, int N, int W,
+                    ClusterMethod method, int max_units,
+                    const std::vector<UnitCenter>& prev_centers, int32_t next_uid,
+                    float confidence) {
+    FitResult res;
+    res.next_uid = next_uid;
+    const int D = std::min(3, std::min(W, N));
+    if (N < 16 || D < 1) return res;
+
+    std::vector<float> mean, comps, proj;
+    pca_fit(features, N, W, D, mean, comps, proj);
+    res.projected = proj;
+
+    const int min_count = std::max(6, static_cast<int>(0.08 * N));
+    const int max_k = std::min(max_units, std::max(1, N / 24));
+
+    std::vector<float> means, vars, weights, centers;
+    std::vector<int> labels;
+    int K = 0;
+    double best_bic = 1e300;
+
+    if (method == ClusterMethod::Kmeans) {
+        K = max_k;
+        kmeans(proj, N, D, K, centers, labels, 30);
+        means = centers;
+    } else {
+        for (int k = 1; k <= max_k; ++k) {
+            std::vector<float> m, v, w; std::vector<int> lb; double ll;
+            if (!gmm_em(proj, N, D, k, m, v, w, lb, ll, 0)) continue;
+            std::vector<int> cnt(k, 0);
+            for (int l : lb) cnt[l]++;
+            if (k > 1 && *std::min_element(cnt.begin(), cnt.end()) < min_count) continue;
+            int n_params = k * (2 * D + 1) - 1;
+            double bic = -2.0 * ll + n_params * std::log(static_cast<double>(N));
+            if (bic < best_bic) { best_bic = bic; means = m; vars = v; weights = w; labels = lb; K = k; }
+        }
+        if (K == 0) {
+            K = 1; double ll;
+            gmm_em(proj, N, D, 1, means, vars, weights, labels, ll);
+        }
+        centers = means;
+    }
+
+    // 有效簇 + 按波形幅值排序。
+    std::vector<int> cnt(K, 0);
+    for (int l : labels) cnt[l]++;
+    std::vector<int> valid;
+    for (int c = 0; c < K; ++c) if (cnt[c] >= min_count) valid.push_back(c);
+    if (valid.empty()) return res;
+
+    auto amp = [&](int c) {
+        float mn = 0.0f;
+        int lim = std::min(60, W);
+        for (int n = 0; n < N; ++n)
+            if (labels[n] == c)
+                for (int w = 0; w < lim; ++w) mn = std::min(mn, features[static_cast<size_t>(n) * W + w]);
+        return std::fabs(mn);
+    };
+    std::sort(valid.begin(), valid.end(), [&](int a, int b) { return amp(a) > amp(b); });
+
+    // 反投影中心回原始波形空间：raw = mean + center @ comps。
+    auto inverse = [&](int c) {
+        std::vector<float> raw(W);
+        for (int w = 0; w < W; ++w) {
+            float s = mean[w];
+            for (int d = 0; d < D; ++d)
+                s += centers[static_cast<size_t>(c) * D + d] * comps[static_cast<size_t>(d) * W + w];
+            raw[w] = s;
+        }
+        return raw;
+    };
+
+    std::vector<int32_t> comp_uid(K, 0);
+    std::vector<int32_t> used;
+    auto is_used = [&](int32_t u) { return std::find(used.begin(), used.end(), u) != used.end(); };
+    for (int c : valid) {
+        std::vector<float> nc = inverse(c);
+        float ncn = 0; for (float v : nc) ncn += v * v; ncn = std::sqrt(ncn);
+        int32_t best_uid = -1; float best_cos = -1.0f;
+        for (const auto& uc : prev_centers) {
+            if (is_used(uc.first)) continue;
+            float ocn = 0; for (float v : uc.second) ocn += v * v; ocn = std::sqrt(ocn);
+            float denom = ncn * ocn;
+            if (denom <= 1e-9f) continue;
+            float dot = 0;
+            for (int w = 0; w < W; ++w) dot += nc[w] * uc.second[w];
+            float cos = dot / denom;
+            if (cos > best_cos) { best_cos = cos; best_uid = uc.first; }
+        }
+        if (best_uid >= 0 && best_cos >= 0.90f) {
+            comp_uid[c] = best_uid; used.push_back(best_uid);
+        } else {
+            while (is_used(next_uid)) next_uid++;
+            comp_uid[c] = next_uid; used.push_back(next_uid); next_uid++;
+        }
+    }
+
+    ModelParams& p = res.params;
+    p.method = method; p.W = W; p.D = D; p.K = K; p.ready = true;
+    p.confidence = confidence;
+    p.pca_mean = mean; p.pca_components = comps;
+    p.means = means; p.variances = vars; p.weights = weights; p.centers = centers;
+    p.comp_uid = comp_uid;
+    p.reject_radius = (method == ClusterMethod::Kmeans) ? 1.0f : confidence;
+    for (int c : valid) res.unit_centers.emplace_back(comp_uid[c], inverse(c));
+    res.next_uid = next_uid;
+    res.ok = true;
+    return res;
+}
+
+}  // namespace sorter

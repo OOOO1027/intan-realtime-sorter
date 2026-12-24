@@ -170,12 +170,76 @@ def compare_predict(bindir: str) -> None:
     print("PASS" if mism == 0 else "FAIL")
 
 
+FIT_MAGIC = 0x4649544D
+
+
+def _busiest_channel_waves(npz: str, threshold: float, pick: str = "busiest", channel: int = -1):
+    blocks, sr = load_blocks(npz)
+    det = _StreamingBlockDetector()
+    per_ch: dict[int, list] = {}
+    for b in blocks:
+        snips, _, _ = det.process_block(b, thresholds_uv=threshold)
+        for s in snips:
+            per_ch.setdefault(int(s.channel_index), []).append(s.waveform_uv)
+    if channel >= 0:
+        ch = channel
+    elif pick == "median":
+        counts = sorted(len(v) for v in per_ch.values())
+        target = counts[len(counts) // 2]
+        ch = min(per_ch, key=lambda c: abs(len(per_ch[c]) - target))
+    else:
+        ch = max(per_ch, key=lambda c: len(per_ch[c]))
+    return ch, per_ch[ch]
+
+
+def export_fit(
+    npz: str, bindir: str, threshold: float, pick: str = "busiest", channel: int = -1
+) -> None:
+    from intan_realtime_sorter.sorting.online_models import _RollingModel
+
+    ch, waves = _busiest_channel_waves(npz, threshold, pick, channel)
+    model = _RollingModel("gmm", max_units=4)
+    for w in waves:
+        model.add(w)
+    model.fit()
+    feats = np.asarray(waves, dtype=np.float32)
+    ref_uids = [int(model.predict(w)[0]) for w in waves]
+    N, W = feats.shape
+    out = Path(bindir)
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / "fit_input.bin", "wb") as f:
+        f.write(struct.pack("<iiiii", FIT_MAGIC, N, W, 4, 0))
+        f.write(feats.tobytes())
+    with open(out / "ref_uids.bin", "wb") as f:
+        f.write(struct.pack("<ii", UID_MAGIC, N))
+        f.write(np.asarray(ref_uids, dtype=np.int32).tobytes())
+    print(f"export_fit: ch={ch} N={N} W={W} ref_units={sorted(set(ref_uids))}")
+
+
+def compare_fit(bindir: str) -> None:
+    from sklearn.metrics import adjusted_rand_score
+
+    out = Path(bindir)
+    rd = out.joinpath("ref_uids.bin").read_bytes()
+    cd = out.joinpath("cpp_uids.bin").read_bytes()
+    _, rn = struct.unpack_from("<ii", rd, 0)
+    _, cn = struct.unpack_from("<ii", cd, 0)
+    ref = np.frombuffer(rd, dtype=np.int32, count=rn, offset=8)
+    cpp = np.frombuffer(cd, dtype=np.int32, count=cn, offset=8)
+    ari = adjusted_rand_score(ref, cpp)
+    print(f"ref={rn} cpp={cn} ref簇数={len(set(ref))} cpp簇数={len(set(cpp))} ARI={ari:.4f}")
+    print("PASS" if ari >= 0.80 else "FAIL")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["export", "compare", "export_predict", "compare_predict"])
+    ap.add_argument("mode", choices=["export", "compare", "export_predict", "compare_predict",
+                                     "export_fit", "compare_fit"])
     ap.add_argument("npz", nargs="?")
     ap.add_argument("bindir")
     ap.add_argument("--threshold", type=float, default=-20.0)
+    ap.add_argument("--pick", choices=["busiest", "median"], default="busiest")
+    ap.add_argument("--channel", type=int, default=-1)
     args = ap.parse_args()
     if args.mode == "export":
         export(args.npz, args.bindir, args.threshold)
@@ -183,8 +247,12 @@ def main() -> None:
         compare(args.bindir)
     elif args.mode == "export_predict":
         export_predict(args.npz, args.bindir, args.threshold)
-    else:
+    elif args.mode == "compare_predict":
         compare_predict(args.bindir)
+    elif args.mode == "export_fit":
+        export_fit(args.npz, args.bindir, args.threshold, args.pick, args.channel)
+    else:
+        compare_fit(args.bindir)
 
 
 if __name__ == "__main__":

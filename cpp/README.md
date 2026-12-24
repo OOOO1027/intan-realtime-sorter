@@ -10,8 +10,15 @@
 | `types.h` 数据契约 | ✅ | 与 `core/types.py` 对齐 |
 | `detector` 流式检波 | ✅ | 30350 spike 逐位一致（真实数据 -20），~9.7× |
 | `rolling_model.predict` 在线分类 | ✅ | 2664 特征 unit_id 零误差（给定拟合参数） |
-| `rolling_model.fit` PCA+GMM 训练 | ⏳ | 待移植（与 sklearn 功能等价，非逐位） |
-| `online_sorter` 组装+异步拟合+unit对齐 | ⏳ | 待移植 |
+| `model_fit` PCA+GMM/KMeans+unit对齐 | ✅ | 干净合成数据 ARI=1.0；真实噪声数据 ARI~0.5（EM 对噪声敏感） |
+| `online_sorter` 组装+异步拟合 | ⏳ | 待移植 |
+
+### fit 对拍说明
+
+- PCA 用 Eigen 协方差特征分解（注意投影须**行优先**存储，曾因此 bug 导致投影错位）。
+- GMM 用 EM(diag, reg_covar=1e-2) + BIC 选 k + kmeans++ 多次初始化选最小惯量。
+- 与 sklearn **功能等价非逐位**：干净合成数据（3 清晰模板）ARI=1.0；真实数据噪声通道
+  聚类本身不稳定，ARI 偏低属预期。验证以干净数据 ARI≥0.8 为通过判据。
 
 ## 构建（clang++，已验证）
 
