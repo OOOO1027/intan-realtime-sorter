@@ -1,0 +1,183 @@
+#include "main_window.h"
+#include "multi_channel_panel.h"
+#include "row_view_panel.h"
+#include "single_channel_panel.h"
+#include "theme.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QStatusBar>
+#include <QTabWidget>
+#include <QTimer>
+#include <QVBoxLayout>
+
+namespace app {
+
+MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+    state_ = std::make_shared<StateStore>(128);
+    worker_ = std::make_unique<Worker>(state_, 128);
+    setup_ui();
+    setStyleSheet(theme::light_stylesheet());
+    setWindowTitle(QStringLiteral("Intan 1024 通道实时 Spike 分选监控系统"));
+    resize(1360, 840);
+
+    timer_ = new QTimer(this);
+    connect(timer_, &QTimer::timeout, this, &MainWindow::on_tick);
+    timer_->start(40);
+
+    worker_->start();
+    acquire_btn_->setText(QStringLiteral("断开"));
+}
+
+MainWindow::~MainWindow() {
+    if (worker_) worker_->stop();
+}
+
+static QFrame* vsep() {
+    auto* s = new QFrame();
+    s->setFrameShape(QFrame::VLine);
+    s->setStyleSheet(QString("color:%1;").arg(theme::BORDER_COLOR));
+    return s;
+}
+
+void MainWindow::setup_ui() {
+    auto* central = new QWidget(this);
+    setCentralWidget(central);
+    auto* root = new QVBoxLayout(central);
+    root->setContentsMargins(8, 8, 8, 6);
+    root->setSpacing(8);
+
+    // 顶部控制栏
+    auto* control_bar = new QFrame(central);
+    auto* ctrl = new QHBoxLayout(control_bar);
+    ctrl->setContentsMargins(8, 6, 8, 6);
+    ctrl->setSpacing(8);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("数据源："), control_bar));
+    source_combo_ = new QComboBox(control_bar);
+    source_combo_->addItem(QStringLiteral("RHX"));
+    source_combo_->setMinimumWidth(60);
+    ctrl->addWidget(source_combo_);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("缓冲区："), control_bar));
+    recv_buffer_spin_ = new QDoubleSpinBox(control_bar);
+    recv_buffer_spin_->setRange(1.0, 16.0);
+    recv_buffer_spin_->setValue(4.0);
+    recv_buffer_spin_->setDecimals(0);
+    recv_buffer_spin_->setSuffix(QStringLiteral(" MB"));
+    recv_buffer_spin_->setMaximumWidth(96);
+    ctrl->addWidget(recv_buffer_spin_);
+
+    acquire_btn_ = new QPushButton(QStringLiteral("连接"), control_bar);
+    acquire_btn_->setObjectName("PrimaryButton");
+    connect(acquire_btn_, &QPushButton::clicked, this, &MainWindow::on_acquire_clicked);
+    ctrl->addWidget(acquire_btn_);
+
+    clear_btn_ = new QPushButton(QStringLiteral("清除数据"), control_bar);
+    connect(clear_btn_, &QPushButton::clicked, this, &MainWindow::on_clear_clicked);
+    ctrl->addWidget(clear_btn_);
+
+    ctrl->addWidget(vsep());
+
+    ctrl->addWidget(new QLabel(QStringLiteral("阈值："), control_bar));
+    threshold_spin_ = new QDoubleSpinBox(control_bar);
+    threshold_spin_->setRange(-500.0, -5.0);
+    threshold_spin_->setSingleStep(5.0);
+    threshold_spin_->setDecimals(1);
+    threshold_spin_->setValue(-50.0);
+    threshold_spin_->setSuffix(QStringLiteral(" µV"));
+    connect(threshold_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MainWindow::on_threshold_changed);
+    ctrl->addWidget(threshold_spin_);
+
+    auto_threshold_check_ = new QCheckBox(QStringLiteral("自动阈值"), control_bar);
+    ctrl->addWidget(auto_threshold_check_);
+    artifact_reject_check_ = new QCheckBox(QStringLiteral("抑制同步伪迹"), control_bar);
+    ctrl->addWidget(artifact_reject_check_);
+
+    ctrl->addWidget(vsep());
+
+    ctrl->addWidget(new QLabel(QStringLiteral("分选算法："), control_bar));
+    sorter_combo_ = new QComboBox(control_bar);
+    sorter_combo_->addItem(QStringLiteral("PCA + GMM"));
+    sorter_combo_->addItem(QStringLiteral("PCA + K-means"));
+    sorter_combo_->setMinimumWidth(90);
+    ctrl->addWidget(sorter_combo_);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("模式："), control_bar));
+    mode_combo_ = new QComboBox(control_bar);
+    mode_combo_->addItem(QStringLiteral("单通道"));
+    mode_combo_->addItem(QStringLiteral("四通道联合"));
+    mode_combo_->setMinimumWidth(80);
+    ctrl->addWidget(mode_combo_);
+
+    ctrl->addWidget(new QLabel(QStringLiteral("最大聚类数："), control_bar));
+    max_clusters_spin_ = new QSpinBox(control_bar);
+    max_clusters_spin_->setRange(1, 8);
+    max_clusters_spin_->setValue(4);
+    ctrl->addWidget(max_clusters_spin_);
+
+    calibrate_btn_ = new QPushButton(QStringLiteral("校准分选"), control_bar);
+    calibrate_btn_->setFixedWidth(112);
+    ctrl->addWidget(calibrate_btn_);
+    ctrl->addStretch(1);
+    root->addWidget(control_bar);
+
+    // 三标签页
+    tabs_ = new QTabWidget(central);
+    multi_ = new MultiChannelPanel(state_, tabs_);
+    row_view_ = new RowViewPanel(state_, tabs_);
+    single_ = new SingleChannelPanel(state_, tabs_);
+    tabs_->addTab(multi_, QStringLiteral("多通道视图"));
+    tabs_->addTab(row_view_, QStringLiteral("逐通道视图"));
+    tabs_->addTab(single_, QStringLiteral("单通道视图"));
+    root->addWidget(tabs_, 1);
+
+    // 状态栏
+    auto* sb = new QStatusBar(this);
+    setStatusBar(sb);
+    fps_label_ = new QLabel(QStringLiteral("UI 刷新: 0.0 FPS"), sb);
+    latency_label_ = new QLabel(QStringLiteral("分选延迟: 0.00 ms"), sb);
+    dropped_label_ = new QLabel(QStringLiteral("丢帧数: 0"), sb);
+    artifact_label_ = new QLabel(QStringLiteral("伪迹抑制: 0"), sb);
+    active_ch_label_ = new QLabel(QStringLiteral("激活通道: 128 / 1024"), sb);
+    calib_status_label_ = new QLabel(QStringLiteral("校准状态: 未校准"), sb);
+    for (auto* w : {fps_label_, latency_label_, dropped_label_, artifact_label_,
+                    active_ch_label_, calib_status_label_})
+        sb->addPermanentWidget(w);
+}
+
+void MainWindow::on_acquire_clicked() {
+    if (worker_->running()) {
+        worker_->stop();
+        acquire_btn_->setText(QStringLiteral("连接"));
+    } else {
+        worker_->start();
+        acquire_btn_->setText(QStringLiteral("断开"));
+    }
+}
+
+void MainWindow::on_clear_clicked() { state_->clear(); }
+
+void MainWindow::on_threshold_changed(double v) {
+    worker_->set_threshold(static_cast<float>(v));
+}
+
+void MainWindow::on_tick() {
+    multi_->refresh();
+    row_view_->refresh();
+    single_->refresh();
+    tick_count_++;
+    if (tick_count_ % 25 == 0) {
+        fps_label_->setText(QStringLiteral("UI 刷新: 25.0 FPS"));
+        active_ch_label_->setText(QStringLiteral("激活通道: %1 / 1024").arg(state_->num_channels()));
+    }
+}
+
+}  // namespace app

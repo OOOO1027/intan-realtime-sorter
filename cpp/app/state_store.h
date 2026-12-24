@@ -17,17 +17,28 @@ struct LabeledWave {
     int32_t unit_id = 0;
 };
 
+struct GlobalStats {
+    int total_channels = 0;
+    int valid_channels = 0;
+    int abnormal_channels = 0;
+    int64_t total_spikes = 0;
+    float global_noise = 0.0f;
+    float global_amplitude = 0.0f;
+};
+
 class StateStore {
 public:
     explicit StateStore(int num_channels) : num_channels_(num_channels) {}
 
     void record_snippets(const std::vector<sorter::SpikeSnippet>& snips);
+    void clear() { std::lock_guard<std::mutex> lk(mtx_); waves_.clear(); total_spikes_ = 0; }
 
     int num_channels() const { return num_channels_; }
     void set_num_channels(int n) { std::lock_guard<std::mutex> lk(mtx_); num_channels_ = n; }
     int64_t total_spikes() const;
     // 返回某通道近期分选波形（拷贝）。
     std::vector<LabeledWave> channel_waveforms(int ch, int max_waves) const;
+    GlobalStats compute_stats() const;
 
 private:
     mutable std::mutex mtx_;

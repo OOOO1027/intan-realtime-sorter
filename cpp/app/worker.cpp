@@ -55,7 +55,7 @@ void Worker::loop() {
                 continue;
             }
             for (const auto& blk : blocks) {
-                std::vector<float> thr(blk.num_channels, -50.0f);
+                std::vector<float> thr(blk.num_channels, threshold_.load());
                 auto snips = sorter_.process_block(blk, thr);
                 state_->record_snippets(snips);
             }
@@ -63,11 +63,12 @@ void Worker::loop() {
         return;
     }
     // Mock
-    std::vector<float> thresholds(mock_.num_channels(), -50.0f);
+    std::vector<float> thresholds(mock_.num_channels(), threshold_.load());
     const auto block_dur = std::chrono::microseconds(
         static_cast<int64_t>(mock_.block_len() / mock_.sample_rate() * 1e6));
     while (!stop_) {
         auto t0 = std::chrono::steady_clock::now();
+        thresholds.assign(mock_.num_channels(), threshold_.load());
         auto blk = mock_.next_block();
         auto snips = sorter_.process_block(blk, thresholds);
         state_->record_snippets(snips);

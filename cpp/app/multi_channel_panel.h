@@ -1,17 +1,20 @@
-// Qt 多通道视图：8x8 网格波形叠加 + 分页（每页 64 通道，控件右下角）。
+// Qt 多通道视图：左侧全通道统计 + 右侧 8x8 分页波形网格（每页 64，右下角翻页）。
 #ifndef APP_MULTI_CHANNEL_PANEL_H
 #define APP_MULTI_CHANNEL_PANEL_H
 
 #include <QWidget>
 #include <QPixmap>
 #include <QImage>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "state_store.h"
 
 class QPushButton;
 class QLabel;
+class QSplitter;
 
 namespace app {
 
@@ -45,6 +48,7 @@ private:
     QPushButton* prev_btn_;
     QPushButton* next_btn_;
     QLabel* page_label_;
+    std::map<std::string, QLabel*> stat_values_;
     int page_ = 0;
     static constexpr int kPageSize = 64;
     static constexpr int kCols = 8;

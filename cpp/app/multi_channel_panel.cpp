@@ -1,9 +1,11 @@
 #include "multi_channel_panel.h"
+#include "theme.h"
 
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
 #include <QPushButton>
+#include <QSplitter>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
@@ -18,32 +20,15 @@ constexpr int kMargin = 3;
 constexpr int kTileW = 220;
 constexpr int kTileH = 150;
 
-QColor unit_color(int uid) {
-    static const QColor palette[] = {
-        QColor(120, 120, 120),  // 0 灰
-        QColor(255, 180, 0),    // 1 橙黄
-        QColor(0, 200, 220),    // 2 青
-        QColor(230, 70, 70),    // 3 红
-        QColor(120, 220, 90),   // 4 绿
-        QColor(180, 120, 255),  // 5 紫
-        QColor(255, 120, 180),  // 6 粉
-        QColor(160, 200, 255),  // 7 蓝
-    };
-    if (uid < 0) uid = 0;
-    return palette[uid % 8];
-}
-
 QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
     QImage img(kTileW, kTileH, QImage::Format_RGB32);
-    img.fill(QColor(0, 0, 0));
+    img.fill(QColor(theme::BG_PLOT));
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, false);
-    // 通道号
-    p.setPen(QColor(180, 180, 180));
+    p.setPen(QColor(theme::PLOT_MUTED));
     p.setFont(QFont("Microsoft YaHei", 8));
     p.drawText(4, 12, QString("Ch-%1").arg(channel, 3, 10, QChar('0')));
     if (waves.empty()) { p.end(); return img; }
-    // 幅值归一化
     float scale = 1.0f;
     for (const auto& w : waves)
         for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
@@ -52,7 +37,7 @@ QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
     const float amp = (bottom - top) / 2.0f;
     int W = static_cast<int>(waves.front().waveform.size());
     for (const auto& w : waves) {
-        QColor c = unit_color(w.unit_id);
+        QColor c = theme::unit_color(w.unit_id);
         c.setAlpha(160);
         p.setPen(c);
         int n = static_cast<int>(w.waveform.size());
@@ -80,9 +65,9 @@ void ChannelGrid::set_tiles(std::vector<QPixmap> tiles) {
 
 void ChannelGrid::paintEvent(QPaintEvent*) {
     QPainter p(this);
-    p.fillRect(rect(), QColor(0, 0, 0));
+    p.fillRect(rect(), QColor(theme::BG_PLOT));
     if (tiles_.empty()) {
-        p.setPen(QColor(150, 150, 150));
+        p.setPen(QColor(theme::PLOT_MUTED));
         p.drawText(rect(), Qt::AlignCenter, QStringLiteral("暂无波形"));
         return;
     }
@@ -101,41 +86,93 @@ MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget*
     : QWidget(parent), state_(std::move(state)) {
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
-    root->setSpacing(4);
-    grid_ = new ChannelGrid(this);
-    root->addWidget(grid_, 1);
+    root->setSpacing(0);
 
+    auto* splitter = new QSplitter(Qt::Horizontal, this);
+
+    // 左侧：全通道统计
+    auto* stats_panel = new QWidget(splitter);
+    stats_panel->setMinimumWidth(200);
+    stats_panel->setMaximumWidth(320);
+    stats_panel->setStyleSheet(QString("background-color:%1;").arg(theme::BG_PLOT));
+    auto* stats_layout = new QVBoxLayout(stats_panel);
+    stats_layout->setContentsMargins(10, 10, 10, 10);
+    stats_layout->setSpacing(2);
+    auto* title = new QLabel(QStringLiteral("全通道统计"), stats_panel);
+    title->setStyleSheet(QString("color:%1; font-size:15px; font-weight:600;").arg(theme::PLOT_MUTED));
+    stats_layout->addWidget(title);
+    stats_layout->addSpacing(6);
+    const std::vector<std::pair<std::string, QString>> specs = {
+        {"total_channels", QStringLiteral("通道总数")},
+        {"valid_channels", QStringLiteral("有效通道数")},
+        {"abnormal_channels", QStringLiteral("异常通道数")},
+        {"total_spikes", QStringLiteral("全部通道检测到的 Spike 总数")},
+        {"global_noise", QStringLiteral("全局噪声水平")},
+        {"global_amplitude", QStringLiteral("全局信号幅值水平")},
+    };
+    for (const auto& kv : specs) {
+        auto* name = new QLabel(kv.second, stats_panel);
+        name->setWordWrap(true);
+        name->setStyleSheet(QString("color:%1; font-size:13px;").arg(theme::PLOT_MUTED));
+        auto* value = new QLabel(QStringLiteral("—"), stats_panel);
+        value->setStyleSheet(QString("color:%1; font-size:20px; font-weight:600;").arg(theme::PLOT_FG));
+        stats_layout->addWidget(name);
+        stats_layout->addWidget(value);
+        stats_layout->addSpacing(8);
+        stat_values_[kv.first] = value;
+    }
+    stats_layout->addStretch(1);
+
+    // 右侧：分页网格
+    auto* right = new QWidget(splitter);
+    auto* right_layout = new QVBoxLayout(right);
+    right_layout->setContentsMargins(0, 0, 0, 0);
+    right_layout->setSpacing(4);
+    grid_ = new ChannelGrid(right);
+    right_layout->addWidget(grid_, 1);
     auto* bar = new QHBoxLayout();
     bar->setSpacing(8);
-    page_label_ = new QLabel(this);
-    page_label_->setStyleSheet("color:#999; font-size:12px;");
-    prev_btn_ = new QPushButton(QStringLiteral("◀ 上一页"), this);
-    next_btn_ = new QPushButton(QStringLiteral("下一页 ▶"), this);
+    page_label_ = new QLabel(right);
+    page_label_->setStyleSheet(QString("color:%1; font-size:12px;").arg(theme::PLOT_MUTED));
+    prev_btn_ = new QPushButton(QStringLiteral("◀ 上一页"), right);
+    next_btn_ = new QPushButton(QStringLiteral("下一页 ▶"), right);
     for (auto* b : {prev_btn_, next_btn_})
-        b->setStyleSheet("color:#ddd; background:#1e1e1e; border:1px solid #444;"
-                         " border-radius:3px; padding:3px 10px; font-size:12px;");
+        b->setStyleSheet(QString("color:%1; background:#1e1e1e; border:1px solid #444;"
+                                 " border-radius:3px; padding:3px 10px; font-size:12px;")
+                             .arg(theme::PLOT_FG));
     connect(prev_btn_, &QPushButton::clicked, this, &MultiChannelPanel::prev_page);
     connect(next_btn_, &QPushButton::clicked, this, &MultiChannelPanel::next_page);
     bar->addStretch(1);
     bar->addWidget(page_label_);
     bar->addWidget(prev_btn_);
     bar->addWidget(next_btn_);
-    root->addLayout(bar);
+    right_layout->addLayout(bar);
+
+    splitter->addWidget(stats_panel);
+    splitter->addWidget(right);
+    splitter->setStretchFactor(0, 1);
+    splitter->setStretchFactor(1, 4);
+    splitter->setSizes({200, 920});
+    root->addWidget(splitter, 1);
 }
 
 int MultiChannelPanel::total_pages() const {
     return std::max(1, (state_->num_channels() + kPageSize - 1) / kPageSize);
 }
 
-void MultiChannelPanel::prev_page() {
-    if (page_ > 0) { page_--; render_page(); }
-}
+void MultiChannelPanel::prev_page() { if (page_ > 0) { page_--; render_page(); } }
+void MultiChannelPanel::next_page() { if (page_ < total_pages() - 1) { page_++; render_page(); } }
 
-void MultiChannelPanel::next_page() {
-    if (page_ < total_pages() - 1) { page_++; render_page(); }
+void MultiChannelPanel::refresh() {
+    auto s = state_->compute_stats();
+    stat_values_["total_channels"]->setText(QString::number(s.total_channels));
+    stat_values_["valid_channels"]->setText(QString::number(s.valid_channels));
+    stat_values_["abnormal_channels"]->setText(QString::number(s.abnormal_channels));
+    stat_values_["total_spikes"]->setText(QString::number(s.total_spikes));
+    stat_values_["global_noise"]->setText(QString("%1 µV").arg(s.global_noise, 0, 'f', 1));
+    stat_values_["global_amplitude"]->setText(QString("%1 µV").arg(s.global_amplitude, 0, 'f', 1));
+    render_page();
 }
-
-void MultiChannelPanel::refresh() { render_page(); }
 
 void MultiChannelPanel::render_page() {
     const int pages = total_pages();
@@ -144,10 +181,8 @@ void MultiChannelPanel::render_page() {
     const int total = state_->num_channels();
     const int end = std::min(start + kPageSize, total);
     std::vector<QPixmap> tiles;
-    for (int ch = start; ch < end; ++ch) {
-        auto waves = state_->channel_waveforms(ch, 30);
-        tiles.push_back(QPixmap::fromImage(render_tile(ch, waves)));
-    }
+    for (int ch = start; ch < end; ++ch)
+        tiles.push_back(QPixmap::fromImage(render_tile(ch, state_->channel_waveforms(ch, 30))));
     grid_->set_tiles(std::move(tiles));
     page_label_->setText(QStringLiteral("第 %1 / %2 页 · 通道 %3-%4")
                              .arg(page_ + 1).arg(pages).arg(start).arg(std::max(start, end - 1)));

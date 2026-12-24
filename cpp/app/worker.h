@@ -26,6 +26,8 @@ public:
     bool running() const { return running_; }
     SourceMode mode() const { return mode_; }
     std::string status() const { return status_; }
+    void set_threshold(float uv) { threshold_ = uv; }
+    float threshold() const { return threshold_; }
 
 private:
     void loop();
@@ -38,6 +40,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_{false};
     std::string status_;
+    std::atomic<float> threshold_{-50.0f};
 };
 
 }  // namespace app
