@@ -43,6 +43,8 @@ public:
     GlobalStats compute_stats() const;
     void record_trace(int ch, const float* samples, int n);
     std::vector<float> channel_trace(int ch, int max_points) const;
+    // 滑动窗（2 秒）实时发放率 Hz，与原版 RollingRateTracker 一致。
+    float channel_rate(int ch, float sample_rate = 30000.0f) const;
 
 private:
     mutable std::mutex mtx_;
@@ -50,6 +52,8 @@ private:
     int64_t total_spikes_ = 0;
     std::unordered_map<int, std::deque<LabeledWave>> waves_;
     std::unordered_map<int, std::deque<float>> trace_;
+    std::unordered_map<int, std::deque<int64_t>> spike_ts_;
+    int64_t max_ts_ = 0;
     static constexpr int kMaxWaves = 60;
     static constexpr int kMaxTrace = 6000;
 };

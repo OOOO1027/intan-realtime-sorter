@@ -41,19 +41,6 @@ void grid_dims(int n, int& cols, int& rows) {
     else cols = 32;
     rows = std::max(1, (n + cols - 1) / cols);
 }
-
-// 从近期波形估计发放率与单元数。
-void channel_rate_units(const std::vector<LabeledWave>& waves, float sr, float& rate, int& units) {
-    std::set<int> us;
-    int64_t tmin = INT64_MAX, tmax = INT64_MIN;
-    for (const auto& w : waves) {
-        if (w.unit_id > 0) us.insert(w.unit_id);
-        tmin = std::min(tmin, w.timestamp);
-        tmax = std::max(tmax, w.timestamp);
-    }
-    units = static_cast<int>(us.size());
-    rate = (tmax > tmin) ? waves.size() * sr / float(tmax - tmin) : 0.0f;
-}
 }  // namespace
 
 // ---- HeatmapCanvas ----
@@ -69,8 +56,11 @@ void HeatmapCanvas::refresh() {
     rates_.assign(n, 0.0f);
     units_.assign(n, 0);
     for (int ch = 0; ch < n; ++ch) {
+        rates_[ch] = state_->channel_rate(ch);
         auto waves = state_->channel_waveforms(ch, 60);
-        channel_rate_units(waves, 30000.0f, rates_[ch], units_[ch]);
+        std::set<int> us;
+        for (const auto& w : waves) if (w.unit_id > 0) us.insert(w.unit_id);
+        units_[ch] = static_cast<int>(us.size());
     }
     update();
 }
@@ -154,8 +144,10 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         int y = static_cast<int>(idx) * kRowHeight;
         if (y + kRowHeight > height()) break;
         auto waves = state_->channel_waveforms(ch, 30);
-        float rate; int units;
-        channel_rate_units(waves, 30000.0f, rate, units);
+        float rate = state_->channel_rate(ch);
+        std::set<int> uset;
+        for (const auto& w : waves) if (w.unit_id > 0) uset.insert(w.unit_id);
+        int units = static_cast<int>(uset.size());
         // 头
         p.setPen(QColor(theme::PLOT_FG));
         p.setFont(QFont("Microsoft YaHei", 9, QFont::Bold));
@@ -312,20 +304,17 @@ void RowViewPanel::apply_filter() {
     std::vector<int> chans;
     if (top_n_ > 0) {
         std::vector<std::pair<float, int>> act;
-        for (int ch = 0; ch < n; ++ch) {
-            float rate; int units;
-            channel_rate_units(state_->channel_waveforms(ch, 60), 30000.0f, rate, units);
-            act.emplace_back(rate, ch);
-        }
+        for (int ch = 0; ch < n; ++ch) act.emplace_back(state_->channel_rate(ch), ch);
         std::sort(act.begin(), act.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (int i = 0; i < std::min(top_n_, static_cast<int>(act.size())); ++i) chans.push_back(act[i].second);
         std::sort(chans.begin(), chans.end());
         hint_->setText(QStringLiteral("当前：发放率 Top %1 通道").arg(top_n_));
     } else if (sorted_only_) {
         for (int ch = 0; ch < n; ++ch) {
-            float rate; int units;
-            channel_rate_units(state_->channel_waveforms(ch, 60), 30000.0f, rate, units);
-            if (units > 0) chans.push_back(ch);
+            auto waves = state_->channel_waveforms(ch, 60);
+            bool has_unit = false;
+            for (const auto& w : waves) if (w.unit_id > 0) { has_unit = true; break; }
+            if (has_unit) chans.push_back(ch);
         }
         hint_->setText(QStringLiteral("当前：已分选通道（%1）").arg(chans.size()));
     } else if (!search_text_.isEmpty()) {

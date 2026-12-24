@@ -17,7 +17,23 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         lw.timestamp = s.timestamp;
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
+        // 滑动窗发放率：记录时间戳，修剪窗外旧值。
+        max_ts_ = std::max(max_ts_, s.timestamp);
+        auto& ts = spike_ts_[s.channel_index];
+        ts.push_back(s.timestamp);
+        int64_t cutoff = max_ts_ - 60000;  // 2 秒 @30kHz
+        while (!ts.empty() && ts.front() <= cutoff) ts.pop_front();
     }
+}
+
+float StateStore::channel_rate(int ch, float sample_rate) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = spike_ts_.find(ch);
+    if (it == spike_ts_.end()) return 0.0f;
+    int64_t cutoff = max_ts_ - static_cast<int64_t>(2.0 * sample_rate);
+    int cnt = 0;
+    for (int64_t t : it->second) if (t > cutoff) ++cnt;
+    return cnt / 2.0f;
 }
 
 int64_t StateStore::total_spikes() const {
