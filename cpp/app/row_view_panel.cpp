@@ -211,8 +211,10 @@ void ChannelRows::paintEvent(QPaintEvent*) {
                            QPointF(pl + (pr - pl) * i / (W - 1), yof(w.waveform[i])));
         }
         p.setBrush(Qt::NoBrush);
-        p.setPen(frame); p.drawRect(ov);
+        // 原版 overlay 无全框，仅 pyqtgraph 左/下坐标轴线（PLOT_FG）
         p.setPen(QColor(theme::PLOT_FG));
+        p.drawLine(QPointF(pl, pt), QPointF(pl, pb));
+        p.drawLine(QPointF(pl, pb), QPointF(pr, pb));
         p.drawText(static_cast<int>(ov.left() + 2), static_cast<int>(ov.top() + 10), QStringLiteral("µV"));
         p.drawText(static_cast<int>((pl + pr) / 2 - 8), static_cast<int>(ov.bottom() - 4), QStringLiteral("ms"));
         // 特征散点（白框）
