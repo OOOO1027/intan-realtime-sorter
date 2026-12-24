@@ -10,6 +10,8 @@
 
 class QLabel;
 class QScrollArea;
+class QLineEdit;
+class QPushButton;
 
 namespace app {
 
@@ -30,10 +32,12 @@ class ChannelRows : public QWidget {
 public:
     explicit ChannelRows(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
+    void set_channels(std::vector<int> chans) { chans_ = std::move(chans); update(); }
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
     std::shared_ptr<StateStore> state_;
+    std::vector<int> chans_;
 };
 
 class RowViewPanel : public QWidget {
@@ -41,10 +45,18 @@ class RowViewPanel : public QWidget {
 public:
     explicit RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
+private slots:
+    void on_search(const QString& text);
+    void on_top_n();
+    void on_reset();
 private:
+    void apply_filter();
     std::shared_ptr<StateStore> state_;
     HeatmapWidget* heatmap_;
     ChannelRows* rows_;
+    QLineEdit* search_;
+    QString search_text_;
+    bool top_n_ = false;
 };
 
 }  // namespace app
