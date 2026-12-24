@@ -108,8 +108,10 @@ void MainWindow::setup_ui() {
 
     ctrl->addWidget(new QLabel(QStringLiteral("分选算法："), control_bar));
     sorter_combo_ = new QComboBox(control_bar);
-    sorter_combo_->addItem(QStringLiteral("PCA + GMM"));
-    sorter_combo_->addItem(QStringLiteral("PCA + K-means"));
+    sorter_combo_->addItem(QStringLiteral("PCA + GMM"), QStringLiteral("pca_gmm"));
+    sorter_combo_->addItem(QStringLiteral("PCA + K-means"), QStringLiteral("pca_kmeans"));
+    sorter_combo_->addItem(QStringLiteral("PCA + Bayesian EM"), QStringLiteral("pca_bayes"));
+    sorter_combo_->addItem(QStringLiteral("模板匹配（校准）"), QStringLiteral("template"));
     sorter_combo_->setMinimumWidth(90);
     connect(sorter_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::on_sorter_changed);
@@ -122,7 +124,8 @@ void MainWindow::setup_ui() {
     mode_combo_->setMinimumWidth(80);
     ctrl->addWidget(mode_combo_);
 
-    ctrl->addWidget(new QLabel(QStringLiteral("最大聚类数："), control_bar));
+    max_clusters_label_ = new QLabel(QStringLiteral("最大聚类数："), control_bar);
+    ctrl->addWidget(max_clusters_label_);
     max_clusters_spin_ = new QSpinBox(control_bar);
     max_clusters_spin_->setRange(1, 8);
     max_clusters_spin_->setValue(4);
@@ -161,6 +164,8 @@ void MainWindow::setup_ui() {
     for (auto* w : {fps_label_, latency_label_, dropped_label_, artifact_label_,
                     active_ch_label_, calib_status_label_})
         sb->addPermanentWidget(w);
+
+    update_algorithm_controls();
 }
 
 void MainWindow::on_acquire_clicked() {
@@ -180,8 +185,20 @@ void MainWindow::on_threshold_changed(double v) {
 }
 
 void MainWindow::on_sorter_changed(int index) {
-    method_ = index == 1 ? sorter::ClusterMethod::Kmeans : sorter::ClusterMethod::Gmm;
+    QString key = sorter_combo_->itemData(index).toString();
+    method_ = (key == "pca_kmeans") ? sorter::ClusterMethod::Kmeans : sorter::ClusterMethod::Gmm;
     worker_->set_sorter(method_, max_clusters_spin_->value());
+    update_algorithm_controls();
+}
+
+void MainWindow::update_algorithm_controls() {
+    // 最大聚类数仅 K-means 有意义（K 上限），其余算法自动选簇。
+    QString key = sorter_combo_->currentData().toString();
+    bool show_max_clusters = (key == "pca_kmeans");
+    max_clusters_label_->setVisible(show_max_clusters);
+    max_clusters_spin_->setVisible(show_max_clusters);
+    // 校准按钮仅「模板匹配（校准）」算法需要。
+    calibrate_btn_->setVisible(key == "template");
 }
 
 void MainWindow::on_max_clusters_changed(int v) {

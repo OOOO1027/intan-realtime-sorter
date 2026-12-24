@@ -42,6 +42,7 @@ private slots:
 
 private:
     void setup_ui();
+    void update_algorithm_controls();
 
     std::shared_ptr<StateStore> state_;
     std::unique_ptr<Worker> worker_;
@@ -55,6 +56,7 @@ private:
     QCheckBox* artifact_reject_check_;
     QComboBox* sorter_combo_;
     QComboBox* mode_combo_;
+    QLabel* max_clusters_label_;
     QSpinBox* max_clusters_spin_;
     QPushButton* calibrate_btn_;
 
