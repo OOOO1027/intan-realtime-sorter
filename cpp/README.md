@@ -8,9 +8,10 @@
 | 模块 | 状态 | 对拍 |
 |---|---|---|
 | `types.h` 数据契约 | ✅ | 与 `core/types.py` 对齐 |
-| `detector` 流式检波 | ✅ | 30350 spike 逐位一致（真实数据 -20） |
-| `rolling_model` PCA+GMM | ⏳ | 待移植 |
-| `online_sorter` 组装+异步拟合 | ⏳ | 待移植 |
+| `detector` 流式检波 | ✅ | 30350 spike 逐位一致（真实数据 -20），~9.7× |
+| `rolling_model.predict` 在线分类 | ✅ | 2664 特征 unit_id 零误差（给定拟合参数） |
+| `rolling_model.fit` PCA+GMM 训练 | ⏳ | 待移植（与 sklearn 功能等价，非逐位） |
+| `online_sorter` 组装+异步拟合+unit对齐 | ⏳ | 待移植 |
 
 ## 构建（clang++，已验证）
 

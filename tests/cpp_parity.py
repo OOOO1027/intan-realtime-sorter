@@ -107,17 +107,84 @@ def compare(bindir: str) -> None:
     print("PASS" if mism_ts == 0 and mism_wf == 0 else "FAIL")
 
 
+PRED_MAGIC = 0x50524544
+UID_MAGIC = 0x55494453
+
+
+def export_predict(npz: str, bindir: str, threshold: float) -> None:
+    from intan_realtime_sorter.sorting.online_models import _RollingModel
+
+    blocks, sr = load_blocks(npz)
+    det = _StreamingBlockDetector()
+    per_ch: dict[int, list] = {}
+    for b in blocks:
+        snips, _, _ = det.process_block(b, thresholds_uv=threshold)
+        for s in snips:
+            per_ch.setdefault(int(s.channel_index), []).append(s.waveform_uv)
+    ch = max(per_ch, key=lambda c: len(per_ch[c]))
+    waves = per_ch[ch]
+    model = _RollingModel("gmm", max_units=4)
+    for w in waves:
+        model.add(w)
+    model.fit()
+    assert model.ready, "模型未拟合成功"
+    W = model._pca_mean.shape[0]
+    D = model._pca_components.shape[0]
+    K = model._means.shape[0]
+    comp_uid = [int(model._comp_uid.get(k, 0)) for k in range(K)]
+    feats = np.asarray(waves, dtype=np.float32)
+    ref_uids = [int(model.predict(w)[0]) for w in waves]
+
+    out = Path(bindir)
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / "pred_input.bin", "wb") as f:
+        f.write(struct.pack("<iiiiii", PRED_MAGIC, 0, W, D, K, 1))
+        f.write(struct.pack("<ff", float(model.confidence), float(model._reject_radius)))
+        f.write(model._pca_mean.astype(np.float32).tobytes())
+        f.write(model._pca_components.astype(np.float32).tobytes())
+        f.write(model._means.astype(np.float32).tobytes())
+        f.write(model._variances.astype(np.float32).tobytes())
+        f.write(model._weights.astype(np.float32).tobytes())
+        f.write(np.asarray(model._centers, dtype=np.float32).tobytes())
+        f.write(np.asarray(comp_uid, dtype=np.int32).tobytes())
+        f.write(struct.pack("<i", len(feats)))
+        f.write(feats.tobytes())
+    with open(out / "ref_uids.bin", "wb") as f:
+        f.write(struct.pack("<ii", UID_MAGIC, len(ref_uids)))
+        f.write(np.asarray(ref_uids, dtype=np.int32).tobytes())
+    print(f"export_predict: ch={ch} W={W} D={D} K={K} feats={len(feats)} "
+          f"units={sorted(set(ref_uids))}")
+
+
+def compare_predict(bindir: str) -> None:
+    out = Path(bindir)
+    rd = out.joinpath("ref_uids.bin").read_bytes()
+    cd = out.joinpath("cpp_uids.bin").read_bytes()
+    rmagic, rn = struct.unpack_from("<ii", rd, 0)
+    cmagic, cn = struct.unpack_from("<ii", cd, 0)
+    assert rmagic == UID_MAGIC and cmagic == UID_MAGIC
+    ref = np.frombuffer(rd, dtype=np.int32, count=rn, offset=8)
+    cpp = np.frombuffer(cd, dtype=np.int32, count=cn, offset=8)
+    mism = int(np.sum(ref != cpp))
+    print(f"ref={rn} cpp={cn} unit_id不一致={mism}")
+    print("PASS" if mism == 0 else "FAIL")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["export", "compare"])
+    ap.add_argument("mode", choices=["export", "compare", "export_predict", "compare_predict"])
     ap.add_argument("npz", nargs="?")
     ap.add_argument("bindir")
     ap.add_argument("--threshold", type=float, default=-20.0)
     args = ap.parse_args()
     if args.mode == "export":
         export(args.npz, args.bindir, args.threshold)
-    else:
+    elif args.mode == "compare":
         compare(args.bindir)
+    elif args.mode == "export_predict":
+        export_predict(args.npz, args.bindir, args.threshold)
+    else:
+        compare_predict(args.bindir)
 
 
 if __name__ == "__main__":
