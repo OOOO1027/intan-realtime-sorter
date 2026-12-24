@@ -1,9 +1,11 @@
 #include "row_view_panel.h"
 #include "theme.h"
 
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
@@ -11,13 +13,14 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
+#include <set>
 
 namespace app {
 
 namespace {
+constexpr int kRowHeight = 136;
+
 QColor heat_color(float t) {
-    // 原版电生理热图色带：白 -> 浅黄 -> 橙 -> 红 -> 深红。
     static const float stops[][4] = {
         {0.00f, 255, 255, 255}, {0.20f, 255, 247, 204}, {0.45f, 254, 217, 118},
         {0.70f, 253, 141, 60}, {0.88f, 227, 26, 28}, {1.00f, 153, 0, 13},
@@ -30,49 +33,111 @@ QColor heat_color(float t) {
     auto lerp = [&](int c) { return static_cast<int>(stops[i][c] + f * (stops[i + 1][c] - stops[i][c])); };
     return QColor(lerp(1), lerp(2), lerp(3));
 }
-}  // namespace
 
-HeatmapWidget::HeatmapWidget(std::shared_ptr<StateStore> state, QWidget* parent)
-    : QWidget(parent), state_(std::move(state)) {
-    setMinimumWidth(200);
-    setMaximumWidth(320);
+void grid_dims(int n, int& cols, int& rows) {
+    if (n <= 16) cols = 4;
+    else if (n <= 64) cols = 8;
+    else if (n <= 256) cols = 16;
+    else cols = 32;
+    rows = std::max(1, (n + cols - 1) / cols);
 }
 
-void HeatmapWidget::refresh() {
+// 从近期波形估计发放率与单元数。
+void channel_rate_units(const std::vector<LabeledWave>& waves, float sr, float& rate, int& units) {
+    std::set<int> us;
+    int64_t tmin = INT64_MAX, tmax = INT64_MIN;
+    for (const auto& w : waves) {
+        if (w.unit_id > 0) us.insert(w.unit_id);
+        tmin = std::min(tmin, w.timestamp);
+        tmax = std::max(tmax, w.timestamp);
+    }
+    units = static_cast<int>(us.size());
+    rate = (tmax > tmin) ? waves.size() * sr / float(tmax - tmin) : 0.0f;
+}
+}  // namespace
+
+// ---- HeatmapCanvas ----
+HeatmapCanvas::HeatmapCanvas(std::shared_ptr<StateStore> state, QWidget* parent)
+    : QWidget(parent), state_(std::move(state)) {
+    setMinimumHeight(220);
+    setMouseTracking(true);
+}
+
+void HeatmapCanvas::refresh() {
     int n = state_->num_channels();
-    counts_.assign(n, 0);
-    for (int ch = 0; ch < n; ++ch)
-        counts_[ch] = static_cast<int>(state_->channel_waveforms(ch, 60).size());
+    grid_dims(n, cols_, rows_);
+    rates_.assign(n, 0.0f);
+    units_.assign(n, 0);
+    for (int ch = 0; ch < n; ++ch) {
+        auto waves = state_->channel_waveforms(ch, 60);
+        channel_rate_units(waves, 30000.0f, rates_[ch], units_[ch]);
+    }
     update();
 }
 
-void HeatmapWidget::paintEvent(QPaintEvent*) {
+int HeatmapCanvas::channel_at(const QPoint& pos) const {
+    float fw = static_cast<float>(width()) / cols_;
+    float fh = static_cast<float>(height()) / rows_;
+    int col = static_cast<int>(pos.x() / fw);
+    int row = static_cast<int>(pos.y() / fh);
+    if (col < 0 || col >= cols_ || row < 0 || row >= rows_) return -1;
+    int ch = row * cols_ + col;
+    return (ch >= 0 && ch < state_->num_channels()) ? ch : -1;
+}
+
+void HeatmapCanvas::mousePressEvent(QMouseEvent* event) {
+    if (event->button() != Qt::LeftButton) return;
+    int ch = channel_at(event->pos());
+    if (ch >= 0) emit channelClicked(ch);
+}
+
+void HeatmapCanvas::paintEvent(QPaintEvent*) {
     QPainter p(this);
-    p.fillRect(rect(), QColor(theme::BG_PLOT));
-    p.setPen(QColor(theme::PLOT_MUTED));
-    p.setFont(QFont("Microsoft YaHei", 10));
-    p.drawText(8, 18, QStringLiteral("通道活动热图"));
-    int n = static_cast<int>(counts_.size());
-    if (n == 0) return;
-    const int cols = 8;
-    const int top = 28, margin = 6;
-    float cw = (width() - 2.0f * margin - (cols - 1) * 2) / cols;
-    float chh = cw;
-    int maxc = *std::max_element(counts_.begin(), counts_.end());
-    maxc = std::max(1, maxc);
-    for (int i = 0; i < n; ++i) {
-        int r = i / cols, c = i % cols;
-        float x = margin + c * (cw + 2);
-        float y = top + r * (chh + 2);
-        if (y + chh > height()) break;
-        float t = counts_[i] / float(maxc);
-        p.fillRect(QRectF(x, y, cw, chh), heat_color(t));
+    p.setRenderHint(QPainter::Antialiasing, false);
+    p.fillRect(rect(), QColor("#F5F5F5"));
+    int n = state_->num_channels();
+    float w = static_cast<float>(width()) / cols_;
+    float h = static_cast<float>(height()) / rows_;
+    float max_rate = 10.0f;
+    for (float r : rates_) max_rate = std::max(max_rate, r);
+    bool draw_numbers = cols_ <= 16 && w >= 22 && h >= 18;
+    bool draw_badges = cols_ <= 16 && w >= 28 && h >= 22;
+    QFont num_font("Consolas", std::max(8, std::min(14, static_cast<int>(std::min(w, h) * 0.34))));
+    QFont badge_font("Consolas", std::max(7, std::min(11, static_cast<int>(std::min(w, h) * 0.22))));
+    for (int ch = 0; ch < n; ++ch) {
+        int col = ch % cols_, row = ch / cols_;
+        QRectF rect(col * w + 1.5f, row * h + 1.5f, std::max(1.0f, w - 3.0f), std::max(1.0f, h - 3.0f));
+        float ratio = std::min(1.0f, std::max(0.0f, rates_[ch] / max_rate));
+        QColor fill = heat_color(ratio);
+        float brightness = 0.299f * fill.red() + 0.587f * fill.green() + 0.114f * fill.blue();
+        p.fillRect(rect, fill);
+        if (units_[ch] > 0) p.setPen(QPen(QColor(theme::ACCENT_PRIMARY), 2.0));
+        else p.setPen(QPen(QColor(theme::BORDER_COLOR), 1.0));
+        p.drawRect(rect);
+        QColor text = brightness > 140 ? QColor("#1A1A1A") : QColor("#FFFFFF");
+        if (draw_numbers) {
+            p.setFont(num_font);
+            p.setPen(text);
+            QString num = QString::number(ch);
+            int tw = p.fontMetrics().horizontalAdvance(num);
+            p.drawText(static_cast<int>(rect.center().x() - tw / 2),
+                       static_cast<int>(rect.center().y() + p.fontMetrics().ascent() / 2 - 1), num);
+        }
+        if (units_[ch] > 0 && draw_badges) {
+            p.setFont(badge_font);
+            p.setPen(text);
+            QString badge = QString("U%1").arg(units_[ch]);
+            int bw = p.fontMetrics().horizontalAdvance(badge);
+            p.drawText(static_cast<int>(rect.right() - bw - 3), static_cast<int>(rect.bottom() - 3), badge);
+        }
     }
 }
 
+// ---- ChannelRows ----
 ChannelRows::ChannelRows(std::shared_ptr<StateStore> state, QWidget* parent)
     : QWidget(parent), state_(std::move(state)) {}
 
+void ChannelRows::set_channels(std::vector<int> chans) { chans_ = std::move(chans); update(); }
 void ChannelRows::refresh() { update(); }
 
 void ChannelRows::paintEvent(QPaintEvent*) {
@@ -83,103 +148,210 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         int n = std::min(16, state_->num_channels());
         for (int i = 0; i < n; ++i) list.push_back(i);
     }
-    const int row_h = 46;
-    const int label_w = 60;
     p.setFont(QFont("Microsoft YaHei", 8));
     for (size_t idx = 0; idx < list.size(); ++idx) {
         int ch = list[idx];
-        int y = static_cast<int>(idx) * row_h;
-        if (y + row_h > height()) break;
-        p.setPen(QColor(theme::PLOT_MUTED));
-        p.drawText(4, y + row_h / 2 + 4, QString("Ch-%1").arg(ch, 3, 10, QChar('0')));
-        p.setPen(QColor(40, 40, 40));
-        p.drawLine(label_w, y + row_h - 1, width(), y + row_h - 1);
-        auto waves = state_->channel_waveforms(ch, 20);
+        int y = static_cast<int>(idx) * kRowHeight;
+        if (y + kRowHeight > height()) break;
+        auto waves = state_->channel_waveforms(ch, 30);
+        float rate; int units;
+        channel_rate_units(waves, 30000.0f, rate, units);
+        // 头
+        p.setPen(QColor(theme::PLOT_FG));
+        p.setFont(QFont("Microsoft YaHei", 9, QFont::Bold));
+        p.drawText(6, y + 14, QString("Ch %1 | %2 Hz | %3 单元").arg(ch, 2, 10, QChar('0'))
+                   .arg(rate, 0, 'f', 1).arg(units));
+        int body_top = y + 20, body_h = kRowHeight - 24;
+        int overlay_w = std::min(300, width() / 4);
+        int feature_w = std::min(200, width() / 5);
+        int unit_left = 6 + overlay_w + 6 + feature_w + 6;
+        // 叠加波形
+        QRectF ov(6, body_top, overlay_w, body_h);
+        p.setPen(QColor(60, 60, 60));
+        p.drawRect(ov);
         float scale = 1.0f;
-        for (const auto& w : waves)
-            for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
-        float mid = y + row_h / 2.0f;
-        float amp = row_h / 2.0f - 3;
+        for (const auto& w : waves) for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
+        float mid = ov.center().y(), amp = ov.height() / 2 - 3;
         for (const auto& w : waves) {
-            QColor c = theme::unit_color(w.unit_id);
-            c.setAlpha(150);
-            p.setPen(c);
+            QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
             int W = static_cast<int>(w.waveform.size());
-            for (int i = 1; i < W; ++i) {
-                float x0 = label_w + (width() - label_w - 4) * (i - 1) / float(W - 1);
-                float x1 = label_w + (width() - label_w - 4) * i / float(W - 1);
-                p.drawLine(QPointF(x0, mid - amp * w.waveform[i - 1] / scale),
-                           QPointF(x1, mid - amp * w.waveform[i] / scale));
-            }
+            for (int i = 1; i < W; ++i)
+                p.drawLine(QPointF(ov.left() + ov.width() * (i - 1) / (W - 1), mid - amp * w.waveform[i - 1] / scale),
+                           QPointF(ov.left() + ov.width() * i / (W - 1), mid - amp * w.waveform[i] / scale));
         }
+        // 特征散点
+        QRectF ft(6 + overlay_w + 6, body_top, feature_w, body_h);
+        p.setPen(QColor(60, 60, 60));
+        p.drawRect(ft);
+        float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f; int cnt = 0;
+        for (const auto& w : waves) if (w.coords.size() >= 2) {
+            mnx = std::min(mnx, w.coords[0]); mxx = std::max(mxx, w.coords[0]);
+            mny = std::min(mny, w.coords[1]); mxy = std::max(mxy, w.coords[1]); cnt++;
+        }
+        if (cnt > 0) {
+            float rx = std::max(1e-6f, mxx - mnx), ry = std::max(1e-6f, mxy - mny);
+            for (const auto& w : waves) if (w.coords.size() >= 2) {
+                float x = ft.left() + ft.width() * (w.coords[0] - mnx) / rx;
+                float yy = ft.bottom() - ft.height() * (w.coords[1] - mny) / ry;
+                QColor c = theme::unit_color(w.unit_id); c.setAlpha(180);
+                p.setPen(c); p.setBrush(c);
+                p.drawEllipse(QPointF(x, yy), 2.0, 2.0);
+            }
+        } else {
+            p.setPen(QColor(theme::PLOT_MUTED));
+            p.drawText(ft, Qt::AlignCenter, QStringLiteral("无特征"));
+        }
+        // unit 小窗
+        std::set<int> us;
+        for (const auto& w : waves) if (w.unit_id > 0) us.insert(w.unit_id);
+        int ux = unit_left;
+        int pane_w = 120;
+        p.setFont(QFont("Microsoft YaHei", 8));
+        for (int uid : us) {
+            if (ux + pane_w > width()) break;
+            QRectF pane(ux, body_top, pane_w - 4, body_h);
+            p.setPen(QColor(60, 60, 60));
+            p.drawRect(pane);
+            p.setPen(theme::unit_color(uid));
+            p.drawText(pane.left() + 3, pane.top() + 12, QString("U%1").arg(uid));
+            float uscale = 1.0f;
+            for (const auto& w : waves) if (w.unit_id == uid)
+                for (float v : w.waveform) uscale = std::max(uscale, std::fabs(v));
+            float umid = pane.center().y() + 6, uamp = pane.height() / 2 - 12;
+            QColor c = theme::unit_color(uid); c.setAlpha(160); p.setPen(c);
+            for (const auto& w : waves) if (w.unit_id == uid) {
+                int W = static_cast<int>(w.waveform.size());
+                for (int i = 1; i < W; ++i)
+                    p.drawLine(QPointF(pane.left() + pane.width() * (i - 1) / (W - 1), umid - uamp * w.waveform[i - 1] / uscale),
+                               QPointF(pane.left() + pane.width() * i / (W - 1), umid - uamp * w.waveform[i] / uscale));
+            }
+            ux += pane_w;
+        }
+        p.setPen(QColor(40, 40, 40));
+        p.drawLine(0, y + kRowHeight - 1, width(), y + kRowHeight - 1);
     }
 }
 
+// ---- RowViewPanel ----
 RowViewPanel::RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     : QWidget(parent), state_(std::move(state)) {
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     auto* splitter = new QSplitter(Qt::Horizontal, this);
 
-    // 左侧：工具栏 + 热图
     auto* left = new QWidget(splitter);
+    left->setMinimumWidth(220);
+    left->setMaximumWidth(360);
     auto* ll = new QVBoxLayout(left);
-    ll->setContentsMargins(4, 4, 4, 4); ll->setSpacing(4);
-    search_ = new QLineEdit(left);
-    search_->setPlaceholderText(QStringLiteral("搜索通道 (如 A-005 / 5)"));
-    connect(search_, &QLineEdit::textChanged, this, &RowViewPanel::on_search);
-    ll->addWidget(search_);
-    auto* btn_row = new QHBoxLayout();
-    auto* top_btn = new QPushButton(QStringLiteral("Top 16 活跃"), left);
-    auto* reset_btn = new QPushButton(QStringLiteral("全部"), left);
-    connect(top_btn, &QPushButton::clicked, this, &RowViewPanel::on_top_n);
-    connect(reset_btn, &QPushButton::clicked, this, &RowViewPanel::on_reset);
-    btn_row->addWidget(top_btn); btn_row->addWidget(reset_btn);
-    ll->addLayout(btn_row);
-    heatmap_ = new HeatmapWidget(state_, left);
+    ll->setContentsMargins(8, 8, 8, 8);
+    ll->setSpacing(6);
+    auto* header = new QHBoxLayout();
+    title_ = new QLabel(left);
+    title_->setStyleSheet("font-size:13px; font-weight:600;");
+    summary_ = new QLabel(left);
+    summary_->setStyleSheet(QString("color:%1;").arg(theme::TEXT_MUTED));
+    header->addWidget(title_);
+    header->addStretch(1);
+    header->addWidget(summary_);
+    ll->addLayout(header);
+    heatmap_ = new HeatmapCanvas(state_, left);
+    connect(heatmap_, &HeatmapCanvas::channelClicked, this, &RowViewPanel::channelSelected);
     ll->addWidget(heatmap_, 1);
+    auto* search_row = new QHBoxLayout();
+    search_ = new QLineEdit(left);
+    search_->setPlaceholderText(QStringLiteral("通道号/名称，如 0,5,17"));
+    connect(search_, &QLineEdit::returnPressed, this, &RowViewPanel::on_search);
+    auto* apply_btn = new QPushButton(QStringLiteral("筛选"), left);
+    apply_btn->setObjectName("PrimaryButton");
+    connect(apply_btn, &QPushButton::clicked, this, &RowViewPanel::on_search);
+    search_row->addWidget(search_, 1);
+    search_row->addWidget(apply_btn);
+    ll->addLayout(search_row);
+    auto* quick = new QGridLayout();
+    quick->setSpacing(6);
+    auto* top16 = new QPushButton(QStringLiteral("Top16"), left);
+    auto* top32 = new QPushButton(QStringLiteral("Top32"), left);
+    auto* sorted = new QPushButton(QStringLiteral("已分选"), left);
+    auto* reset = new QPushButton(QStringLiteral("重置"), left);
+    connect(top16, &QPushButton::clicked, this, &RowViewPanel::on_top16);
+    connect(top32, &QPushButton::clicked, this, &RowViewPanel::on_top32);
+    connect(sorted, &QPushButton::clicked, this, &RowViewPanel::on_sorted_only);
+    connect(reset, &QPushButton::clicked, this, &RowViewPanel::on_reset);
+    quick->addWidget(top16, 0, 0);
+    quick->addWidget(top32, 0, 1);
+    quick->addWidget(sorted, 1, 0);
+    quick->addWidget(reset, 1, 1);
+    ll->addLayout(quick);
+    hint_ = new QLabel(QStringLiteral("当前：默认前 16 通道（0–15）"), left);
+    hint_->setWordWrap(true);
+    hint_->setStyleSheet(QString("color:%1; font-size:11px;").arg(theme::TEXT_MUTED));
+    ll->addWidget(hint_);
 
     auto* scroll = new QScrollArea(splitter);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     rows_ = new ChannelRows(state_, scroll);
-    rows_->setMinimumHeight(740);
+    rows_->setMinimumHeight(16 * kRowHeight);
     scroll->setWidget(rows_);
     splitter->addWidget(left);
     splitter->addWidget(scroll);
     splitter->setStretchFactor(0, 1);
     splitter->setStretchFactor(1, 4);
-    splitter->setSizes({220, 900});
+    splitter->setSizes({260, 880});
     root->addWidget(splitter, 1);
 }
 
-void RowViewPanel::on_search(const QString& text) { search_text_ = text.trimmed(); top_n_ = false; apply_filter(); }
-void RowViewPanel::on_top_n() { top_n_ = true; search_text_.clear(); search_->clear(); apply_filter(); }
-void RowViewPanel::on_reset() { top_n_ = false; search_text_.clear(); search_->clear(); apply_filter(); }
+void RowViewPanel::on_search() { search_text_ = search_->text().trimmed(); top_n_ = 0; sorted_only_ = false; apply_filter(); }
+void RowViewPanel::on_top16() { top_n_ = 16; sorted_only_ = false; search_text_.clear(); search_->clear(); apply_filter(); }
+void RowViewPanel::on_top32() { top_n_ = 32; sorted_only_ = false; search_text_.clear(); search_->clear(); apply_filter(); }
+void RowViewPanel::on_sorted_only() { sorted_only_ = true; top_n_ = 0; search_text_.clear(); search_->clear(); apply_filter(); }
+void RowViewPanel::on_reset() { top_n_ = 0; sorted_only_ = false; search_text_.clear(); search_->clear(); apply_filter(); }
 
 void RowViewPanel::apply_filter() {
     int n = state_->num_channels();
     std::vector<int> chans;
-    if (top_n_) {
-        std::vector<std::pair<int, int>> act;
-        for (int ch = 0; ch < n; ++ch)
-            act.emplace_back(static_cast<int>(state_->channel_waveforms(ch, 60).size()), ch);
+    if (top_n_ > 0) {
+        std::vector<std::pair<float, int>> act;
+        for (int ch = 0; ch < n; ++ch) {
+            float rate; int units;
+            channel_rate_units(state_->channel_waveforms(ch, 60), 30000.0f, rate, units);
+            act.emplace_back(rate, ch);
+        }
         std::sort(act.begin(), act.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        for (int i = 0; i < std::min(16, static_cast<int>(act.size())); ++i) chans.push_back(act[i].second);
+        for (int i = 0; i < std::min(top_n_, static_cast<int>(act.size())); ++i) chans.push_back(act[i].second);
         std::sort(chans.begin(), chans.end());
+        hint_->setText(QStringLiteral("当前：发放率 Top %1 通道").arg(top_n_));
+    } else if (sorted_only_) {
+        for (int ch = 0; ch < n; ++ch) {
+            float rate; int units;
+            channel_rate_units(state_->channel_waveforms(ch, 60), 30000.0f, rate, units);
+            if (units > 0) chans.push_back(ch);
+        }
+        hint_->setText(QStringLiteral("当前：已分选通道（%1）").arg(chans.size()));
     } else if (!search_text_.isEmpty()) {
-        bool ok = false;
-        int num = search_text_.toInt(&ok);
+        const auto parts = search_text_.split(',', Qt::SkipEmptyParts);
+        std::set<int> wanted;
+        for (const auto& p : parts) {
+            bool ok = false; int num = p.trimmed().toInt(&ok);
+            if (ok) wanted.insert(num);
+        }
         for (int ch = 0; ch < n; ++ch) {
             QString name = QString("Ch-%1").arg(ch, 3, 10, QChar('0'));
-            if (name.contains(search_text_, Qt::CaseInsensitive) || (ok && ch == num))
-                chans.push_back(ch);
+            if (wanted.count(ch) || name.contains(search_text_, Qt::CaseInsensitive)) chans.push_back(ch);
         }
+        hint_->setText(QStringLiteral("当前：筛选 %1 通道").arg(chans.size()));
+    } else {
+        hint_->setText(QStringLiteral("当前：默认前 16 通道（0–15）"));
     }
     rows_->set_channels(chans);
 }
 
 void RowViewPanel::refresh() {
+    int n = state_->num_channels();
+    int cols, rows;
+    grid_dims(n, cols, rows);
+    title_->setText(QStringLiteral("%1 通道总览（%2×%3）").arg(n).arg(cols).arg(rows));
+    summary_->setText(QStringLiteral("共 %1 通道").arg(n));
     heatmap_->refresh();
     rows_->refresh();
 }

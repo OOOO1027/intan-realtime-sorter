@@ -206,6 +206,16 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
 
 void SingleChannelPanel::on_channel_changed(int index) { channel_ = index; last_unit_sig_ = -1; refresh(); }
 
+void SingleChannelPanel::set_channel(int ch) {
+    if (ch < 0 || ch >= state_->num_channels()) return;
+    channel_ = ch;
+    channel_combo_->blockSignals(true);
+    channel_combo_->setCurrentIndex(ch);
+    channel_combo_->blockSignals(false);
+    last_unit_sig_ = -1;
+    refresh();
+}
+
 void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves) {
     std::map<int, std::vector<const LabeledWave*>> by_unit;
     for (const auto& w : waves) by_unit[w.unit_id].push_back(&w);

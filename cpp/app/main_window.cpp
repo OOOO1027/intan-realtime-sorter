@@ -143,6 +143,10 @@ void MainWindow::setup_ui() {
     tabs_->addTab(multi_, QStringLiteral("多通道视图"));
     tabs_->addTab(row_view_, QStringLiteral("逐通道视图"));
     tabs_->addTab(single_, QStringLiteral("单通道视图"));
+    connect(row_view_, &RowViewPanel::channelSelected, this, [this](int ch) {
+        single_->set_channel(ch);
+        tabs_->setCurrentWidget(single_);
+    });
     root->addWidget(tabs_, 1);
 
     // 状态栏

@@ -59,6 +59,7 @@ public:
     explicit SingleChannelPanel(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
     void set_threshold(float uv) { threshold_ = uv; }
+    void set_channel(int ch);
 
 private slots:
     void on_channel_changed(int index);
