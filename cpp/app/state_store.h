@@ -16,6 +16,7 @@ struct LabeledWave {
     std::vector<float> waveform;
     int32_t unit_id = 0;
     std::vector<float> coords;
+    int64_t timestamp = 0;
 };
 
 struct GlobalStats {

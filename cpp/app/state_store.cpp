@@ -14,6 +14,7 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         lw.waveform = s.waveform_uv;
         lw.unit_id = s.unit_id;
         lw.coords = s.feature_coords;
+        lw.timestamp = s.timestamp;
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
     }

@@ -244,10 +244,23 @@ void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves)
         pp.end();
         wave_label->setPixmap(QPixmap::fromImage(img));
         bl->addWidget(wave_label);
-        auto* stats = new QLabel(QString("数量 %1 · 占比 %2%")
+        // 统计：数量/占比/放电率/标准差
+        double sum = 0.0, sq = 0.0; int cnt = 0;
+        int64_t tmin = INT64_MAX, tmax = INT64_MIN;
+        for (const auto* w : ws) {
+            tmin = std::min(tmin, w->timestamp); tmax = std::max(tmax, w->timestamp);
+            for (float v : w->waveform) { sum += v; sq += v * v; cnt++; }
+        }
+        float mean = cnt > 0 ? static_cast<float>(sum / cnt) : 0.0f;
+        float stdv = cnt > 0 ? static_cast<float>(std::sqrt(std::max(0.0, sq / cnt - mean * mean))) : 0.0f;
+        float rate = (tmax > tmin) ? ws.size() * 30000.0f / float(tmax - tmin) : 0.0f;
+        auto* stats = new QLabel(QString("数量 %1 · 占比 %2% · 放电率 %3 Hz · 标准差 %4 µV")
                                      .arg(ws.size())
-                                     .arg(waves.empty() ? 0 : 100.0 * ws.size() / waves.size(), 0, 'f', 0), box);
+                                     .arg(waves.empty() ? 0 : 100.0 * ws.size() / waves.size(), 0, 'f', 0)
+                                     .arg(rate, 0, 'f', 1)
+                                     .arg(stdv, 0, 'f', 1), box);
         stats->setStyleSheet(QString("color:%1; font-size:10px;").arg(theme::PLOT_FG));
+        stats->setWordWrap(true);
         bl->addWidget(stats);
         unit_layout_->addWidget(box);
     }
