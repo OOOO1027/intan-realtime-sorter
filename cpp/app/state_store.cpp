@@ -1,12 +1,21 @@
 #include "state_store.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace app {
 
+namespace {
+int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
 void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips) {
     std::lock_guard<std::mutex> lk(mtx_);
+    int64_t arrival = now_ms();
     for (const auto& s : snips) {
         total_spikes_++;
         channel_spikes_[s.channel_index]++;
@@ -23,11 +32,10 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         if (static_cast<int>(dd.size()) > kMaxDetail) dd.pop_front();
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
-        // 滑动窗发放率：记录时间戳，修剪窗外旧值。
-        max_ts_ = std::max(max_ts_, s.timestamp);
+        // 滑动窗发放率：用墙钟到达时间（停发后窗会随 now 前移，自动褪色）。
         auto& ts = spike_ts_[s.channel_index];
-        ts.push_back(s.timestamp);
-        int64_t cutoff = max_ts_ - 60000;  // 2 秒 @30kHz
+        ts.push_back(arrival);
+        int64_t cutoff = arrival - 2000;  // 2 秒窗
         while (!ts.empty() && ts.front() <= cutoff) ts.pop_front();
     }
 }
@@ -36,7 +44,7 @@ float StateStore::channel_rate(int ch, float sample_rate) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = spike_ts_.find(ch);
     if (it == spike_ts_.end()) return 0.0f;
-    int64_t cutoff = max_ts_ - static_cast<int64_t>(2.0 * sample_rate);
+    int64_t cutoff = now_ms() - 2000;  // 墙钟 now，断开/停发后持续前移
     int cnt = 0;
     for (int64_t t : it->second) if (t > cutoff) ++cnt;
     return cnt / 2.0f;
