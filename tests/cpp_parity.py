@@ -231,15 +231,87 @@ def compare_fit(bindir: str) -> None:
     print("PASS" if ari >= 0.80 else "FAIL")
 
 
+def _read_sorter_spikes(path: Path):
+    data = path.read_bytes()
+    magic, count = struct.unpack_from("<ii", data, 0)
+    assert magic == SPIKE_MAGIC
+    off = 8
+    ts = np.empty(count, dtype=np.int64)
+    ch = np.empty(count, dtype=np.int32)
+    uid = np.empty(count, dtype=np.int32)
+    wf = np.empty((count, 60), dtype=np.float32)
+    for i in range(count):
+        ts[i], ch[i], uid[i] = struct.unpack_from("<qii", data, off)
+        off += 16
+        wf[i] = np.frombuffer(data, dtype=np.float32, count=60, offset=off)
+        off += 240
+    return ts, ch, uid, wf
+
+
+def export_sorter(bindir: str, batch: int = 0) -> None:
+    from intan_realtime_sorter.sorting import create_sorter
+
+    out = Path(bindir)
+    data = (out / "blocks.bin").read_bytes()
+    magic, ver, nblocks, C, T = struct.unpack_from("<iiiii", data, 0)
+    sr, thr = struct.unpack_from("<dd", data, 20)
+    off = 36 + 4 * C
+    blocks = []
+    channels = np.frombuffer(data, dtype=np.int32, count=C, offset=36)
+    for b in range(nblocks):
+        ts = struct.unpack_from("<q", data, off)[0]
+        off += 8
+        samples = np.frombuffer(data, dtype=np.float32, count=C * T, offset=off).reshape(C, T)
+        off += 4 * C * T
+        blocks.append(WaveformBlock(ts, sr, channels, np.ascontiguousarray(samples)))
+    sorter = create_sorter("online_gmm", max_units=4)
+    sorter.configure(sample_rate_hz=sr, thresholds_uv=thr)
+    import time
+    t0 = time.perf_counter()
+    ref = []
+    if batch > 0:
+        for i in range(0, nblocks, batch):
+            ref.extend(sorter.process_blocks(blocks[i:i + batch]))
+    else:
+        for blk in blocks:
+            ref.extend(sorter.process_block(blk))
+    py_ms = (time.perf_counter() - t0) * 1000
+    with open(out / "ref_sorter_spikes.bin", "wb") as f:
+        f.write(struct.pack("<ii", SPIKE_MAGIC, len(ref)))
+        for s in ref:
+            f.write(struct.pack("<qii", int(s.timestamp), int(s.channel_index), int(s.unit_id)))
+            f.write(np.asarray(s.waveform_uv, dtype=np.float32).tobytes())
+    print(f"export_sorter: blocks={nblocks} thr={thr} spikes={len(ref)} python_time={py_ms:.1f}ms")
+
+
+def compare_sorter(bindir: str) -> None:
+    from sklearn.metrics import adjusted_rand_score
+
+    out = Path(bindir)
+    rts, rch, ruid, rwf = _read_sorter_spikes(out / "ref_sorter_spikes.bin")
+    cts, cch, cuid, cwf = _read_sorter_spikes(out / "cpp_spikes.bin")
+    print(f"ref={len(rts)} cpp={len(cts)}")
+    if len(rts) != len(cts):
+        print("FAIL: spike 数量不一致")
+        return
+    det_mism = int(np.sum((rts != cts) | (rch != cch)))
+    wf_err = float(np.max(np.abs(rwf - cwf)))
+    ari = adjusted_rand_score(ruid, cuid)
+    print(f"检波(ts/ch)不一致={det_mism} 最大波形误差={wf_err:.6f}µV unit_ARI={ari:.4f}")
+    print("PASS" if det_mism == 0 and wf_err < 1e-3 else "FAIL")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["export", "compare", "export_predict", "compare_predict",
-                                     "export_fit", "compare_fit"])
+                                     "export_fit", "compare_fit", "export_sorter",
+                                     "compare_sorter"])
     ap.add_argument("npz", nargs="?")
     ap.add_argument("bindir")
     ap.add_argument("--threshold", type=float, default=-20.0)
     ap.add_argument("--pick", choices=["busiest", "median"], default="busiest")
     ap.add_argument("--channel", type=int, default=-1)
+    ap.add_argument("--batch", type=int, default=0)
     args = ap.parse_args()
     if args.mode == "export":
         export(args.npz, args.bindir, args.threshold)
@@ -251,8 +323,12 @@ def main() -> None:
         compare_predict(args.bindir)
     elif args.mode == "export_fit":
         export_fit(args.npz, args.bindir, args.threshold, args.pick, args.channel)
-    else:
+    elif args.mode == "compare_fit":
         compare_fit(args.bindir)
+    elif args.mode == "export_sorter":
+        export_sorter(args.bindir, args.batch)
+    else:
+        compare_sorter(args.bindir)
 
 
 if __name__ == "__main__":

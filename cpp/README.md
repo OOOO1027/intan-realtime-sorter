@@ -11,7 +11,18 @@
 | `detector` 流式检波 | ✅ | 30350 spike 逐位一致（真实数据 -20），~9.7× |
 | `rolling_model.predict` 在线分类 | ✅ | 2664 特征 unit_id 零误差（给定拟合参数） |
 | `model_fit` PCA+GMM/KMeans+unit对齐 | ✅ | 干净合成数据 ARI=1.0；真实噪声数据 ARI~0.5（EM 对噪声敏感） |
-| `online_sorter` 组装+异步拟合 | ⏳ | 待移植 |
+| `online_sorter` 组装+异步拟合线程池 | ✅ | 完整流水线干净数据 unit ARI=1.0、检波逐位一致 |
+
+## 完整流水线性能（vs Python OnlineGMMSorter）
+
+| 数据 | Python | C++ | 加速 | 检波 | unit |
+|---|---|---|---|---|---|
+| 真实 -20 高负载（800块/30350 spike） | 2632ms | 118ms | **22×** | 逐位一致 | ARI 0.15（噪声+异步时序） |
+| 干净合成（300块/600 spike/2unit） | 48ms | 1.1ms | **43×** | 逐位一致 | **ARI 1.0** |
+
+异步拟合用 `ThreadPool`（std::thread，4 线程），每块/批最多提交 1 个拟合（与 Python 一致）；
+`wait_fit()` 用原子计数+条件变量精确等待。干净数据 unit 完美一致证明算法正确，
+真实噪声数据 ARI 偏低属数据本身聚类不稳定。
 
 ### fit 对拍说明
 

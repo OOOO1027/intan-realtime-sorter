@@ -7,11 +7,23 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_library(sorter_core STATIC src/detector.cpp)
-target_include_directories(sorter_core PUBLIC include)
+add_library(sorter_core STATIC
+  src/detector.cpp
+  src/rolling_model.cpp
+  src/model_fit.cpp
+  src/online_sorter.cpp)
+target_include_directories(sorter_core PUBLIC include third_party/eigen)
+find_package(Threads REQUIRED)
+target_link_libraries(sorter_core PUBLIC Threads::Threads)
 
 add_executable(parity_detect tests/parity_detect.cpp)
 target_link_libraries(parity_detect PRIVATE sorter_core)
 
-# 后续引入 Eigen（header-only）用于 PCA/GMM 线性代数：
-# find_package(Eigen3 CONFIG) 或 FetchContent，target_link_libraries(sorter_core PUBLIC Eigen3::Eigen)
+add_executable(parity_predict tests/parity_predict.cpp)
+target_link_libraries(parity_predict PRIVATE sorter_core)
+
+add_executable(parity_fit tests/parity_fit.cpp)
+target_link_libraries(parity_fit PRIVATE sorter_core)
+
+add_executable(parity_sorter tests/parity_sorter.cpp)
+target_link_libraries(parity_sorter PRIVATE sorter_core)
