@@ -24,24 +24,26 @@ void TracePlot::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), QColor(theme::BG_PLOT));
     const int left = 46, right = width() - 6, top = 4, bottom = height() - 4;
-    p.setPen(QColor(60, 60, 60));
-    p.drawRect(left, top, right - left, bottom - top);
     // Y 轴跟数据走，向上取整到百（最小 100）：30→100，160→200，250→300。
     float max_abs = 0.0f;
     for (float v : trace_) max_abs = std::max(max_abs, std::fabs(v));
     float scale = std::max(100.0f, std::ceil(max_abs / 100.0f) * 100.0f);
     float mid = (top + bottom) / 2.0f, amp = (bottom - top) / 2.0f;
     auto yof = [&](float v) { return mid - amp * (v / scale); };
-    // 刻度按 100 间隔
-    p.setFont(QFont("Microsoft YaHei", 7));
+    // 刻度按 100 间隔（轴字 PLOT_FG 8pt，淡网格 alpha0.16；原版 trace 隐藏底轴）
+    p.setFont(QFont("Microsoft YaHei", 8));
+    QPen grid(QColor(255, 255, 255, 41));
     for (float tick = -scale; tick <= scale + 0.5f; tick += 100.0f) {
         float yy = yof(tick);
-        p.setPen(QColor(50, 50, 50));
+        p.setPen(grid);
         p.drawLine(QPointF(left, yy), QPointF(right, yy));
-        p.setPen(QColor(theme::PLOT_MUTED));
+        p.setPen(QColor(theme::PLOT_FG));
         p.drawText(2, static_cast<int>(yy + 4), QString::number(static_cast<int>(tick)));
     }
-    // 阈值线
+    // 左坐标轴线（PLOT_FG）
+    p.setPen(QColor(theme::PLOT_FG));
+    p.drawLine(QPointF(left, top), QPointF(left, bottom));
+    // 阈值线（原版 trace 用 #F59E0B 橙虚线）
     p.setPen(QPen(QColor("#F59E0B"), 1, Qt::DashLine));
     float ty = yof(threshold_);
     p.drawLine(QPointF(left, ty), QPointF(right, ty));
@@ -188,8 +190,10 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
     };
     for (const auto& kv : specs) {
         auto* name = new QLabel(kv.second, stats_panel);
+        name->setWordWrap(true);
         name->setStyleSheet(QString("color:%1; font-size:13px;").arg(theme::PLOT_MUTED));
         auto* value = new QLabel(QStringLiteral("—"), stats_panel);
+        value->setWordWrap(true);
         value->setStyleSheet(QString("color:%1; font-size:20px; font-weight:600;").arg(theme::PLOT_FG));
         sl->addWidget(name); sl->addWidget(value); sl->addSpacing(8);
         stat_values_[kv.first] = value;
@@ -199,7 +203,7 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
     // 右侧
     auto* right = new QWidget(splitter);
     auto* rl = new QVBoxLayout(right);
-    rl->setContentsMargins(0, 0, 0, 0); rl->setSpacing(5);
+    rl->setContentsMargins(6, 6, 6, 6); rl->setSpacing(5);
     auto* header = new QHBoxLayout();
     auto* ch_label = new QLabel(QStringLiteral("通道"), right);
     ch_label->setStyleSheet(QString("color:%1; font-size:12px;").arg(theme::PLOT_MUTED));

@@ -137,7 +137,9 @@ MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget*
         auto* name = new QLabel(kv.second, stats_panel);
         name->setWordWrap(true);
         name->setStyleSheet(QString("color:%1; font-size:13px;").arg(theme::PLOT_MUTED));
-        auto* value = new QLabel(QStringLiteral("—"), stats_panel);
+        bool is_measure = (kv.first == "global_noise" || kv.first == "global_amplitude");
+        auto* value = new QLabel(is_measure ? QStringLiteral("—") : QStringLiteral("0"), stats_panel);
+        value->setWordWrap(true);
         value->setStyleSheet(QString("color:%1; font-size:20px; font-weight:600;").arg(theme::PLOT_FG));
         stats_layout->addWidget(name);
         stats_layout->addWidget(value);
