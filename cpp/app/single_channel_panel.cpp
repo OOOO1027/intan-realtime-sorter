@@ -64,11 +64,9 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), QColor(theme::BG_PLOT));
     p.setPen(QColor(theme::PLOT_MUTED));
-    p.setFont(QFont("Microsoft YaHei", 9));
-    p.drawText(6, 14, QStringLiteral("叠加波形"));
-    const int left = 46, right = width() - 8, top = 22, bottom = height() - 20;
-    p.setPen(QColor(theme::PLOT_BORDER));
-    p.drawRect(left, top, right - left, bottom - top);
+    p.setFont(QFont("Microsoft YaHei", 10));
+    p.drawText(QRectF(0, 2, width(), 18), Qt::AlignHCenter | Qt::AlignVCenter, QStringLiteral("叠加波形"));
+    const int left = 46, right = width() - 8, top = 24, bottom = height() - 28;
     if (waves_.empty()) {
         p.setPen(QColor(theme::PLOT_MUTED));
         p.drawText(rect(), Qt::AlignCenter, QStringLiteral("暂无波形"));
@@ -109,10 +107,10 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
         p.drawLine(QPointF(xx, top), QPointF(xx, bottom));
         p.setPen(QColor(theme::PLOT_FG));
         QString lab = (t % 2 == 0) ? QString("%1").arg(ms, 0, 'f', 0) : QString("%1").arg(ms, 0, 'f', 1);
-        p.drawText(static_cast<int>(xx - 8), height() - 12, lab);
+        p.drawText(static_cast<int>(xx - 8), height() - 18, lab);
     }
     // ms 单位放刻度下方独立行（避免与刻度数字重合）
-    p.drawText(QRectF(left, height() - 10, right - left, 10), Qt::AlignHCenter | Qt::AlignTop, QStringLiteral("ms"));
+    p.drawText(QRectF(left, height() - 11, right - left, 11), Qt::AlignHCenter | Qt::AlignVCenter, QStringLiteral("ms"));
     // 阈值虚线（原版 zoom 用 #E2E8F0）
     p.setPen(QPen(QColor("#E2E8F0"), 1, Qt::DashLine));
     float ty = yof(threshold_);
@@ -127,6 +125,10 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
                        QPointF(x1, yof(w.waveform[i])));
         }
     }
+    // 无全框，仅左/下坐标轴线（PLOT_FG）
+    p.setPen(QColor(theme::PLOT_FG));
+    p.drawLine(QPointF(left, top), QPointF(left, bottom));
+    p.drawLine(QPointF(left, bottom), QPointF(right, bottom));
 }
 
 // ---- FeaturePlot ----
@@ -136,8 +138,8 @@ void FeaturePlot::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), QColor(theme::BG_PLOT));
     p.setPen(QColor(theme::PLOT_MUTED));
-    p.setFont(QFont("Microsoft YaHei", 9));
-    p.drawText(6, 14, QStringLiteral("3D 特征簇（2 维展示）"));
+    p.setFont(QFont("Microsoft YaHei", 10));
+    p.drawText(QRectF(0, 2, width(), 18), Qt::AlignHCenter | Qt::AlignVCenter, QStringLiteral("3D 特征簇（2 维展示）"));
     const int left = 10, right = width() - 10, top = 22, bottom = height() - 10;
     p.setPen(QColor(theme::PLOT_BORDER));
     p.drawRect(left, top, right - left, bottom - top);
@@ -269,12 +271,14 @@ void SingleChannelPanel::set_channel(int ch) {
 }
 
 void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves) {
+    // unit 集合与「数量」用累计计数（总和=通道 spike 总数），波形缩略用近期 detail。
+    auto counts = state_->channel_unit_counts(channel_);
+    int64_t total = state_->channel_spike_count(channel_);
     std::map<int, std::vector<const LabeledWave*>> by_unit;
     for (const auto& w : waves) by_unit[w.unit_id].push_back(&w);
-    int total = static_cast<int>(waves.size());
-    // 移除已不存在的 unit 盒子（槽位回收）。
+    // 移除累计计数中已不存在的 unit 盒子。
     for (auto it = unit_boxes_.begin(); it != unit_boxes_.end();) {
-        if (by_unit.find(it->first) == by_unit.end()) {
+        if (counts.find(it->first) == counts.end()) {
             unit_layout_->removeWidget(it->second.box);
             it->second.box->deleteLater();
             it = unit_boxes_.erase(it);
@@ -282,8 +286,7 @@ void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves)
             ++it;
         }
     }
-    // 新建缺失盒子；已有盒子每帧更新内容（数量/波形随数据累加）。
-    for (const auto& kv : by_unit) {
+    for (const auto& kv : counts) {
         int uid = kv.first;
         if (unit_boxes_.find(uid) == unit_boxes_.end()) {
             UnitBox ub;
@@ -309,34 +312,36 @@ void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves)
             unit_layout_->addWidget(ub.box);
             unit_boxes_[uid] = ub;
         }
-        update_unit_box(uid, kv.second, total);
+        update_unit_box(uid, by_unit[uid], kv.second, total);
     }
     unit_container_->adjustSize();
 }
 
-void SingleChannelPanel::update_unit_box(int uid, const std::vector<const LabeledWave*>& ws, int total) {
+void SingleChannelPanel::update_unit_box(int uid, const std::vector<const LabeledWave*>& ws, int64_t count, int64_t total) {
     auto it = unit_boxes_.find(uid);
-    if (it == unit_boxes_.end() || ws.empty()) return;
+    if (it == unit_boxes_.end()) return;
     UnitBox& ub = it->second;
-    // 波形缩略（左）
+    // 波形缩略（左，近期 detail）
     const int img_w = 170, img_h = 120;
     QImage img(img_w, img_h, QImage::Format_RGB32);
     img.fill(QColor(theme::BG_PLOT));
-    QPainter pp(&img);
-    float scale = 1.0f;
-    for (const auto* w : ws) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
-    float mid = img_h / 2.0f, amp = img_h / 2.0f - 4;
-    int W = ws.front()->waveform.size();
-    for (const auto* w : ws) {
-        QColor c = theme::unit_color(uid); c.setAlpha(120); pp.setPen(c);
-        int n = static_cast<int>(w->waveform.size());
-        for (int i = 1; i < n; ++i)
-            pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
-                        QPointF(img_w * i / (W - 1), mid - amp * w->waveform[i] / scale));
+    if (!ws.empty()) {
+        QPainter pp(&img);
+        float scale = 1.0f;
+        for (const auto* w : ws) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
+        float mid = img_h / 2.0f, amp = img_h / 2.0f - 4;
+        int W = ws.front()->waveform.size();
+        for (const auto* w : ws) {
+            QColor c = theme::unit_color(uid); c.setAlpha(120); pp.setPen(c);
+            int n = static_cast<int>(w->waveform.size());
+            for (int i = 1; i < n; ++i)
+                pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
+                            QPointF(img_w * i / (W - 1), mid - amp * w->waveform[i] / scale));
+        }
+        pp.end();
     }
-    pp.end();
     ub.wave->setPixmap(QPixmap::fromImage(img));
-    // 统计（右侧竖排）
+    // 统计（右侧竖排）：数量/占比用累计计数；标准差用近期波形；放电率近期估计。
     double sum = 0.0, sq = 0.0; int cnt = 0;
     int64_t tmin = INT64_MAX, tmax = INT64_MIN;
     for (const auto* w : ws) {
@@ -347,8 +352,8 @@ void SingleChannelPanel::update_unit_box(int uid, const std::vector<const Labele
     float stdv = cnt > 0 ? static_cast<float>(std::sqrt(std::max(0.0, sq / cnt - mean * mean))) : 0.0f;
     float rate = (tmax > tmin) ? ws.size() * 30000.0f / float(tmax - tmin) : 0.0f;
     ub.stats->setText(QString("数量 %1\n占比 %2%\n放电率 %3 Hz\n标准差 %4 µV")
-                          .arg(ws.size())
-                          .arg(total > 0 ? 100.0 * ws.size() / total : 0.0, 0, 'f', 1)
+                          .arg(count)
+                          .arg(total > 0 ? 100.0 * count / total : 0.0, 0, 'f', 1)
                           .arg(rate, 0, 'f', 1)
                           .arg(stdv, 0, 'f', 1));
 }

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -36,6 +37,7 @@ public:
     void clear() {
         std::lock_guard<std::mutex> lk(mtx_);
         waves_.clear(); detail_.clear(); trace_.clear(); spike_ts_.clear(); channel_spikes_.clear();
+        unit_counts_.clear();
         total_spikes_ = 0; max_ts_ = 0;
     }
 
@@ -52,6 +54,8 @@ public:
     // 滑动窗（2 秒）实时发放率 Hz，与原版 RollingRateTracker 一致。
     float channel_rate(int ch, float sample_rate = 30000.0f) const;
     int64_t channel_spike_count(int ch) const;
+    // 各 unit 累计计数（自清除以来），unit 小窗「数量」用此累加，总和=通道 spike 总数。
+    std::map<int, int64_t> channel_unit_counts(int ch) const;
 
 private:
     mutable std::mutex mtx_;
@@ -62,6 +66,7 @@ private:
     std::unordered_map<int, std::deque<float>> trace_;
     std::unordered_map<int, std::deque<int64_t>> spike_ts_;
     std::unordered_map<int, int64_t> channel_spikes_;
+    std::unordered_map<int, std::map<int, int64_t>> unit_counts_;
     int64_t max_ts_ = 0;
     static constexpr int kMaxWaves = 60;
     static constexpr int kMaxDetail = 600;

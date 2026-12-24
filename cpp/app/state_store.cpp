@@ -10,6 +10,7 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
     for (const auto& s : snips) {
         total_spikes_++;
         channel_spikes_[s.channel_index]++;
+        unit_counts_[s.channel_index][s.unit_id]++;
         auto& dq = waves_[s.channel_index];
         LabeledWave lw;
         lw.waveform = s.waveform_uv;
@@ -45,6 +46,12 @@ int64_t StateStore::channel_spike_count(int ch) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = channel_spikes_.find(ch);
     return it == channel_spikes_.end() ? 0 : it->second;
+}
+
+std::map<int, int64_t> StateStore::channel_unit_counts(int ch) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = unit_counts_.find(ch);
+    return it == unit_counts_.end() ? std::map<int, int64_t>{} : it->second;
 }
 
 int64_t StateStore::total_spikes() const {
