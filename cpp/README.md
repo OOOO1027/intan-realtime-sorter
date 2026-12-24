@@ -1,0 +1,41 @@
+# C++ 在线 Spike 分选核心
+
+集成进 Intan RHX(C++/Qt) 的分选核心库。以 Python 实现
+（`src/intan_realtime_sorter/sorting/`）为算法规范，逐模块移植并用真实录制数据对拍。
+
+## 模块进度
+
+| 模块 | 状态 | 对拍 |
+|---|---|---|
+| `types.h` 数据契约 | ✅ | 与 `core/types.py` 对齐 |
+| `detector` 流式检波 | ✅ | 30350 spike 逐位一致（真实数据 -20） |
+| `rolling_model` PCA+GMM | ⏳ | 待移植 |
+| `online_sorter` 组装+异步拟合 | ⏳ | 待移植 |
+
+## 构建（clang++，已验证）
+
+```bat
+clang++ -std=c++17 -O2 -I cpp/include cpp/src/detector.cpp cpp/tests/parity_detect.cpp -o parity_detect.exe
+```
+
+亦可用 CMake（见 CMakeLists.txt）。后续线性代数计划引入 Eigen（header-only，SIMD）。
+
+## 对拍验证
+
+```bat
+:: 1. Python 导出波形块二进制 + 参考检波结果
+python -m tests.cpp_parity export <录制.npz> <bindir> --threshold -20
+:: 2. C++ 检波
+parity_detect.exe <bindir>/blocks.bin <bindir>/cpp_spikes.bin
+:: 3. 比对（时间戳/通道/波形）
+python -m tests.cpp_parity compare <bindir>
+```
+
+录制工具见 PR #25 的 `tests/waveform_io.py`（`RecordingSource`）。真实数据仅本地测试，不入库。
+
+## 设计要点
+
+- 检波器跨块尾部重叠（`tail_len = pre+post+peak_search_window+1`）消除边界漏检/重复；
+  负向过阈 + 波谷对齐（pre=20/post=40），不应期 30 采样。
+- 与 Python 逐位一致的关键：`np.nonzero` 行优先扫描顺序、`argmin` 取首个最小值、
+  不应期按通道独立、float32 波形。
