@@ -15,6 +15,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <set>
 
 namespace app {
@@ -105,7 +106,8 @@ void HeatmapCanvas::paintEvent(QPaintEvent*) {
     for (int ch = 0; ch < n; ++ch) {
         int col = ch % cols_, row = ch / cols_;
         QRectF rect(col * w + 1.5f, row * h + 1.5f, std::max(1.0f, w - 3.0f), std::max(1.0f, h - 3.0f));
-        float ratio = std::min(1.0f, std::max(0.0f, rates_[ch] / max_rate));
+        float rate = ch < static_cast<int>(rates_.size()) ? rates_[ch] : 0.0f;
+        float ratio = std::min(1.0f, std::max(0.0f, rate / max_rate));
         QColor fill = heat_color(ratio);
         float brightness = 0.299f * fill.red() + 0.587f * fill.green() + 0.114f * fill.blue();
         p.fillRect(rect, fill);
@@ -121,10 +123,11 @@ void HeatmapCanvas::paintEvent(QPaintEvent*) {
             p.drawText(static_cast<int>(rect.center().x() - tw / 2),
                        static_cast<int>(rect.center().y() + p.fontMetrics().ascent() / 2 - 1), num);
         }
-        if (units_[ch] > 0 && draw_badges) {
+        int uc = ch < static_cast<int>(units_.size()) ? units_[ch] : 0;
+        if (uc > 0 && draw_badges) {
             p.setFont(badge_font);
             p.setPen(text);
-            QString badge = QString("U%1").arg(units_[ch]);
+            QString badge = QString("U%1").arg(uc);
             int bw = p.fontMetrics().horizontalAdvance(badge);
             p.drawText(static_cast<int>(rect.right() - bw - 3), static_cast<int>(rect.bottom() - 3), badge);
         }
