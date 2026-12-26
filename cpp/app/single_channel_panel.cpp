@@ -366,7 +366,7 @@ void SingleChannelPanel::refresh() {
             channel_combo_->addItem(QString("Ch-%1").arg(i, 3, 10, QChar('0')));
         channel_combo_->blockSignals(false);
     }
-    auto waves = state_->channel_waveforms(channel_, 80);
+    auto waves = state_->channel_detail(channel_, state_->detail_window());
     auto trace = state_->channel_trace(channel_, 1500);
     trace_->set_trace(trace, threshold_);
     overlay_->set_threshold(threshold_);
