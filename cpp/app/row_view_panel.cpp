@@ -153,8 +153,7 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         int ch = list[idx];
         int y = static_cast<int>(idx) * kRowHeight;
         if (y + kRowHeight > height()) break;
-        auto waves = state_->channel_waveforms(ch, 30);
-        auto dwaves = state_->channel_detail(ch, state_->detail_window());  // 特征散点用长历史，点更密
+        auto waves = state_->channel_detail(ch, state_->detail_window());  // 叠加/unit/特征统一跟随波形窗
         float rate = state_->channel_rate(ch);
         std::set<int> uset;
         for (const auto& w : waves) if (w.unit_id > 0) uset.insert(w.unit_id);
@@ -228,13 +227,13 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         QRectF ft(6 + overlay_w + 6, body_top, feature_w, body_h);
         p.setPen(frame); p.drawRect(ft);
         float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f; int cnt = 0;
-        for (const auto& w : dwaves) if (w.coords.size() >= 2) {
+        for (const auto& w : waves) if (w.coords.size() >= 2) {
             mnx = std::min(mnx, w.coords[0]); mxx = std::max(mxx, w.coords[0]);
             mny = std::min(mny, w.coords[1]); mxy = std::max(mxy, w.coords[1]); cnt++;
         }
         if (cnt > 0) {
             float rx = std::max(1e-6f, mxx - mnx), ry = std::max(1e-6f, mxy - mny);
-            for (const auto& w : dwaves) if (w.coords.size() >= 2) {
+            for (const auto& w : waves) if (w.coords.size() >= 2) {
                 float x = ft.left() + ft.width() * (w.coords[0] - mnx) / rx;
                 float yy = ft.bottom() - ft.height() * (w.coords[1] - mny) / ry;
                 QColor c = theme::unit_color(w.unit_id); c.setAlpha(180);
