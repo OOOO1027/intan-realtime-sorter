@@ -5,6 +5,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
+#include <QPolygonF>
 #include <QScrollArea>
 #include <QSplitter>
 #include <QVBoxLayout>
@@ -118,12 +119,10 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
     for (const auto& w : waves_) {
         QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
         int n = static_cast<int>(w.waveform.size());
-        for (int i = 1; i < n; ++i) {
-            float x0 = left + (right - left) * (i - 1) / float(W - 1);
-            float x1 = left + (right - left) * i / float(W - 1);
-            p.drawLine(QPointF(x0, yof(w.waveform[i - 1])),
-                       QPointF(x1, yof(w.waveform[i])));
-        }
+        QPolygonF poly; poly.reserve(n);
+        for (int i = 0; i < n; ++i)
+            poly << QPointF(left + (right - left) * i / float(W - 1), yof(w.waveform[i]));
+        p.drawPolyline(poly);
     }
     // 无全框，仅左/下坐标轴线（PLOT_FG）
     p.setPen(QColor(theme::PLOT_FG));

@@ -5,6 +5,7 @@
 #include <QWidget>
 #include <QPixmap>
 #include <QImage>
+#include <QElapsedTimer>
 #include <map>
 #include <memory>
 #include <string>
@@ -52,6 +53,8 @@ private:
     std::map<std::string, QLabel*> stat_values_;
     std::map<std::string, QLabel*> stat_labels_;
     int page_ = 0;
+    QElapsedTimer stats_timer_;
+    QElapsedTimer render_timer_;
     static constexpr int kPageSize = 64;
     static constexpr int kCols = 8;
 };

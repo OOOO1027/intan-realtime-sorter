@@ -224,9 +224,10 @@ void MainWindow::on_artifact_toggled(bool on) {
 }
 
 void MainWindow::on_tick() {
-    multi_->refresh();
-    row_view_->refresh();
-    single_->refresh();
+    QWidget* cur = tabs_->currentWidget();
+    if (cur == multi_) multi_->refresh();
+    else if (cur == row_view_) row_view_->refresh();
+    else if (cur == single_) single_->refresh();
     tick_count_++;
     fps_frames_++;
     qint64 elapsed = fps_timer_.elapsed();

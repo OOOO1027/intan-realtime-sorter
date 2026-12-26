@@ -4,6 +4,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
+#include <QPolygonF>
 #include <QPushButton>
 #include <QSplitter>
 #include <QVBoxLayout>
@@ -18,8 +19,8 @@ constexpr int kCols = 8;
 constexpr int kRows = 8;
 constexpr int kGap = 0;
 constexpr int kMargin = 3;
-constexpr int kTileW = 220;
-constexpr int kTileH = 150;
+constexpr int kTileW = 160;
+constexpr int kTileH = 110;
 
 QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
     QImage img(kTileW, kTileH, QImage::Format_RGB32);
@@ -36,13 +37,12 @@ QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
     int W = static_cast<int>(waves.front().waveform.size());
     auto draw_wave = [&](const LabeledWave& w) {
         int n = static_cast<int>(w.waveform.size());
-        for (int i = 1; i < n; ++i) {
-            float x0 = 4.0f + usable_w * (i - 1) / float(W - 1);
-            float x1 = 4.0f + usable_w * i / float(W - 1);
-            float y0 = center_y - (w.waveform[i - 1] / scale) * half_h;
-            float y1 = center_y - (w.waveform[i] / scale) * half_h;
-            p.drawLine(QPointF(x0, y0), QPointF(x1, y1));
-        }
+        QPolygonF poly;
+        poly.reserve(n);
+        for (int i = 0; i < n; ++i)
+            poly << QPointF(4.0f + usable_w * i / float(W - 1),
+                            center_y - (w.waveform[i] / scale) * half_h);
+        p.drawPolyline(poly);
     };
     // 灰色底层：全部 spike
     p.setPen(QPen(QColor(210, 214, 220, 90), 1.0));
@@ -192,6 +192,8 @@ MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget*
     splitter->setStretchFactor(1, 4);
     splitter->setSizes({200, 920});
     root->addWidget(splitter, 1);
+    stats_timer_.start();
+    render_timer_.start();
 }
 
 int MultiChannelPanel::total_pages() const {
@@ -202,14 +204,21 @@ void MultiChannelPanel::prev_page() { if (page_ > 0) { page_--; render_page(); }
 void MultiChannelPanel::next_page() { if (page_ < total_pages() - 1) { page_++; render_page(); } }
 
 void MultiChannelPanel::refresh() {
-    auto s = state_->compute_stats();
-    stat_values_["total_channels"]->setText(QString::number(s.total_channels));
-    stat_values_["valid_channels"]->setText(QString::number(s.valid_channels));
-    stat_values_["abnormal_channels"]->setText(QString::number(s.abnormal_channels));
-    stat_values_["total_spikes"]->setText(QString::number(s.total_spikes));
-    stat_values_["global_noise"]->setText(QString("%1 µV").arg(s.global_noise, 0, 'f', 1));
-    stat_values_["global_amplitude"]->setText(QString("%1 µV").arg(s.global_amplitude, 0, 'f', 1));
-    render_page();
+    // 节流：统计 500ms 重算一次（128 通道 MAD 排序较重），网格 100ms 重绘一次。
+    if (stats_timer_.elapsed() >= 500) {
+        stats_timer_.restart();
+        auto s = state_->compute_stats();
+        stat_values_["total_channels"]->setText(QString::number(s.total_channels));
+        stat_values_["valid_channels"]->setText(QString::number(s.valid_channels));
+        stat_values_["abnormal_channels"]->setText(QString::number(s.abnormal_channels));
+        stat_values_["total_spikes"]->setText(QString::number(s.total_spikes));
+        stat_values_["global_noise"]->setText(QString("%1 µV").arg(s.global_noise, 0, 'f', 1));
+        stat_values_["global_amplitude"]->setText(QString("%1 µV").arg(s.global_amplitude, 0, 'f', 1));
+    }
+    if (render_timer_.elapsed() >= 100) {
+        render_timer_.restart();
+        render_page();
+    }
 }
 
 void MultiChannelPanel::render_page() {
@@ -221,7 +230,7 @@ void MultiChannelPanel::render_page() {
     std::vector<QPixmap> tiles;
     std::vector<int> channels;
     for (int ch = start; ch < end; ++ch) {
-        tiles.push_back(QPixmap::fromImage(render_tile(ch, state_->channel_waveforms(ch, 30))));
+        tiles.push_back(QPixmap::fromImage(render_tile(ch, state_->channel_waveforms(ch, 20))));
         channels.push_back(ch);
     }
     grid_->set_tiles(std::move(tiles), std::move(channels));

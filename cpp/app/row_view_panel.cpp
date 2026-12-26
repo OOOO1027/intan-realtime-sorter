@@ -8,6 +8,7 @@
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPolygonF>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSplitter>
@@ -202,13 +203,16 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         p.setPen(QPen(QColor("#94A3B8"), 1, Qt::DashLine));
         float ty = yof(threshold_);
         if (ty > pt && ty < pb) p.drawLine(QPointF(pl, ty), QPointF(pr, ty));
-        // 波形
-        for (const auto& w : waves) {
+        // 波形（叠加渲染限最近 50 条保帧率；特征散点仍用全窗）
+        size_t ov_start = waves.size() > 50 ? waves.size() - 50 : 0;
+        for (size_t wi = ov_start; wi < waves.size(); ++wi) {
+            const auto& w = waves[wi];
             QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
             int W = static_cast<int>(w.waveform.size());
-            for (int i = 1; i < W; ++i)
-                p.drawLine(QPointF(pl + (pr - pl) * (i - 1) / (W - 1), yof(w.waveform[i - 1])),
-                           QPointF(pl + (pr - pl) * i / (W - 1), yof(w.waveform[i])));
+            QPolygonF poly; poly.reserve(W);
+            for (int i = 0; i < W; ++i)
+                poly << QPointF(pl + (pr - pl) * i / (W - 1), yof(w.waveform[i]));
+            p.drawPolyline(poly);
         }
         p.setBrush(Qt::NoBrush);
         // 原版 overlay 无全框，仅 pyqtgraph 左/下坐标轴线（PLOT_FG）
@@ -269,9 +273,10 @@ void ChannelRows::paintEvent(QPaintEvent*) {
             QColor c = theme::unit_color(uid); c.setAlpha(160); p.setPen(c);
             for (const auto& w : waves) if (w.unit_id == uid) {
                 int W = static_cast<int>(w.waveform.size());
-                for (int i = 1; i < W; ++i)
-                    p.drawLine(QPointF(pane.left() + pane.width() * (i - 1) / (W - 1), uyof(w.waveform[i - 1])),
-                               QPointF(pane.left() + pane.width() * i / (W - 1), uyof(w.waveform[i])));
+                QPolygonF poly; poly.reserve(W);
+                for (int i = 0; i < W; ++i)
+                    poly << QPointF(pane.left() + pane.width() * i / (W - 1), uyof(w.waveform[i]));
+                p.drawPolyline(poly);
             }
             ux += pane_w;
         }

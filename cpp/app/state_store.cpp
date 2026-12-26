@@ -123,7 +123,9 @@ GlobalStats StateStore::compute_stats() const {
         auto it = trace_.find(ch);
         if (it == trace_.end() || it->second.empty()) continue;
         s.valid_channels++;
-        std::vector<float> x(it->second.begin(), it->second.end());
+        std::vector<float> x;
+        const auto& tr = it->second;
+        for (size_t i = 0; i < tr.size(); i += 8) x.push_back(tr[i]);  // 抽稀降排序量
         noises.push_back(robust_sigma(x));
         std::vector<float> ax(x.size());
         for (size_t i = 0; i < x.size(); ++i) ax[i] = std::fabs(x[i]);
