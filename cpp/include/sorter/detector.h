@@ -4,6 +4,7 @@
 #define SORTER_DETECTOR_H
 
 #include <cstdint>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -29,8 +30,12 @@ public:
     std::vector<SpikeSnippet> process_block(
         const WaveformBlock& block, const std::vector<float>& thresholds_uv);
 
+    void set_artifact_threshold(float uv) { p_.max_abs_artifact_uv = uv; }
+    int64_t artifacts_suppressed() const { return artifacts_suppressed_.load(); }
+
 private:
     DetectorParams p_;
+    std::atomic<int64_t> artifacts_suppressed_{0};
     int search_window_;
     int tail_len_;
     std::vector<float> tail_;             // (C*tail_len,) 行优先

@@ -168,9 +168,8 @@ void MainWindow::setup_ui() {
     dropped_label_ = new QLabel(QStringLiteral("丢帧数: 0"), sb);
     artifact_label_ = new QLabel(QStringLiteral("伪迹抑制: 0"), sb);
     active_ch_label_ = new QLabel(QStringLiteral("激活通道: 128 / 1024"), sb);
-    calib_status_label_ = new QLabel(QStringLiteral("校准状态: 未校准"), sb);
     for (auto* w : {fps_label_, latency_label_, dropped_label_, artifact_label_,
-                    active_ch_label_, calib_status_label_})
+                    active_ch_label_})
         sb->addPermanentWidget(w);
 
     update_algorithm_controls();
@@ -234,6 +233,9 @@ void MainWindow::on_tick() {
     if (elapsed >= 1000) {
         double fps = fps_frames_ * 1000.0 / static_cast<double>(elapsed);
         fps_label_->setText(QStringLiteral("UI 刷新: %1 FPS").arg(fps, 0, 'f', 1));
+        latency_label_->setText(QStringLiteral("分选延迟: %1 ms").arg(worker_->latency_ms(), 0, 'f', 2));
+        dropped_label_->setText(QStringLiteral("丢帧数: %1").arg(worker_->dropped()));
+        artifact_label_->setText(QStringLiteral("伪迹抑制: %1").arg(worker_->artifacts_suppressed()));
         fps_frames_ = 0;
         fps_timer_.restart();
         active_ch_label_->setText(QStringLiteral("激活通道: %1 / 1024").arg(state_->num_channels()));

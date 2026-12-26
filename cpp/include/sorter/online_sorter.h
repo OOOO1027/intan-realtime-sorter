@@ -72,6 +72,9 @@ public:
 
     void wait_fit();  // 等待异步拟合完成（对拍/测试用）
 
+    void set_artifact_threshold(float uv) { detector_.set_artifact_threshold(uv); }
+    int64_t artifacts_suppressed() const { return detector_.artifacts_suppressed(); }
+
 private:
     ChannelModel& model_for(int ch);
     void request_one_fit();

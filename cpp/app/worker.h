@@ -32,8 +32,10 @@ public:
     float threshold() const { return threshold_; }
     void set_sorter(sorter::ClusterMethod method, int max_units);
     void set_auto_threshold(bool on) { auto_threshold_ = on; }
-    void set_artifact_rejection(bool on) { artifact_reject_ = on; }
-    int64_t dropped() const { return dropped_; }
+    void set_artifact_rejection(bool on);
+    int64_t dropped() const { return rhx_.dropped(); }
+    float latency_ms() const { return latency_ms_.load(); }
+    int64_t artifacts_suppressed() const;
 
 private:
     void loop();
@@ -44,7 +46,7 @@ private:
     MockSource mock_;
     RhxClient rhx_;
     std::unique_ptr<sorter::OnlineSorter> sorter_;
-    std::mutex sorter_mtx_;
+    mutable std::mutex sorter_mtx_;
     sorter::ClusterMethod method_ = sorter::ClusterMethod::Gmm;
     int max_units_ = 4;
     std::thread thread_;
@@ -54,7 +56,7 @@ private:
     std::atomic<float> threshold_{-50.0f};
     std::atomic<bool> auto_threshold_{false};
     std::atomic<bool> artifact_reject_{false};
-    std::atomic<int64_t> dropped_{0};
+    std::atomic<float> latency_ms_{0.0f};
 };
 
 }  // namespace app

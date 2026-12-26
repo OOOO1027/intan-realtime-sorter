@@ -24,6 +24,18 @@ void Worker::set_sorter(sorter::ClusterMethod method, int max_units) {
     cfg.method = method_;
     cfg.max_units = max_units_;
     sorter_ = std::make_unique<sorter::OnlineSorter>(cfg);
+    sorter_->set_artifact_threshold(artifact_reject_ ? 500.0f : -1.0f);
+}
+
+void Worker::set_artifact_rejection(bool on) {
+    artifact_reject_ = on;
+    std::lock_guard<std::mutex> lk(sorter_mtx_);
+    if (sorter_) sorter_->set_artifact_threshold(on ? 500.0f : -1.0f);
+}
+
+int64_t Worker::artifacts_suppressed() const {
+    std::lock_guard<std::mutex> lk(sorter_mtx_);
+    return sorter_ ? sorter_->artifacts_suppressed() : 0;
 }
 
 std::vector<float> Worker::build_thresholds(int num_channels) {
@@ -92,7 +104,11 @@ void Worker::loop() {
                 if (counter++ % 32 == 0 || thr.size() != static_cast<size_t>(blk.num_channels))
                     thr = build_thresholds(blk.num_channels);
                 std::lock_guard<std::mutex> lk(sorter_mtx_);
+                auto t_sort = std::chrono::steady_clock::now();
                 auto snips = sorter_->process_block(blk, thr);
+                float ms = std::chrono::duration<float, std::milli>(
+                    std::chrono::steady_clock::now() - t_sort).count();
+                latency_ms_ = 0.9f * latency_ms_.load() + 0.1f * ms;
                 state_->record_snippets(snips);
                 for (int ch = 0; ch < blk.num_channels; ++ch)
                     state_->record_trace(blk.channel_indices[ch],
@@ -112,7 +128,11 @@ void Worker::loop() {
         if (counter++ % 32 == 0 || thr.empty()) thr = build_thresholds(blk.num_channels);
         {
             std::lock_guard<std::mutex> lk(sorter_mtx_);
+            auto t_sort = std::chrono::steady_clock::now();
             auto snips = sorter_->process_block(blk, thr);
+            float ms = std::chrono::duration<float, std::milli>(
+                std::chrono::steady_clock::now() - t_sort).count();
+            latency_ms_ = 0.9f * latency_ms_.load() + 0.1f * ms;
             state_->record_snippets(snips);
         }
         for (int ch = 0; ch < blk.num_channels; ++ch)

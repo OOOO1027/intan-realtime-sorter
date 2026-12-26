@@ -48,6 +48,7 @@ public:
     std::vector<sorter::WaveformBlock> poll_waveform_blocks(int max_blocks);
     double sample_rate() const { return sample_rate_; }
     int num_channels() const { return num_channels_; }
+    int64_t dropped() const { return dropped_.load(); }
 
 private:
     uintptr_t cmd_sock_ = ~uintptr_t(0);
@@ -84,6 +85,7 @@ private:
     std::atomic<bool> running_{false};
     std::mutex buf_mtx_;
     std::deque<sorter::WaveformBlock> wave_buf_;
+    std::atomic<int64_t> dropped_{0};
     static constexpr int kMaxBlocks = 512;
 };
 

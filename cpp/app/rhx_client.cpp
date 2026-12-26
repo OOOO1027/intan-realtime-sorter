@@ -323,7 +323,7 @@ void RhxClient::recv_loop() {
             {
                 std::lock_guard<std::mutex> lk(buf_mtx_);
                 wave_buf_.push_back(std::move(blk));
-                if (static_cast<int>(wave_buf_.size()) > kMaxBlocks) wave_buf_.pop_front();
+                if (static_cast<int>(wave_buf_.size()) > kMaxBlocks) { wave_buf_.pop_front(); dropped_++; }
             }
             buffer.erase(0, block_bytes);
         }

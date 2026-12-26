@@ -69,7 +69,6 @@ private:
     QLabel* dropped_label_;
     QLabel* artifact_label_;
     QLabel* active_ch_label_;
-    QLabel* calib_status_label_;
 
     QTimer* timer_;
     int tick_count_ = 0;

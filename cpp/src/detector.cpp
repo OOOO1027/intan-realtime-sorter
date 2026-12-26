@@ -94,7 +94,7 @@ std::vector<SpikeSnippet> StreamingDetector::process_block(
                 if (p_.max_abs_artifact_uv >= 0.0f) {
                     float mx = 0.0f;
                     for (float v : snip.waveform_uv) mx = std::max(mx, std::fabs(v));
-                    if (mx > p_.max_abs_artifact_uv) continue;
+                    if (mx > p_.max_abs_artifact_uv) { artifacts_suppressed_++; continue; }
                 }
                 snippets.push_back(std::move(snip));
             }
