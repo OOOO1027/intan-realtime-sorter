@@ -6,6 +6,7 @@
 
 #include <QWidget>
 #include <QElapsedTimer>
+#include <map>
 #include <memory>
 #include <set>
 #include <vector>
@@ -17,6 +18,8 @@ class QLineEdit;
 class QPushButton;
 class QScrollArea;
 class QComboBox;
+class QHBoxLayout;
+class QVBoxLayout;
 
 namespace app {
 
@@ -40,6 +43,63 @@ private:
     int cols_ = 8, rows_ = 4;
 };
 
+// 行内叠加波形（绘制控件）
+class RowOverlay : public QWidget {
+    Q_OBJECT
+public:
+    explicit RowOverlay(QWidget* parent = nullptr);
+    void set_data(std::vector<LabeledWave> waves, float threshold);
+protected:
+    void paintEvent(QPaintEvent* event) override;
+private:
+    std::vector<LabeledWave> waves_;
+    float threshold_ = -50.0f;
+};
+
+// 行内特征散点（绘制控件）
+class RowFeature : public QWidget {
+    Q_OBJECT
+public:
+    explicit RowFeature(QWidget* parent = nullptr);
+    void set_data(std::vector<LabeledWave> waves);
+protected:
+    void paintEvent(QPaintEvent* event) override;
+private:
+    std::vector<LabeledWave> waves_;
+};
+
+// 单个 unit 小窗（绘制控件）
+class RowUnitPane : public QWidget {
+    Q_OBJECT
+public:
+    explicit RowUnitPane(QWidget* parent = nullptr);
+    void set_data(int uid, int64_t count, std::vector<LabeledWave> waves, float threshold);
+protected:
+    void paintEvent(QPaintEvent* event) override;
+private:
+    int uid_ = 0;
+    int64_t count_ = 0;
+    std::vector<LabeledWave> waves_;
+    float threshold_ = -50.0f;
+};
+
+// 一行通道：头 + 叠加 | 特征 | unit 横向滚动区
+class ChannelRow : public QWidget {
+    Q_OBJECT
+public:
+    explicit ChannelRow(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
+    void refresh(int ch, float threshold);
+private:
+    std::shared_ptr<StateStore> state_;
+    QLabel* header_;
+    RowOverlay* overlay_;
+    RowFeature* feature_;
+    QScrollArea* unit_scroll_;
+    QWidget* unit_container_;
+    QHBoxLayout* unit_layout_;
+    std::map<int, RowUnitPane*> panes_;
+};
+
 class ChannelRows : public QWidget {
     Q_OBJECT
 public:
@@ -48,10 +108,11 @@ public:
     void set_channels(std::vector<int> chans);
     void set_default_count(int n) { default_count_ = n; }
     void set_threshold(float t) { threshold_ = t; }
-protected:
-    void paintEvent(QPaintEvent* event) override;
 private:
+    void rebuild();
     std::shared_ptr<StateStore> state_;
+    QVBoxLayout* layout_;
+    std::vector<ChannelRow*> rows_;
     std::vector<int> chans_;
     int default_count_ = 32;
     float threshold_ = -50.0f;

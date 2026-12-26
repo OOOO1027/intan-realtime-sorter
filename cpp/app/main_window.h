@@ -32,17 +32,25 @@ public:
 
 private slots:
     void on_acquire_clicked();
+    void on_source_changed(int index);
     void on_clear_clicked();
     void on_threshold_changed(double v);
+    void on_threshold_mode_changed(int index);
+    void on_multiplier_changed(double v);
     void on_sorter_changed(int index);
     void on_max_clusters_changed(int v);
-    void on_auto_threshold_toggled(bool on);
     void on_artifact_toggled(bool on);
     void on_tick();
 
 private:
     void setup_ui();
     void update_algorithm_controls();
+    void start_worker();
+    void apply_settings();
+    void sync_controls();
+    void load_settings();
+    void save_settings();
+    void show_toast(const QString& text, bool success = true, int duration_ms = 1800);
 
     std::shared_ptr<StateStore> state_;
     std::unique_ptr<Worker> worker_;
@@ -51,8 +59,9 @@ private:
     QDoubleSpinBox* recv_buffer_spin_;
     QPushButton* acquire_btn_;
     QPushButton* clear_btn_;
+    QComboBox* threshold_mode_combo_;
+    QDoubleSpinBox* multiplier_spin_;
     QDoubleSpinBox* threshold_spin_;
-    QCheckBox* auto_threshold_check_;
     QCheckBox* artifact_reject_check_;
     QComboBox* sorter_combo_;
     QComboBox* mode_combo_;
@@ -70,8 +79,13 @@ private:
     QLabel* artifact_label_;
     QLabel* active_ch_label_;
 
+    QLabel* toast_;
+    QTimer* toast_timer_;
+
     QTimer* timer_;
     int tick_count_ = 0;
+    bool op_inflight_ = false;
+    int op_generation_ = 0;
     QElapsedTimer fps_timer_;
     int fps_frames_ = 0;
     sorter::ClusterMethod method_ = sorter::ClusterMethod::Gmm;

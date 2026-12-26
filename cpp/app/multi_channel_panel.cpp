@@ -9,8 +9,10 @@
 #include <QSplitter>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <thread>
 
 namespace app {
 
@@ -192,52 +194,80 @@ MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget*
     splitter->setStretchFactor(1, 4);
     splitter->setSizes({200, 920});
     root->addWidget(splitter, 1);
-    stats_timer_.start();
-    render_timer_.start();
+    blit_timer_.start();
+    bg_thread_ = std::thread([this] { bg_loop(); });
+}
+
+MultiChannelPanel::~MultiChannelPanel() {
+    bg_stop_ = true;
+    if (bg_thread_.joinable()) bg_thread_.join();
 }
 
 int MultiChannelPanel::total_pages() const {
     return std::max(1, (state_->num_channels() + kPageSize - 1) / kPageSize);
 }
 
-void MultiChannelPanel::prev_page() { if (page_ > 0) { page_--; render_page(); } }
-void MultiChannelPanel::next_page() { if (page_ < total_pages() - 1) { page_++; render_page(); } }
+void MultiChannelPanel::prev_page() { if (page_ > 0) page_--; }
+void MultiChannelPanel::next_page() { if (page_ < total_pages() - 1) page_++; }
 
-void MultiChannelPanel::refresh() {
-    // 与原版一致：多通道页 1.0s 刷新一次（统计 + 网格）。
-    if (stats_timer_.elapsed() >= 1000) {
-        stats_timer_.restart();
-        auto s = state_->compute_stats();
-        stat_values_["total_channels"]->setText(QString::number(s.total_channels));
-        stat_values_["valid_channels"]->setText(QString::number(s.valid_channels));
-        stat_values_["abnormal_channels"]->setText(QString::number(s.abnormal_channels));
-        stat_values_["total_spikes"]->setText(QString::number(s.total_spikes));
-        stat_values_["global_noise"]->setText(QString("%1 µV").arg(s.global_noise, 0, 'f', 1));
-        stat_values_["global_amplitude"]->setText(QString("%1 µV").arg(s.global_amplitude, 0, 'f', 1));
-    }
-    if (render_timer_.elapsed() >= 1000) {
-        render_timer_.restart();
-        render_page();
+// 后台渲染线程：算好统计 + 每格 QImage 存起来，UI 只取结果（仿原版 _bg_loop）。
+void MultiChannelPanel::bg_loop() {
+    while (!bg_stop_) {
+        BgResult r = compute_frame();
+        {
+            std::lock_guard<std::mutex> lk(bg_mtx_);
+            bg_result_ = std::move(r);
+            bg_has_new_ = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
 
-void MultiChannelPanel::render_page() {
+MultiChannelPanel::BgResult MultiChannelPanel::compute_frame() {
+    BgResult r;
+    r.stats = state_->compute_stats();
     const int pages = total_pages();
-    page_ = std::max(0, std::min(page_, pages - 1));
-    const int start = page_ * kPageSize;
+    int page = std::max(0, std::min(page_.load(), pages - 1));
     const int total = state_->num_channels();
+    const int start = page * kPageSize;
     const int end = std::min(start + kPageSize, total);
-    std::vector<QPixmap> tiles;
-    std::vector<int> channels;
     for (int ch = start; ch < end; ++ch) {
-        tiles.push_back(QPixmap::fromImage(render_tile(ch, state_->channel_waveforms(ch, 30))));
-        channels.push_back(ch);
+        r.tiles.push_back(render_tile(ch, state_->channel_all_unit_waveforms(ch)));
+        r.channels.push_back(ch);
     }
-    grid_->set_tiles(std::move(tiles), std::move(channels));
+    r.page = page; r.pages = pages; r.start = start; r.end = end; r.valid = true;
+    return r;
+}
+
+void MultiChannelPanel::blit_result(const BgResult& r) {
+    std::vector<QPixmap> tiles;
+    tiles.reserve(r.tiles.size());
+    for (const auto& img : r.tiles) tiles.push_back(QPixmap::fromImage(img));
+    grid_->set_tiles(std::move(tiles), r.channels);
+    stat_values_["total_channels"]->setText(QString::number(r.stats.total_channels));
+    stat_values_["valid_channels"]->setText(QString::number(r.stats.valid_channels));
+    stat_values_["abnormal_channels"]->setText(QString::number(r.stats.abnormal_channels));
+    stat_values_["total_spikes"]->setText(QString::number(r.stats.total_spikes));
+    stat_values_["global_noise"]->setText(QString("%1 µV").arg(r.stats.global_noise, 0, 'f', 1));
+    stat_values_["global_amplitude"]->setText(QString("%1 µV").arg(r.stats.global_amplitude, 0, 'f', 1));
     page_label_->setText(QStringLiteral("第 %1 / %2 页 · 通道 %3-%4")
-                             .arg(page_ + 1).arg(pages).arg(start).arg(std::max(start, end - 1)));
-    prev_btn_->setEnabled(page_ > 0);
-    next_btn_->setEnabled(page_ < pages - 1);
+                             .arg(r.page + 1).arg(r.pages).arg(r.start).arg(std::max(r.start, r.end - 1)));
+    prev_btn_->setEnabled(r.page > 0);
+    next_btn_->setEnabled(r.page < r.pages - 1);
+}
+
+void MultiChannelPanel::refresh() {
+    // UI 线程只取后台算好的结果 blit（QImage→QPixmap），不做重计算。
+    if (blit_timer_.elapsed() < 100) return;
+    blit_timer_.restart();
+    BgResult r;
+    {
+        std::lock_guard<std::mutex> lk(bg_mtx_);
+        if (!bg_has_new_) return;
+        r = bg_result_;
+        bg_has_new_ = false;
+    }
+    if (r.valid) blit_result(r);
 }
 
 }  // namespace app

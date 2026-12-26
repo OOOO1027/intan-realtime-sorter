@@ -23,6 +23,7 @@ struct RhxConfig {
     int block_size = 128;
     float adc_to_uv_scale = 0.195f;
     int adc_zero_offset = 32768;
+    int recv_buffer_bytes = 4 * 1024 * 1024;  // TCP 接收缓冲（原版 recv_buffer_mb）
 };
 
 struct RhxMetadata {
@@ -49,6 +50,7 @@ public:
     double sample_rate() const { return sample_rate_; }
     int num_channels() const { return num_channels_; }
     int64_t dropped() const { return dropped_.load(); }
+    void set_recv_buffer_bytes(int bytes) { cfg_.recv_buffer_bytes = bytes; }
 
 private:
     uintptr_t cmd_sock_ = ~uintptr_t(0);

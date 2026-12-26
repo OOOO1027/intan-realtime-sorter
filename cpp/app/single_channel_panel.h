@@ -68,8 +68,8 @@ private slots:
     void on_channel_changed(int index);
 
 private:
-    void rebuild_unit_row(const std::vector<LabeledWave>& waves);
-    void update_unit_box(int uid, const std::vector<const LabeledWave*>& ws, int64_t count, int64_t total);
+    void rebuild_unit_row();
+    void update_unit_box(int uid, const std::vector<LabeledWave>& ws, int64_t count, int64_t total);
 
     struct UnitBox { QFrame* box; QLabel* wave; QLabel* stats; };
     std::shared_ptr<StateStore> state_;

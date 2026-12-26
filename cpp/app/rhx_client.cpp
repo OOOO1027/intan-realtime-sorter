@@ -82,7 +82,7 @@ bool RhxClient::connect_socket(int port, uintptr_t& sock) {
     for (int attempt = 0; attempt < 6; ++attempt) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) return false;
-        int rcvbuf = 4 * 1024 * 1024;
+        int rcvbuf = cfg_.recv_buffer_bytes;
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
         DWORD tv = 1000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
@@ -171,9 +171,8 @@ void RhxClient::discover_channels() {
     for (int p = 0; p < kMaxSpiPorts; ++p) {
         std::string letter(1, static_cast<char>('a' + p));
         std::string reply = query_one(letter + ".numberamplifierchannels");
-        if (reply.empty()) break;
+        if (reply.empty()) break;  // 端口不存在（Unrecognized）才停；0 通道仍继续探下一端口
         int count = std::atoi(reply.c_str());
-        if (count <= 0) break;
         counts.push_back(count);
     }
     names_.clear();
@@ -341,8 +340,8 @@ std::vector<sorter::WaveformBlock> RhxClient::poll_waveform_blocks(int max_block
 
 void RhxClient::stop_acquisition() {
     stop_ = true;
+    close_socket(wave_sock_);  // 先关口让阻塞 recv 立即返回，避免等 1s 超时
     if (recv_thread_.joinable()) recv_thread_.join();
-    close_socket(wave_sock_);
     running_ = false;
 }
 

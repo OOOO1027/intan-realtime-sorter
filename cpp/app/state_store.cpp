@@ -30,6 +30,10 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         auto& dd = detail_[s.channel_index];
         dd.push_back(lw);
         if (static_cast<int>(dd.size()) > kMaxDetail) dd.pop_front();
+        // 每 unit 独立近期波形（各 30 条），冷门 unit 也有自己的波形。
+        auto& ud = unit_waves_[s.channel_index][s.unit_id];
+        ud.push_back(lw);
+        if (static_cast<int>(ud.size()) > kMaxUnitWaves) ud.pop_front();
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
         // 滑动窗发放率：用墙钟到达时间（停发后窗会随 now 前移，自动褪色）。
@@ -56,10 +60,42 @@ int64_t StateStore::channel_spike_count(int ch) const {
     return it == channel_spikes_.end() ? 0 : it->second;
 }
 
+void StateStore::set_channel_threshold(int ch, float uv) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    thresholds_[ch] = uv;
+}
+
+float StateStore::channel_threshold(int ch, float fallback) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = thresholds_.find(ch);
+    return it == thresholds_.end() ? fallback : it->second;
+}
+
 std::map<int, int64_t> StateStore::channel_unit_counts(int ch) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = unit_counts_.find(ch);
     return it == unit_counts_.end() ? std::map<int, int64_t>{} : it->second;
+}
+
+std::vector<LabeledWave> StateStore::channel_unit_waveforms(int ch, int uid) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<LabeledWave> out;
+    auto it = unit_waves_.find(ch);
+    if (it == unit_waves_.end()) return out;
+    auto uit = it->second.find(uid);
+    if (uit == it->second.end()) return out;
+    out.assign(uit->second.begin(), uit->second.end());
+    return out;
+}
+
+std::vector<LabeledWave> StateStore::channel_all_unit_waveforms(int ch) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<LabeledWave> out;
+    auto it = unit_waves_.find(ch);
+    if (it == unit_waves_.end()) return out;
+    for (const auto& kv : it->second)
+        out.insert(out.end(), kv.second.begin(), kv.second.end());
+    return out;
 }
 
 int64_t StateStore::total_spikes() const {

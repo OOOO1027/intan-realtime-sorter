@@ -10,7 +10,11 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QSettings>
+#include <thread>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QTabWidget>
@@ -23,6 +27,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     state_ = std::make_shared<StateStore>(128);
     worker_ = std::make_unique<Worker>(state_, 128);
     setup_ui();
+    load_settings();
+    on_source_changed(source_combo_->currentIndex());  // 按保存的数据源重建 worker 并应用参数
     setStyleSheet(theme::light_stylesheet());
     setWindowTitle(QStringLiteral("Intan 1024 通道实时 Spike 分选监控系统"));
     resize(1360, 840);
@@ -32,8 +38,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     timer_->start(40);
     fps_timer_.start();
 
-    worker_->start();
-    acquire_btn_->setText(QStringLiteral("断开"));
+    sync_controls();  // 启动默认断开（连接状态不持久化），手动点连接
 }
 
 MainWindow::~MainWindow() {
@@ -63,8 +68,11 @@ void MainWindow::setup_ui() {
 
     ctrl->addWidget(new QLabel(QStringLiteral("数据源："), control_bar));
     source_combo_ = new QComboBox(control_bar);
-    source_combo_->addItem(QStringLiteral("RHX"));
+    source_combo_->addItem(QStringLiteral("RHX"), static_cast<int>(SourceMode::Rhx));
+    source_combo_->addItem(QStringLiteral("Mock"), static_cast<int>(SourceMode::Mock));
     source_combo_->setMinimumWidth(60);
+    connect(source_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MainWindow::on_source_changed);
     ctrl->addWidget(source_combo_);
 
     ctrl->addWidget(new QLabel(QStringLiteral("缓冲区："), control_bar));
@@ -74,6 +82,9 @@ void MainWindow::setup_ui() {
     recv_buffer_spin_->setDecimals(0);
     recv_buffer_spin_->setSuffix(QStringLiteral(" MB"));
     recv_buffer_spin_->setMaximumWidth(96);
+    recv_buffer_spin_->setToolTip(QStringLiteral("RHX TCP 接收缓冲区；连接前修改会在下次连接生效"));
+    connect(recv_buffer_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, [this](double v) { if (worker_) worker_->set_recv_buffer_mb(static_cast<float>(v)); });
     ctrl->addWidget(recv_buffer_spin_);
 
     acquire_btn_ = new QPushButton(QStringLiteral("连接"), control_bar);
@@ -88,19 +99,39 @@ void MainWindow::setup_ui() {
     ctrl->addWidget(vsep());
 
     ctrl->addWidget(new QLabel(QStringLiteral("阈值："), control_bar));
+    threshold_mode_combo_ = new QComboBox(control_bar);
+    threshold_mode_combo_->addItem(QStringLiteral("MAD倍数"), 0);
+    threshold_mode_combo_->addItem(QStringLiteral("固定值"), 1);
+    threshold_mode_combo_->setMinimumWidth(80);
+    connect(threshold_mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MainWindow::on_threshold_mode_changed);
+    ctrl->addWidget(threshold_mode_combo_);
+
+    multiplier_spin_ = new QDoubleSpinBox(control_bar);
+    multiplier_spin_->setRange(0.5, 10.0);
+    multiplier_spin_->setSingleStep(0.5);
+    multiplier_spin_->setDecimals(1);
+    multiplier_spin_->setValue(3.5);
+    multiplier_spin_->setSuffix(QStringLiteral(" ×MAD"));
+    multiplier_spin_->setToolTip(QStringLiteral("自动阈值 = 倍数 × 每通道噪声 MAD"));
+    connect(multiplier_spin_->findChild<QLineEdit*>(), &QLineEdit::returnPressed, this, [this] {
+        on_multiplier_changed(multiplier_spin_->value());
+        multiplier_spin_->clearFocus();
+    });
+    ctrl->addWidget(multiplier_spin_);
+
     threshold_spin_ = new QDoubleSpinBox(control_bar);
     threshold_spin_->setRange(-500.0, -5.0);
     threshold_spin_->setSingleStep(5.0);
     threshold_spin_->setDecimals(1);
     threshold_spin_->setValue(-50.0);
     threshold_spin_->setSuffix(QStringLiteral(" µV"));
-    connect(threshold_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
-            this, &MainWindow::on_threshold_changed);
+    connect(threshold_spin_->findChild<QLineEdit*>(), &QLineEdit::returnPressed, this, [this] {
+        on_threshold_changed(threshold_spin_->value());
+        threshold_spin_->clearFocus();
+    });
+    threshold_spin_->setVisible(false);  // 默认 MAD倍数模式，只显示倍数框
     ctrl->addWidget(threshold_spin_);
-
-    auto_threshold_check_ = new QCheckBox(QStringLiteral("自动阈值"), control_bar);
-    connect(auto_threshold_check_, &QCheckBox::toggled, this, &MainWindow::on_auto_threshold_toggled);
-    ctrl->addWidget(auto_threshold_check_);
     artifact_reject_check_ = new QCheckBox(QStringLiteral("抑制同步伪迹"), control_bar);
     connect(artifact_reject_check_, &QCheckBox::toggled, this, &MainWindow::on_artifact_toggled);
     ctrl->addWidget(artifact_reject_check_);
@@ -162,25 +193,171 @@ void MainWindow::setup_ui() {
                     active_ch_label_})
         sb->addPermanentWidget(w);
 
+    toast_ = new QLabel(this);
+    toast_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    toast_->setAlignment(Qt::AlignCenter);
+    toast_->hide();
+    toast_timer_ = new QTimer(this);
+    toast_timer_->setSingleShot(true);
+    connect(toast_timer_, &QTimer::timeout, toast_, &QLabel::hide);
+
+    // 顶部参数任一变更即持久化（重启保留）
+    connect(source_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){ save_settings(); });
+    connect(recv_buffer_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double){ save_settings(); });
+    connect(threshold_mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){ save_settings(); });
+    connect(multiplier_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double){ save_settings(); });
+    connect(threshold_spin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double){ save_settings(); });
+    connect(artifact_reject_check_, &QCheckBox::toggled, this, [this](bool){ save_settings(); });
+    connect(sorter_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){ save_settings(); });
+    connect(mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int){ save_settings(); });
+    connect(max_clusters_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int){ save_settings(); });
+
     update_algorithm_controls();
 }
 
+void MainWindow::apply_settings() {
+    worker_->set_threshold(static_cast<float>(threshold_spin_->value()));
+    worker_->set_auto_threshold(threshold_mode_combo_->currentIndex() == 0);
+    worker_->set_threshold_multiplier(static_cast<float>(multiplier_spin_->value()));
+    worker_->set_sorter(method_, max_clusters_spin_->value());
+    worker_->set_artifact_rejection(artifact_reject_check_->isChecked());
+}
+
+void MainWindow::sync_controls() {
+    bool running = worker_ && worker_->running();
+    source_combo_->setEnabled(!running);      // 连接中禁改数据源（同原版）
+    recv_buffer_spin_->setEnabled(!running);  // 连接中禁改缓冲区（需重连生效）
+}
+
 void MainWindow::on_acquire_clicked() {
+    if (op_inflight_) return;  // 防重入（对齐原版 _op_inflight）
+    op_inflight_ = true;
+    int gen = ++op_generation_;
+    acquire_btn_->setEnabled(false);
     if (worker_->running()) {
-        worker_->stop();
-        acquire_btn_->setText(QStringLiteral("连接"));
+        acquire_btn_->setText(QStringLiteral("断开中…"));
+        std::thread([this, gen] {
+            worker_->stop();
+            QMetaObject::invokeMethod(this, [this, gen] {
+                if (gen != op_generation_) return;
+                op_inflight_ = false;
+                acquire_btn_->setText(QStringLiteral("连接"));
+                acquire_btn_->setEnabled(true);
+                sync_controls();
+                show_toast(QStringLiteral("已断开数据源连接"));
+            }, Qt::QueuedConnection);
+        }).detach();
     } else {
-        worker_->start();
-        acquire_btn_->setText(QStringLiteral("断开"));
+        acquire_btn_->setText(QStringLiteral("连接中…"));
+        apply_settings();
+        std::thread([this, gen] {
+            bool ok = worker_->start();
+            QString st = QString::fromStdString(worker_->status());
+            QMetaObject::invokeMethod(this, [this, gen, ok, st] {
+                if (gen != op_generation_) return;
+                op_inflight_ = false;
+                acquire_btn_->setEnabled(true);
+                if (ok) {
+                    acquire_btn_->setText(QStringLiteral("断开"));
+                    show_toast(QStringLiteral("已连接（%1 通道）").arg(state_->num_channels()));
+                } else {
+                    acquire_btn_->setText(QStringLiteral("连接"));
+                    show_toast(st, false);
+                }
+                sync_controls();
+            }, Qt::QueuedConnection);
+        }).detach();
     }
 }
 
+void MainWindow::start_worker() {
+    apply_settings();
+    if (worker_->start()) {
+        acquire_btn_->setText(QStringLiteral("断开"));
+        show_toast(QStringLiteral("已连接（%1 通道）").arg(state_->num_channels()));
+    } else {
+        acquire_btn_->setText(QStringLiteral("连接"));
+        show_toast(QString::fromStdString(worker_->status()), false);
+    }
+    sync_controls();
+}
+
+void MainWindow::load_settings() {
+    QSettings s(QStringLiteral("IntanSorter"), QStringLiteral("IntanSorterGui"));
+    const QSignalBlocker b1(source_combo_), b2(recv_buffer_spin_), b3(threshold_mode_combo_),
+        b4(multiplier_spin_), b5(threshold_spin_), b6(artifact_reject_check_),
+        b7(sorter_combo_), b8(mode_combo_), b9(max_clusters_spin_);
+    source_combo_->setCurrentIndex(s.value("source", 0).toInt());
+    recv_buffer_spin_->setValue(s.value("recv_buffer_mb", 4.0).toDouble());
+    threshold_mode_combo_->setCurrentIndex(s.value("threshold_mode", 0).toInt());
+    multiplier_spin_->setValue(s.value("multiplier", 3.5).toDouble());
+    threshold_spin_->setValue(s.value("threshold", -50.0).toDouble());
+    artifact_reject_check_->setChecked(s.value("artifact_reject", false).toBool());
+    sorter_combo_->setCurrentIndex(s.value("sorter", 0).toInt());
+    mode_combo_->setCurrentIndex(s.value("mode", 0).toInt());
+    max_clusters_spin_->setValue(s.value("max_clusters", 4).toInt());
+    method_ = sorter_combo_->currentIndex() == 1 ? sorter::ClusterMethod::Kmeans
+              : (sorter_combo_->currentIndex() == 2 ? sorter::ClusterMethod::Bayes : sorter::ClusterMethod::Gmm);
+    update_algorithm_controls();
+    bool mad = threshold_mode_combo_->currentIndex() == 0;
+    multiplier_spin_->setVisible(mad);
+    threshold_spin_->setVisible(!mad);
+}
+
+void MainWindow::save_settings() {
+    QSettings s(QStringLiteral("IntanSorter"), QStringLiteral("IntanSorterGui"));
+    s.setValue("source", source_combo_->currentIndex());
+    s.setValue("recv_buffer_mb", recv_buffer_spin_->value());
+    s.setValue("threshold_mode", threshold_mode_combo_->currentIndex());
+    s.setValue("multiplier", multiplier_spin_->value());
+    s.setValue("threshold", threshold_spin_->value());
+    s.setValue("artifact_reject", artifact_reject_check_->isChecked());
+    s.setValue("sorter", sorter_combo_->currentIndex());
+    s.setValue("mode", mode_combo_->currentIndex());
+    s.setValue("max_clusters", max_clusters_spin_->value());
+}
+
+void MainWindow::show_toast(const QString& text, bool success, int duration_ms) {
+    // 照搬原版 _show_toast：顶部居中、无按钮、自动消失（绿成功/红失败）。
+    const char* bg = success ? "#DFF6DD" : "#FDE7E9";
+    const char* fg = success ? "#123B12" : "#7A1A1A";
+    toast_->setStyleSheet(QString("background-color:%1; color:%2; border-radius:6px;"
+                                  " padding:6px 14px; font-weight:600;").arg(bg, fg));
+    toast_->setText(text);
+    toast_->adjustSize();
+    int w = std::min(std::max(toast_->width() + 28, 260), std::max(220, width() - 40));
+    int h = std::max(32, toast_->height() + 8);
+    toast_->resize(w, h);
+    toast_->move((width() - w) / 2, 8);
+    toast_->show();
+    toast_->raise();
+    toast_timer_->start(duration_ms);
+}
+
 void MainWindow::on_clear_clicked() { state_->clear(); }
+
+void MainWindow::on_source_changed(int index) {
+    auto mode = static_cast<SourceMode>(source_combo_->itemData(index).toInt());
+    bool was_running = worker_ && worker_->running();
+    if (worker_) worker_->stop();
+    worker_ = std::make_unique<Worker>(state_, state_->num_channels(), mode);
+    worker_->set_threshold(static_cast<float>(threshold_spin_->value()));
+    worker_->set_sorter(method_, max_clusters_spin_->value());
+    worker_->set_auto_threshold(threshold_mode_combo_->currentIndex() == 0);
+    worker_->set_threshold_multiplier(static_cast<float>(multiplier_spin_->value()));
+    worker_->set_artifact_rejection(artifact_reject_check_->isChecked());
+    if (was_running) {
+        start_worker();
+    } else {
+        acquire_btn_->setText(QStringLiteral("连接"));
+    }
+}
 
 void MainWindow::on_threshold_changed(double v) {
     worker_->set_threshold(static_cast<float>(v));
     single_->set_threshold(static_cast<float>(v));
     row_view_->set_threshold(static_cast<float>(v));
+    show_toast(QStringLiteral("阈值修改成功：%1 µV").arg(v, 0, 'f', 0));
 }
 
 void MainWindow::on_sorter_changed(int index) {
@@ -204,9 +381,16 @@ void MainWindow::on_max_clusters_changed(int v) {
     worker_->set_sorter(method_, v);
 }
 
-void MainWindow::on_auto_threshold_toggled(bool on) {
-    worker_->set_auto_threshold(on);
-    threshold_spin_->setEnabled(!on);
+void MainWindow::on_threshold_mode_changed(int index) {
+    bool mad = (index == 0);  // 0=MAD倍数（自动），1=固定值
+    worker_->set_auto_threshold(mad);
+    multiplier_spin_->setVisible(mad);
+    threshold_spin_->setVisible(!mad);
+}
+
+void MainWindow::on_multiplier_changed(double v) {
+    worker_->set_threshold_multiplier(static_cast<float>(v));
+    show_toast(QStringLiteral("阈值倍数修改成功：%1 ×MAD").arg(v, 0, 'f', 1));
 }
 
 void MainWindow::on_artifact_toggled(bool on) {

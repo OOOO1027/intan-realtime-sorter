@@ -53,14 +53,14 @@ std::vector<float> Worker::build_thresholds(int num_channels) {
         std::sort(dev.begin(), dev.end());
         float mad = dev[dev.size() / 2];
         float sigma = 1.4826f * mad;
-        float t = -3.5f * sigma;
+        float t = -threshold_multiplier_.load() * sigma;
         thr[ch] = std::max(-500.0f, std::min(-5.0f, t));
     }
     return thr;
 }
 
-void Worker::start() {
-    if (running_) return;
+bool Worker::start() {
+    if (running_) return true;
     stop_ = false;
     if (mode_ == SourceMode::Rhx) {
         RhxMetadata meta;
@@ -73,22 +73,24 @@ void Worker::start() {
                 status_ = "RHX: " + meta.controller_type + " " + std::to_string(meta.num_channels) + "ch";
                 running_ = true;
                 thread_ = std::thread([this] { loop(); });
-                return;
+                return true;
             }
         }
-        mode_ = SourceMode::Mock;
-        status_ = "RHX 不可用(" + err + ")，回退 mock";
+        status_ = "RHX 连接失败：" + err;  // 不回退 mock，由界面弹提示
+        running_ = false;
+        return false;
     }
     mock_.start();
     status_ = "Mock 数据源";
     running_ = true;
     thread_ = std::thread([this] { loop(); });
+    return true;
 }
 
 void Worker::stop() {
     stop_ = true;
     if (thread_.joinable()) thread_.join();
-    if (mode_ == SourceMode::Rhx) rhx_.stop_acquisition();
+    if (mode_ == SourceMode::Rhx) rhx_.disconnect();  // 关 5000+5001，彻底断开便于重连
     mock_.stop();
     running_ = false;
 }
@@ -101,8 +103,11 @@ void Worker::loop() {
             auto blocks = rhx_.poll_waveform_blocks(32);
             if (blocks.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
             for (const auto& blk : blocks) {
-                if (counter++ % 32 == 0 || thr.size() != static_cast<size_t>(blk.num_channels))
+                if (counter++ % 32 == 0 || thr.size() != static_cast<size_t>(blk.num_channels)) {
                     thr = build_thresholds(blk.num_channels);
+                    for (size_t i = 0; i < blk.channel_indices.size() && i < thr.size(); ++i)
+                        state_->set_channel_threshold(blk.channel_indices[i], thr[i]);
+                }
                 std::lock_guard<std::mutex> lk(sorter_mtx_);
                 auto t_sort = std::chrono::steady_clock::now();
                 auto snips = sorter_->process_block(blk, thr);
@@ -125,7 +130,11 @@ void Worker::loop() {
     while (!stop_) {
         auto t0 = std::chrono::steady_clock::now();
         auto blk = mock_.next_block();
-        if (counter++ % 32 == 0 || thr.empty()) thr = build_thresholds(blk.num_channels);
+        if (counter++ % 32 == 0 || thr.empty()) {
+            thr = build_thresholds(blk.num_channels);
+            for (int ch = 0; ch < blk.num_channels && ch < static_cast<int>(thr.size()); ++ch)
+                state_->set_channel_threshold(ch, thr[ch]);
+        }
         {
             std::lock_guard<std::mutex> lk(sorter_mtx_);
             auto t_sort = std::chrono::steady_clock::now();

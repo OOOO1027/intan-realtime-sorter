@@ -6,9 +6,12 @@
 #include <QPixmap>
 #include <QImage>
 #include <QElapsedTimer>
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "state_store.h"
@@ -35,6 +38,7 @@ class MultiChannelPanel : public QWidget {
     Q_OBJECT
 public:
     explicit MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
+    ~MultiChannelPanel() override;
     void refresh();
 
 private slots:
@@ -42,7 +46,19 @@ private slots:
     void next_page();
 
 private:
-    void render_page();
+    struct BgResult {
+        std::vector<QImage> tiles;
+        std::vector<int> channels;
+        GlobalStats stats;
+        int page = 0;
+        int pages = 1;
+        int start = 0;
+        int end = 0;
+        bool valid = false;
+    };
+    void bg_loop();
+    BgResult compute_frame();
+    void blit_result(const BgResult& r);
     int total_pages() const;
 
     std::shared_ptr<StateStore> state_;
@@ -52,9 +68,13 @@ private:
     QLabel* page_label_;
     std::map<std::string, QLabel*> stat_values_;
     std::map<std::string, QLabel*> stat_labels_;
-    int page_ = 0;
-    QElapsedTimer stats_timer_;
-    QElapsedTimer render_timer_;
+    std::atomic<int> page_{0};
+    std::thread bg_thread_;
+    std::mutex bg_mtx_;
+    std::atomic<bool> bg_stop_{false};
+    BgResult bg_result_;
+    bool bg_has_new_ = false;
+    QElapsedTimer blit_timer_;
     static constexpr int kPageSize = 64;
     static constexpr int kCols = 8;
 };

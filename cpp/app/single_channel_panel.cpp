@@ -269,12 +269,10 @@ void SingleChannelPanel::set_channel(int ch) {
     refresh();
 }
 
-void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves) {
-    // unit 集合与「数量」用累计计数（总和=通道 spike 总数），波形缩略用近期 detail。
+void SingleChannelPanel::rebuild_unit_row() {
+    // unit 集合与「数量」用累计计数；波形缩略用每 unit 独立最近 30 条。
     auto counts = state_->channel_unit_counts(channel_);
     int64_t total = state_->channel_spike_count(channel_);
-    std::map<int, std::vector<const LabeledWave*>> by_unit;
-    for (const auto& w : waves) by_unit[w.unit_id].push_back(&w);
     // 移除累计计数中已不存在的 unit 盒子。
     for (auto it = unit_boxes_.begin(); it != unit_boxes_.end();) {
         if (counts.find(it->first) == counts.end()) {
@@ -311,12 +309,12 @@ void SingleChannelPanel::rebuild_unit_row(const std::vector<LabeledWave>& waves)
             unit_layout_->addWidget(ub.box);
             unit_boxes_[uid] = ub;
         }
-        update_unit_box(uid, by_unit[uid], kv.second, total);
+        update_unit_box(uid, state_->channel_unit_waveforms(channel_, uid), kv.second, total);
     }
     unit_container_->adjustSize();
 }
 
-void SingleChannelPanel::update_unit_box(int uid, const std::vector<const LabeledWave*>& ws, int64_t count, int64_t total) {
+void SingleChannelPanel::update_unit_box(int uid, const std::vector<LabeledWave>& ws, int64_t count, int64_t total) {
     auto it = unit_boxes_.find(uid);
     if (it == unit_boxes_.end()) return;
     UnitBox& ub = it->second;
@@ -327,15 +325,15 @@ void SingleChannelPanel::update_unit_box(int uid, const std::vector<const Labele
     if (!ws.empty()) {
         QPainter pp(&img);
         float scale = 1.0f;
-        for (const auto* w : ws) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
+        for (const auto& w : ws) for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
         float mid = img_h / 2.0f, amp = img_h / 2.0f - 4;
-        int W = ws.front()->waveform.size();
-        for (const auto* w : ws) {
+        int W = ws.front().waveform.size();
+        for (const auto& w : ws) {
             QColor c = theme::unit_color(uid); c.setAlpha(120); pp.setPen(c);
-            int n = static_cast<int>(w->waveform.size());
+            int n = static_cast<int>(w.waveform.size());
             for (int i = 1; i < n; ++i)
-                pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
-                            QPointF(img_w * i / (W - 1), mid - amp * w->waveform[i] / scale));
+                pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w.waveform[i - 1] / scale),
+                            QPointF(img_w * i / (W - 1), mid - amp * w.waveform[i] / scale));
         }
         pp.end();
     }
@@ -343,9 +341,9 @@ void SingleChannelPanel::update_unit_box(int uid, const std::vector<const Labele
     // 统计（右侧竖排）：数量/占比用累计计数；标准差用近期波形；放电率近期估计。
     double sum = 0.0, sq = 0.0; int cnt = 0;
     int64_t tmin = INT64_MAX, tmax = INT64_MIN;
-    for (const auto* w : ws) {
-        tmin = std::min(tmin, w->timestamp); tmax = std::max(tmax, w->timestamp);
-        for (float v : w->waveform) { sum += v; sq += v * v; cnt++; }
+    for (const auto& w : ws) {
+        tmin = std::min(tmin, w.timestamp); tmax = std::max(tmax, w.timestamp);
+        for (float v : w.waveform) { sum += v; sq += v * v; cnt++; }
     }
     float mean = cnt > 0 ? static_cast<float>(sum / cnt) : 0.0f;
     float stdv = cnt > 0 ? static_cast<float>(std::sqrt(std::max(0.0, sq / cnt - mean * mean))) : 0.0f;
@@ -365,13 +363,14 @@ void SingleChannelPanel::refresh() {
             channel_combo_->addItem(QString("Ch-%1").arg(i, 3, 10, QChar('0')));
         channel_combo_->blockSignals(false);
     }
-    auto waves = state_->channel_waveforms(channel_, 100);  // 叠加用 grid 缓冲（原版 80/unit，缓冲100）
+    auto waves = state_->channel_all_unit_waveforms(channel_);  // 叠加=各 unit 波形汇总
     auto trace = state_->channel_trace(channel_, 2000);     // 原版 trace max_points=2000
-    trace_->set_trace(trace, threshold_);
-    overlay_->set_threshold(threshold_);
+    float eff_thr = state_->channel_threshold(channel_, threshold_);  // 实际检波阈值（MAD 模式逐通道）
+    trace_->set_trace(trace, eff_thr);
+    overlay_->set_threshold(eff_thr);
     overlay_->set_waves(waves);
     feature_->set_waves(state_->channel_detail(channel_, 600));  // 特征散点 detail 600
-    rebuild_unit_row(state_->channel_waveforms(channel_, 100));  // unit 缩略用 100
+    rebuild_unit_row();  // unit 缩略用每 unit 独立最近 30 条
 
     // 噪声/标准差/幅值来自连续 trace（与原版一致：末尾 12000 点隔 8 抽样）。
     auto ts = state_->channel_trace(channel_, 12000);
