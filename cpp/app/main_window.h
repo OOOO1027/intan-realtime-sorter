@@ -3,6 +3,7 @@
 #define APP_MAIN_WINDOW_H
 
 #include <QMainWindow>
+#include <QElapsedTimer>
 #include <memory>
 
 #include "state_store.h"
@@ -72,6 +73,8 @@ private:
 
     QTimer* timer_;
     int tick_count_ = 0;
+    QElapsedTimer fps_timer_;
+    int fps_frames_ = 0;
     sorter::ClusterMethod method_ = sorter::ClusterMethod::Gmm;
 };
 

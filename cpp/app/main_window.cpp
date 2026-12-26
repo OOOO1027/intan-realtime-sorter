@@ -30,6 +30,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     timer_ = new QTimer(this);
     connect(timer_, &QTimer::timeout, this, &MainWindow::on_tick);
     timer_->start(40);
+    fps_timer_.start();
 
     worker_->start();
     acquire_btn_->setText(QStringLiteral("断开"));
@@ -228,8 +229,13 @@ void MainWindow::on_tick() {
     row_view_->refresh();
     single_->refresh();
     tick_count_++;
-    if (tick_count_ % 25 == 0) {
-        fps_label_->setText(QStringLiteral("UI 刷新: 25.0 FPS"));
+    fps_frames_++;
+    qint64 elapsed = fps_timer_.elapsed();
+    if (elapsed >= 1000) {
+        double fps = fps_frames_ * 1000.0 / static_cast<double>(elapsed);
+        fps_label_->setText(QStringLiteral("UI 刷新: %1 FPS").arg(fps, 0, 'f', 1));
+        fps_frames_ = 0;
+        fps_timer_.restart();
         active_ch_label_->setText(QStringLiteral("激活通道: %1 / 1024").arg(state_->num_channels()));
     }
 }
