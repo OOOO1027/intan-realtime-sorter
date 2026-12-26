@@ -204,8 +204,8 @@ void MultiChannelPanel::prev_page() { if (page_ > 0) { page_--; render_page(); }
 void MultiChannelPanel::next_page() { if (page_ < total_pages() - 1) { page_++; render_page(); } }
 
 void MultiChannelPanel::refresh() {
-    // 节流：统计 500ms 重算一次（128 通道 MAD 排序较重），网格 100ms 重绘一次。
-    if (stats_timer_.elapsed() >= 500) {
+    // 与原版一致：多通道页 1.0s 刷新一次（统计 + 网格）。
+    if (stats_timer_.elapsed() >= 1000) {
         stats_timer_.restart();
         auto s = state_->compute_stats();
         stat_values_["total_channels"]->setText(QString::number(s.total_channels));
@@ -215,7 +215,7 @@ void MultiChannelPanel::refresh() {
         stat_values_["global_noise"]->setText(QString("%1 µV").arg(s.global_noise, 0, 'f', 1));
         stat_values_["global_amplitude"]->setText(QString("%1 µV").arg(s.global_amplitude, 0, 'f', 1));
     }
-    if (render_timer_.elapsed() >= 100) {
+    if (render_timer_.elapsed() >= 1000) {
         render_timer_.restart();
         render_page();
     }
@@ -230,7 +230,7 @@ void MultiChannelPanel::render_page() {
     std::vector<QPixmap> tiles;
     std::vector<int> channels;
     for (int ch = start; ch < end; ++ch) {
-        tiles.push_back(QPixmap::fromImage(render_tile(ch, state_->channel_waveforms(ch, 20))));
+        tiles.push_back(QPixmap::fromImage(render_tile(ch, state_->channel_waveforms(ch, 30))));
         channels.push_back(ch);
     }
     grid_->set_tiles(std::move(tiles), std::move(channels));

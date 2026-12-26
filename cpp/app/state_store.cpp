@@ -29,7 +29,7 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         // detail 长历史（unit 小窗持久显示）——先拷贝，再 move 进小窗缓冲。
         auto& dd = detail_[s.channel_index];
         dd.push_back(lw);
-        if (static_cast<int>(dd.size()) > detail_window_) dd.pop_front();
+        if (static_cast<int>(dd.size()) > kMaxDetail) dd.pop_front();
         dq.push_back(std::move(lw));
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
         // 滑动窗发放率：用墙钟到达时间（停发后窗会随 now 前移，自动褪色）。
@@ -125,7 +125,8 @@ GlobalStats StateStore::compute_stats() const {
         s.valid_channels++;
         std::vector<float> x;
         const auto& tr = it->second;
-        for (size_t i = 0; i < tr.size(); i += 8) x.push_back(tr[i]);  // 抽稀降排序量
+        size_t start = tr.size() > 12000 ? tr.size() - 12000 : 0;  // 最近 12000 点（0.4s）
+        for (size_t i = start; i < tr.size(); i += 8) x.push_back(tr[i]);  // stride8 抽稀
         noises.push_back(robust_sigma(x));
         std::vector<float> ax(x.size());
         for (size_t i = 0; i < x.size(); ++i) ax[i] = std::fabs(x[i]);

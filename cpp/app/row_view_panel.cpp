@@ -157,7 +157,8 @@ void ChannelRows::paintEvent(QPaintEvent*) {
         int ch = list[idx];
         int y = static_cast<int>(idx) * kRowHeight;
         if (y + kRowHeight > height()) break;
-        auto waves = state_->channel_detail(ch, state_->detail_window());  // 叠加/unit/特征统一跟随波形窗
+        auto waves = state_->channel_detail(ch, 600);          // 叠加/特征用 detail 600
+        auto gwaves = state_->channel_waveforms(ch, 100);      // unit 缩略用 grid 100
         float rate = state_->channel_rate(ch);
         std::set<int> uset;
         for (const auto& w : waves) if (w.unit_id > 0) uset.insert(w.unit_id);
@@ -252,9 +253,9 @@ void ChannelRows::paintEvent(QPaintEvent*) {
             p.drawText(ft, Qt::AlignCenter, QStringLiteral("无特征（未校准）"));
         }
         p.setBrush(Qt::NoBrush);
-        // unit 小窗（白框 + 阈值虚线），含 U0 未分选（与原版一致）
+        // unit 小窗（白框 + 阈值虚线），含 U0 未分选；缩略用 grid 100
         std::map<int, int> ucount;
-        for (const auto& w : waves) if (w.unit_id >= 0) ucount[w.unit_id]++;
+        for (const auto& w : gwaves) if (w.unit_id >= 0) ucount[w.unit_id]++;
         int ux = unit_left;
         int pane_w = 130;
         p.setFont(QFont("Microsoft YaHei", 8));
@@ -274,7 +275,7 @@ void ChannelRows::paintEvent(QPaintEvent*) {
             if (uthy > upt && uthy < upb)
                 p.drawLine(QPointF(pane.left(), uthy), QPointF(pane.right(), uthy));
             QColor c = theme::unit_color(uid); c.setAlpha(160); p.setPen(c);
-            for (const auto& w : waves) if (w.unit_id == uid) {
+            for (const auto& w : gwaves) if (w.unit_id == uid) {
                 int W = static_cast<int>(w.waveform.size());
                 QPolygonF poly; poly.reserve(W);
                 for (int i = 0; i < W; ++i)
@@ -442,6 +443,8 @@ void RowViewPanel::apply_filter() {
 }
 
 void RowViewPanel::refresh() {
+    if (refresh_timer_.isValid() && refresh_timer_.elapsed() < 200) return;  // 原版 0.2s 节流
+    refresh_timer_.restart();
     int n = state_->num_channels();
     int cols, rows;
     grid_dims(n, cols, rows);

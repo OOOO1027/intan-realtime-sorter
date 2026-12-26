@@ -5,6 +5,7 @@
 #define APP_ROW_VIEW_PANEL_H
 
 #include <QWidget>
+#include <QElapsedTimer>
 #include <memory>
 #include <set>
 #include <vector>
@@ -84,6 +85,7 @@ private:
     QString search_text_;
     int top_n_ = 0;
     int grid_size_ = 32;
+    QElapsedTimer refresh_timer_;
     bool sorted_only_ = false;
 };
 

@@ -365,16 +365,14 @@ void SingleChannelPanel::refresh() {
             channel_combo_->addItem(QString("Ch-%1").arg(i, 3, 10, QChar('0')));
         channel_combo_->blockSignals(false);
     }
-    auto waves = state_->channel_detail(channel_, state_->detail_window());
-    auto trace = state_->channel_trace(channel_, 1500);
+    auto waves = state_->channel_waveforms(channel_, 100);  // 叠加用 grid 缓冲（原版 80/unit，缓冲100）
+    auto trace = state_->channel_trace(channel_, 2000);     // 原版 trace max_points=2000
     trace_->set_trace(trace, threshold_);
     overlay_->set_threshold(threshold_);
     overlay_->set_waves(waves);
-    feature_->set_waves(state_->channel_detail(channel_, state_->detail_window()));
-    rebuild_unit_row(state_->channel_detail(channel_, state_->detail_window()));
+    feature_->set_waves(state_->channel_detail(channel_, 600));  // 特征散点 detail 600
+    rebuild_unit_row(state_->channel_waveforms(channel_, 100));  // unit 缩略用 100
 
-    std::set<int> units;
-    for (const auto& w : waves) if (w.unit_id > 0) units.insert(w.unit_id);
     // 噪声/标准差/幅值来自连续 trace（与原版一致：末尾 12000 点隔 8 抽样）。
     auto ts = state_->channel_trace(channel_, 12000);
     std::vector<float> sub;
@@ -398,7 +396,12 @@ void SingleChannelPanel::refresh() {
         amp = ax[static_cast<size_t>(0.99 * (ax.size() - 1))];
     }
     stat_values_["spikes"]->setText(QString::number(state_->channel_spike_count(channel_)));
-    stat_values_["units"]->setText(QString::number(units.size()));
+    {
+        auto uc = state_->channel_unit_counts(channel_);
+        int sorted_units = 0;
+        for (const auto& kv : uc) if (kv.first > 0) sorted_units++;
+        stat_values_["units"]->setText(QString::number(sorted_units));
+    }
     stat_values_["rate"]->setText(QString("%1 Hz").arg(state_->channel_rate(channel_), 0, 'f', 1));
     stat_values_["noise"]->setText(has ? QString("%1 µV").arg(noise, 0, 'f', 1) : QStringLiteral("—"));
     stat_values_["std"]->setText(has ? QString("%1 µV").arg(stdv, 0, 'f', 1) : QStringLiteral("—"));

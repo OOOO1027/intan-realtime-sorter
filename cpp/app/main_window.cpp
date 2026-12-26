@@ -132,16 +132,6 @@ void MainWindow::setup_ui() {
     connect(max_clusters_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, &MainWindow::on_max_clusters_changed);
     ctrl->addWidget(max_clusters_spin_);
-
-    ctrl->addWidget(new QLabel(QStringLiteral("波形窗："), control_bar));
-    auto* detail_window_spin = new QSpinBox(control_bar);
-    detail_window_spin->setRange(100, 5000);
-    detail_window_spin->setSingleStep(100);
-    detail_window_spin->setValue(600);
-    detail_window_spin->setToolTip(QStringLiteral("unit 小窗/特征散点的近期波形条数（仿 TDT 可调窗，默认 600）"));
-    connect(detail_window_spin, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, [this](int v) { state_->set_detail_window(v); });
-    ctrl->addWidget(detail_window_spin);
     ctrl->addStretch(1);
     root->addWidget(control_bar);
 
