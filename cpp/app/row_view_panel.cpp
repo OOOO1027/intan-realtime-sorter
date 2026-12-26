@@ -253,9 +253,8 @@ void ChannelRows::paintEvent(QPaintEvent*) {
             p.drawText(ft, Qt::AlignCenter, QStringLiteral("无特征（未校准）"));
         }
         p.setBrush(Qt::NoBrush);
-        // unit 小窗（白框 + 阈值虚线），含 U0 未分选；缩略用 grid 100
-        std::map<int, int> ucount;
-        for (const auto& w : gwaves) if (w.unit_id >= 0) ucount[w.unit_id]++;
+        // unit 小窗（白框 + 阈值虚线）：计数用累计（含 U0），缩略波形用 grid 100
+        auto ucount = state_->channel_unit_counts(ch);
         int ux = unit_left;
         int pane_w = 130;
         p.setFont(QFont("Microsoft YaHei", 8));
