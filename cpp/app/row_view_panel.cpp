@@ -245,9 +245,9 @@ void ChannelRows::paintEvent(QPaintEvent*) {
             p.drawText(ft, Qt::AlignCenter, QStringLiteral("无特征（未校准）"));
         }
         p.setBrush(Qt::NoBrush);
-        // unit 小窗（白框 + 阈值虚线）
+        // unit 小窗（白框 + 阈值虚线），含 U0 未分选（与原版一致）
         std::map<int, int> ucount;
-        for (const auto& w : waves) if (w.unit_id > 0) ucount[w.unit_id]++;
+        for (const auto& w : waves) if (w.unit_id >= 0) ucount[w.unit_id]++;
         int ux = unit_left;
         int pane_w = 130;
         p.setFont(QFont("Microsoft YaHei", 8));
