@@ -19,22 +19,32 @@ namespace app {
 // ---- TracePlot ----
 TracePlot::TracePlot(QWidget* parent) : QWidget(parent) { setFixedHeight(78); }
 void TracePlot::set_trace(std::vector<float> trace, float threshold) {
-    trace_ = std::move(trace); threshold_ = threshold; update();
+    trace_ = std::move(trace); threshold_ = threshold;
+    float max_abs = 0.0f;
+    for (float v : trace_) max_abs = std::max(max_abs, std::fabs(v));
+    float scale, step;
+    if (max_abs <= 100.0f) { scale = std::max(10.0f, std::ceil(max_abs / 10.0f) * 10.0f); step = 10.0f; }
+    else { scale = std::ceil(max_abs / 100.0f) * 100.0f; step = 100.0f; }
+    int ticks = static_cast<int>(2 * scale / step) + 1;
+    setFixedHeight(std::max(78, ticks * 7 + 12));  // 高度随刻度数自适应
+    update();
 }
 void TracePlot::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), QColor(theme::BG_PLOT));
     const int left = 46, right = width() - 6, top = 4, bottom = height() - 4;
-    // Y 轴跟数据走，向上取整到百（最小 100）：30→100，160→200，250→300。
+    // Y 轴自适应数据：≤100 按 10 分级（量程取整到 10），>100 按 100 分级。不锁最小 100。
     float max_abs = 0.0f;
     for (float v : trace_) max_abs = std::max(max_abs, std::fabs(v));
-    float scale = std::max(100.0f, std::ceil(max_abs / 100.0f) * 100.0f);
+    float scale, step;
+    if (max_abs <= 100.0f) { scale = std::max(10.0f, std::ceil(max_abs / 10.0f) * 10.0f); step = 10.0f; }
+    else { scale = std::ceil(max_abs / 100.0f) * 100.0f; step = 100.0f; }
     float mid = (top + bottom) / 2.0f, amp = (bottom - top) / 2.0f;
     auto yof = [&](float v) { return mid - amp * (v / scale); };
-    // 刻度按 100 间隔（轴字 PLOT_FG 8pt，淡网格 alpha0.16；原版 trace 隐藏底轴）
+    // 刻度（轴字 PLOT_FG 8pt，淡网格 alpha0.16）
     p.setFont(QFont("Microsoft YaHei", 8));
     QPen grid(QColor(255, 255, 255, 41));
-    for (float tick = -scale; tick <= scale + 0.5f; tick += 100.0f) {
+    for (float tick = -scale; tick <= scale + 0.5f; tick += step) {
         float yy = yof(tick);
         p.setPen(grid);
         p.drawLine(QPointF(left, yy), QPointF(right, yy));
@@ -197,6 +207,8 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
         {"noise", QStringLiteral("噪声 σ")},
         {"std", QStringLiteral("波形标准差")},
         {"amplitude", QStringLiteral("波形幅值")},
+        {"rms", QStringLiteral("RMS")},
+        {"snr", QStringLiteral("信噪比")},
     };
     for (const auto& kv : specs) {
         auto* name = new QLabel(kv.second, stats_panel);
@@ -378,7 +390,7 @@ void SingleChannelPanel::refresh() {
     auto ts = state_->channel_trace(channel_, 12000);
     std::vector<float> sub;
     for (size_t i = 0; i < ts.size(); i += 1) sub.push_back(ts[i]);  // 去掉抽稀，全量
-    float noise = 0.0f, stdv = 0.0f, amp = 0.0f, mad = 0.0f;
+    float noise = 0.0f, stdv = 0.0f, amp = 0.0f, mad = 0.0f, rms = 0.0f;
     bool has = !sub.empty();
     if (has) {
         auto med_of = [](std::vector<float>& v) {
@@ -395,6 +407,8 @@ void SingleChannelPanel::refresh() {
         double mean = 0; for (float v : sub) mean += v; mean /= sub.size();
         double sq = 0; for (float v : sub) sq += (v - mean) * (v - mean);
         stdv = static_cast<float>(std::sqrt(sq / sub.size()));
+        double sq0 = 0; for (float v : sub) sq0 += static_cast<double>(v) * v;
+        rms = static_cast<float>(std::sqrt(sq0 / sub.size()));  // RMS=sqrt(mean(x²))
         std::vector<float> ax(sub.size());
         for (size_t i = 0; i < sub.size(); ++i) ax[i] = std::fabs(sub[i]);
         std::sort(ax.begin(), ax.end());
@@ -417,6 +431,9 @@ void SingleChannelPanel::refresh() {
     stat_values_["noise"]->setText(has ? QString("%1 µV").arg(noise, 0, 'f', 1) : QStringLiteral("—"));
     stat_values_["std"]->setText(has ? QString("%1 µV").arg(stdv, 0, 'f', 1) : QStringLiteral("—"));
     stat_values_["amplitude"]->setText(has ? QString("%1 µV").arg(amp, 0, 'f', 1) : QStringLiteral("—"));
+    stat_values_["rms"]->setText(has ? QString("%1 µV").arg(rms, 0, 'f', 1) : QStringLiteral("—"));
+    stat_values_["snr"]->setText(has && noise > 1e-6f ? QString("%1").arg(amp / noise, 0, 'f', 2)
+                                                      : QStringLiteral("—"));
 }
 
 }  // namespace app

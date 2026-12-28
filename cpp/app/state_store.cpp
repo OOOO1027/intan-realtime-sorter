@@ -168,7 +168,7 @@ GlobalStats StateStore::compute_stats() const {
     s.total_channels = num_channels_;
     s.total_spikes = total_spikes_;
     // 与原版一致：每通道连续波形稳健噪声 σ（迭代 MAD）+ |波形| 99 分位幅值。
-    std::vector<float> noises, amps;
+    std::vector<float> noises, amps, rmss, snrs;
     for (int ch = 0; ch < num_channels_; ++ch) {
         auto it = trace_.find(ch);
         if (it == trace_.end() || it->second.empty()) continue;
@@ -180,14 +180,19 @@ GlobalStats StateStore::compute_stats() const {
         if (sig <= 1e-6f) continue;  // 排除死通道（噪声≈0），不计入全局统计/有效通道
         s.valid_channels++;
         noises.push_back(sig);
+        double sq = 0; for (float v : x) sq += static_cast<double>(v) * v;
+        float rms = static_cast<float>(std::sqrt(sq / x.size()));
+        rmss.push_back(rms);
         std::vector<float> ax(x.size());
         for (size_t i = 0; i < x.size(); ++i) ax[i] = std::fabs(x[i]);
         std::sort(ax.begin(), ax.end());
         double rank = 0.99 * (ax.size() - 1);  // 对齐 np.percentile 线性插值
         size_t lo = static_cast<size_t>(rank);
         double frac = rank - lo;
-        amps.push_back(lo + 1 < ax.size() ? static_cast<float>(ax[lo] + frac * (ax[lo + 1] - ax[lo]))
-                                          : ax[lo]);
+        float amp = lo + 1 < ax.size() ? static_cast<float>(ax[lo] + frac * (ax[lo + 1] - ax[lo]))
+                                       : ax[lo];
+        amps.push_back(amp);
+        snrs.push_back(amp / sig);  // 信噪比 = 波形幅值 / 噪声σ
     }
     auto median = [](std::vector<float> v) {
         if (v.empty()) return 0.0f;
@@ -198,6 +203,8 @@ GlobalStats StateStore::compute_stats() const {
     float med_noise = median(noises);
     s.global_noise = med_noise;
     s.global_amplitude = median(amps);
+    s.global_rms = median(rmss);
+    s.global_snr = median(snrs);
     if (med_noise > 1e-9f && noises.size() >= 2) {
         for (float sig : noises)
             if (sig <= 0.0f || sig > 3.0f * med_noise || sig < 0.25f * med_noise)

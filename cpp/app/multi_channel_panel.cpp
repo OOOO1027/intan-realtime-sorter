@@ -134,12 +134,15 @@ MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget*
         {"total_spikes", QStringLiteral("全部通道检测到的 Spike 总数")},
         {"global_noise", QStringLiteral("全局噪声水平")},
         {"global_amplitude", QStringLiteral("全局信号幅值水平")},
+        {"global_rms", QStringLiteral("全局 RMS")},
+        {"global_snr", QStringLiteral("全局信噪比")},
     };
     for (const auto& kv : specs) {
         auto* name = new QLabel(kv.second, stats_panel);
         name->setWordWrap(true);
         name->setStyleSheet(QString("color:%1; font-size:13px;").arg(theme::PLOT_MUTED));
-        bool is_measure = (kv.first == "global_noise" || kv.first == "global_amplitude");
+        bool is_measure = (kv.first == "global_noise" || kv.first == "global_amplitude" ||
+                           kv.first == "global_rms" || kv.first == "global_snr");
         auto* value = new QLabel(is_measure ? QStringLiteral("—") : QStringLiteral("0"), stats_panel);
         value->setWordWrap(true);
         value->setStyleSheet(QString("color:%1; font-size:20px; font-weight:600;").arg(theme::PLOT_FG));
@@ -151,8 +154,10 @@ MultiChannelPanel::MultiChannelPanel(std::shared_ptr<StateStore> state, QWidget*
     }
     // 统计描述说明（悬停 tooltip，与原版一致）
     const std::map<std::string, QString> tips = {
-        {"global_noise", QStringLiteral("全部通道的连续波形稳健噪声 σ（迭代 MAD 估计）的中位数")},
-        {"global_amplitude", QStringLiteral("全部通道 |波形| 的 99 分位幅值取中位数")},
+        {"global_noise", QStringLiteral("有效通道的连续波形稳健噪声 σ（迭代 MAD 估计）的中位数")},
+        {"global_amplitude", QStringLiteral("有效通道 |波形| 的 99 分位幅值取中位数")},
+        {"global_rms", QStringLiteral("有效通道波形均方根 RMS=sqrt(mean(x²)) 的中位数")},
+        {"global_snr", QStringLiteral("有效通道信噪比 SNR=波形幅值/噪声σ 的中位数")},
         {"valid_channels", QStringLiteral("有效通道：全部采集通道中有连续波形数据的通道")},
         {"abnormal_channels", QStringLiteral("异常通道：噪声 σ 超过全局中位数 3 倍、低于中位数 1/4 或为 0 的有效通道")},
         {"total_spikes", QStringLiteral("全部通道自连接/清除数据以来累计检测到的 Spike 事件数")},
@@ -250,6 +255,8 @@ void MultiChannelPanel::blit_result(const BgResult& r) {
     stat_values_["total_spikes"]->setText(QString::number(r.stats.total_spikes));
     stat_values_["global_noise"]->setText(QString("%1 µV").arg(r.stats.global_noise, 0, 'f', 1));
     stat_values_["global_amplitude"]->setText(QString("%1 µV").arg(r.stats.global_amplitude, 0, 'f', 1));
+    stat_values_["global_rms"]->setText(QString("%1 µV").arg(r.stats.global_rms, 0, 'f', 1));
+    stat_values_["global_snr"]->setText(QString("%1").arg(r.stats.global_snr, 0, 'f', 2));
     page_label_->setText(QStringLiteral("第 %1 / %2 页 · 通道 %3-%4")
                              .arg(r.page + 1).arg(r.pages).arg(r.start).arg(std::max(r.start, r.end - 1)));
     prev_btn_->setEnabled(r.page > 0);

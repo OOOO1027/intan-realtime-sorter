@@ -100,6 +100,7 @@ void Worker::stop() {
 void Worker::loop() {
     if (mode_ == SourceMode::Rhx) {
         int counter = 0;
+        int64_t samples_seen = 0;
         std::vector<float> thr;
         while (!stop_) {
             auto blocks = rhx_.poll_waveform_blocks(32);
@@ -110,6 +111,12 @@ void Worker::loop() {
                     for (size_t i = 0; i < blk.channel_indices.size() && i < thr.size(); ++i)
                         state_->set_channel_threshold(blk.channel_indices[i], thr[i]);
                 }
+                for (int ch = 0; ch < blk.num_channels; ++ch)
+                    state_->record_trace(blk.channel_indices[ch],
+                                         blk.samples_uv.data() + static_cast<size_t>(ch) * blk.block_len,
+                                         blk.block_len);
+                samples_seen += blk.block_len;
+                if (samples_seen <= 12000) continue;  // 0.4s 预热：只攒噪声估阈值，不检波分选
                 std::lock_guard<std::mutex> lk(sorter_mtx_);
                 auto t_sort = std::chrono::steady_clock::now();
                 auto snips = sorter_->process_block(blk, thr);
@@ -117,10 +124,6 @@ void Worker::loop() {
                     std::chrono::steady_clock::now() - t_sort).count();
                 latency_ms_ = 0.9f * latency_ms_.load() + 0.1f * ms;
                 state_->record_snippets(snips);
-                for (int ch = 0; ch < blk.num_channels; ++ch)
-                    state_->record_trace(blk.channel_indices[ch],
-                                         blk.samples_uv.data() + static_cast<size_t>(ch) * blk.block_len,
-                                         blk.block_len);
             }
         }
         return;
@@ -128,6 +131,7 @@ void Worker::loop() {
     const auto block_dur = std::chrono::microseconds(
         static_cast<int64_t>(mock_.block_len() / mock_.sample_rate() * 1e6));
     int counter = 0;
+    int64_t samples_seen = 0;
     std::vector<float> thr;
     while (!stop_) {
         auto t0 = std::chrono::steady_clock::now();
@@ -137,7 +141,11 @@ void Worker::loop() {
             for (int ch = 0; ch < blk.num_channels && ch < static_cast<int>(thr.size()); ++ch)
                 state_->set_channel_threshold(ch, thr[ch]);
         }
-        {
+        for (int ch = 0; ch < blk.num_channels; ++ch)
+            state_->record_trace(ch, blk.samples_uv.data() + static_cast<size_t>(ch) * blk.block_len,
+                                 blk.block_len);
+        samples_seen += blk.block_len;
+        if (samples_seen > 12000) {  // 0.4s 预热后才检波分选
             std::lock_guard<std::mutex> lk(sorter_mtx_);
             auto t_sort = std::chrono::steady_clock::now();
             auto snips = sorter_->process_block(blk, thr);
@@ -146,9 +154,6 @@ void Worker::loop() {
             latency_ms_ = 0.9f * latency_ms_.load() + 0.1f * ms;
             state_->record_snippets(snips);
         }
-        for (int ch = 0; ch < blk.num_channels; ++ch)
-            state_->record_trace(ch, blk.samples_uv.data() + static_cast<size_t>(ch) * blk.block_len,
-                                 blk.block_len);
         auto elapsed = std::chrono::steady_clock::now() - t0;
         if (elapsed < block_dur) std::this_thread::sleep_for(block_dur - elapsed);
     }

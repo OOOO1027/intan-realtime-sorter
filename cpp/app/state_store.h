@@ -28,6 +28,8 @@ struct GlobalStats {
     int64_t total_spikes = 0;
     float global_noise = 0.0f;
     float global_amplitude = 0.0f;
+    float global_rms = 0.0f;
+    float global_snr = 0.0f;
 };
 
 class StateStore {
