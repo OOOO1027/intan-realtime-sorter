@@ -13,7 +13,7 @@ namespace {
 constexpr float kTwoPi = 6.283185307179586f;
 constexpr float kRegCovar = 1e-2f;
 
-// PCA：协方差特征分解取前 D 主成分（与 sklearn PCA 方向等价，符号任意）。
+// PCA锛氬崗鏂瑰樊鐗瑰緛鍒嗚В鍙栧墠 D 涓绘垚鍒嗭紙涓?sklearn PCA 鏂瑰悜绛変环锛岀鍙蜂换鎰忥級銆?
 void pca_fit(const std::vector<float>& feats, int N, int W, int D,
              std::vector<float>& mean, std::vector<float>& comps, std::vector<float>& proj) {
     Eigen::Map<const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
@@ -22,24 +22,24 @@ void pca_fit(const std::vector<float>& feats, int N, int W, int D,
     Eigen::MatrixXf centered = X.rowwise() - mu.transpose();
     Eigen::MatrixXf cov = (centered.transpose() * centered) / std::max(1, N - 1);
     Eigen::SelfAdjointEigenSolver<Eigen::MatrixXf> es(cov);
-    // 特征值升序，取最大的 D 个对应特征向量。
+    // 鐗瑰緛鍊煎崌搴忥紝鍙栨渶澶х殑 D 涓搴旂壒寰佸悜閲忋€?
     mean.assign(mu.data(), mu.data() + W);
     comps.assign(static_cast<size_t>(D) * W, 0.0f);
     for (int d = 0; d < D; ++d) {
-        int idx = W - 1 - d;  // 第 d 大
+        int idx = W - 1 - d;  // 绗?d 澶?
         Eigen::VectorXf v = es.eigenvectors().col(idx);
         for (int w = 0; w < W; ++w) comps[static_cast<size_t>(d) * W + w] = v[w];
     }
     Eigen::MatrixXf compMat(D, W);
     for (int d = 0; d < D; ++d)
         for (int w = 0; w < W; ++w) compMat(d, w) = comps[static_cast<size_t>(d) * W + w];
-    // 行优先存储投影 (N*D,)，与下游按 proj[n*D+d] 访问一致。
+    // 琛屼紭鍏堝瓨鍌ㄦ姇褰?(N*D,)锛屼笌涓嬫父鎸?proj[n*D+d] 璁块棶涓€鑷淬€?
     Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> projected =
         centered * compMat.transpose();
     proj.assign(projected.data(), projected.data() + projected.size());
 }
 
-// KMeans++ 播种 + Lloyd 迭代，用于 KMeans 法及 GMM 初始化。
+// KMeans++ 鎾 + Lloyd 杩唬锛岀敤浜?KMeans 娉曞強 GMM 鍒濆鍖栥€?
 void kmeans(const std::vector<float>& X, int N, int D, int k,
             std::vector<float>& centers, std::vector<int>& labels, int iters = 20, int seed = 0) {
     std::mt19937 rng(seed);
@@ -49,7 +49,7 @@ void kmeans(const std::vector<float>& X, int N, int D, int k,
         for (int d = 0; d < D; ++d) { float diff = X[static_cast<size_t>(n) * D + d] - c[d]; s += diff * diff; }
         return s;
     };
-    // kmeans++ 播种
+    // kmeans++ 鎾
     std::uniform_int_distribution<int> uni(0, N - 1);
     int first = uni(rng);
     for (int d = 0; d < D; ++d) centers[d] = X[static_cast<size_t>(first) * D + d];
@@ -90,11 +90,11 @@ void kmeans(const std::vector<float>& X, int N, int D, int k,
     }
 }
 
-// GMM EM（diag 协方差），返回 means/variances/weights/labels 与对数似然。
+// GMM EM锛坉iag 鍗忔柟宸級锛岃繑鍥?means/variances/weights/labels 涓庡鏁颁技鐒躲€?
 bool gmm_em(const std::vector<float>& X, int N, int D, int k,
             std::vector<float>& means, std::vector<float>& vars, std::vector<float>& weights,
             std::vector<int>& labels, double& ll, int seed = 0) {
-    // 多次 kmeans 初始化选最小惯量，得到分离良好的初始中心（缓解 EM 局部最优）。
+    // 澶氭 kmeans 鍒濆鍖栭€夋渶灏忔儻閲忥紝寰楀埌鍒嗙鑹ソ鐨勫垵濮嬩腑蹇冿紙缂撹В EM 灞€閮ㄦ渶浼橈級銆?
     float best_inertia = 1e30f;
     for (int s = 0; s < 5; ++s) {
         std::vector<float> tc; std::vector<int> tl;
@@ -136,7 +136,7 @@ bool gmm_em(const std::vector<float>& X, int N, int D, int k,
             total_ll += maxlp + std::log(sum);
         }
         ll = total_ll;
-        // M 步
+        // M 姝?
         std::vector<float> nk(k, 0.0f);
         for (int n = 0; n < N; ++n)
             for (int c = 0; c < k; ++c) nk[c] += resp[static_cast<size_t>(n) * k + c];
@@ -172,14 +172,14 @@ bool gmm_em(const std::vector<float>& X, int N, int D, int k,
     return true;
 }
 
-// Bayesian GMM（diag）：以 EM 拟合 + Dirichlet 过程先验剪枝弱分量（自动确定簇数），
-// 对应 sklearn BayesianGaussianMixture(diag, dirichlet_process, weight_concentration_prior=1e-2)
-// 的功能等价（predict 用 means/variances/weights，与 GMM 一致）。
+// Bayesian GMM锛坉iag锛夛細浠?EM 鎷熷悎 + Dirichlet 杩囩▼鍏堥獙鍓灊寮卞垎閲忥紙鑷姩纭畾绨囨暟锛夛紝
+// 瀵瑰簲 sklearn BayesianGaussianMixture(diag, dirichlet_process, weight_concentration_prior=1e-2)
+// 鐨勫姛鑳界瓑浠凤紙predict 鐢?means/variances/weights锛屼笌 GMM 涓€鑷达級銆?
 bool bayes_em(const std::vector<float>& X, int N, int D, int k,
               std::vector<float>& means, std::vector<float>& vars, std::vector<float>& weights,
               std::vector<int>& labels, double& ll) {
     if (!gmm_em(X, N, D, k, means, vars, weights, labels, ll, 0)) return false;
-    // Dirichlet 过程效应：剪掉几乎无样本的分量（浓度先验 1e-2 很小 -> 弱分量被 prune）。
+    // Dirichlet 杩囩▼鏁堝簲锛氬壀鎺夊嚑涔庢棤鏍锋湰鐨勫垎閲忥紙娴撳害鍏堥獙 1e-2 寰堝皬 -> 寮卞垎閲忚 prune锛夈€?
     std::vector<double> nk(k, 0.0);
     for (int n = 0; n < N; ++n) nk[labels[n]] += 1.0;
     const double alpha0 = 1e-2;
@@ -200,6 +200,27 @@ bool bayes_em(const std::vector<float>& X, int N, int D, int k,
     means = nm; vars = nv; weights = nw;
     for (int n = 0; n < N; ++n) labels[n] = remap[labels[n]] >= 0 ? remap[labels[n]] : 0;
     return true;
+}
+
+// 卤max_lag 閲囨牱骞崇Щ涓嬬殑鏈€澶т綑寮︾浉浼煎害锛堝榻?Python _shifted_cosine_similarity锛屾姉宄板€兼姈鍔級銆?
+float shifted_cosine(const float* a, const float* b, int W, int max_lag = 1) {
+    float best = -1.0f;
+    for (int lag = -max_lag; lag <= max_lag; ++lag) {
+        int a0 = lag > 0 ? lag : 0;
+        int b0 = lag < 0 ? -lag : 0;
+        int len = W - std::abs(lag);
+        if (len <= 0) continue;
+        float dot = 0, na = 0, nb = 0;
+        for (int i = 0; i < len; ++i) {
+            float av = a[a0 + i], bv = b[b0 + i];
+            dot += av * bv; na += av * av; nb += bv * bv;
+        }
+        float denom = std::sqrt(na) * std::sqrt(nb);
+        if (denom <= 1e-9f) continue;
+        float sim = dot / denom;
+        if (sim > best) best = sim;
+    }
+    return best;
 }
 
 }  // namespace
@@ -252,7 +273,7 @@ FitResult fit_model(const std::vector<float>& features, int N, int W,
         centers = means;
     }
 
-    // 有效簇 + 按波形幅值排序。
+    // 鏈夋晥绨?+ 鎸夋尝褰㈠箙鍊兼帓搴忋€?
     std::vector<int> cnt(K, 0);
     for (int l : labels) cnt[l]++;
     std::vector<int> valid;
@@ -269,7 +290,7 @@ FitResult fit_model(const std::vector<float>& features, int N, int W,
     };
     std::sort(valid.begin(), valid.end(), [&](int a, int b) { return amp(a) > amp(b); });
 
-    // 反投影中心回原始波形空间：raw = mean + center @ comps。
+    // 鍙嶆姇褰变腑蹇冨洖鍘熷娉㈠舰绌洪棿锛歳aw = mean + center @ comps銆?
     auto inverse = [&](int c) {
         std::vector<float> raw(W);
         for (int w = 0; w < W; ++w) {
@@ -281,30 +302,60 @@ FitResult fit_model(const std::vector<float>& features, int N, int W,
         return raw;
     };
 
+    // 姣忕皣妯℃澘鐢ㄣ€屽師濮嬫尝褰㈢┖闂寸皣鍧囧€笺€嶏紙鐩存帴骞冲潎鎴愬憳娉㈠舰锛屼笉渚濊禆 PCA 鍩猴紝璺?refit 绋冲畾锛夈€?
+    std::vector<std::vector<float>> nc(K);
+    std::vector<float> ncn(K, 0.0f);
+    for (int c : valid) {
+        nc[c].assign(W, 0.0f);
+        int cnt_c = 0;
+        for (int n = 0; n < N; ++n) {
+            if (labels[n] != c) continue;
+            for (int w = 0; w < W; ++w) nc[c][w] += features[static_cast<size_t>(n) * W + w];
+            cnt_c++;
+        }
+        if (cnt_c > 0) for (int w = 0; w < W; ++w) nc[c][w] /= cnt_c;
+        float s = 0; for (float v : nc[c]) s += v * v;
+        ncn[c] = std::sqrt(s);
+    }
+
+    // fit 鍐呭悎骞惰繃鍒嗚瀛愮皣锛堜綅绉讳綑寮︹墺0.95 + 骞呭€兼瘮鈮?.80锛夛細鍚岀粍鍏变韩涓€涓?uid銆?
+    std::vector<int> group(K, -1);
+    int ng = 0;
+    for (int c : valid) {
+        if (group[c] >= 0) continue;
+        group[c] = ng;
+        for (int c2 : valid) {
+            if (group[c2] >= 0) continue;
+            float hi = std::max(ncn[c], ncn[c2]), lo = std::min(ncn[c], ncn[c2]);
+            if (hi <= 1e-9f || lo / hi < 0.80f) continue;
+            if (shifted_cosine(nc[c].data(), nc[c2].data(), W) >= 0.90f) group[c2] = ng;
+        }
+        ng++;
+    }
+
+    // 姣忕粍瀵归綈绱Н unit 妯℃澘锛堜綅绉讳綑寮︹墺0.90 + 骞呭€兼瘮鈮?.80锛夛細澶嶇敤鏃?uid 鎴栨柊寤恒€?
     std::vector<int32_t> comp_uid(K, 0);
     std::vector<int32_t> used;
     auto is_used = [&](int32_t u) { return std::find(used.begin(), used.end(), u) != used.end(); };
-    for (int c : valid) {
-        std::vector<float> nc = inverse(c);
-        float ncn = 0; for (float v : nc) ncn += v * v; ncn = std::sqrt(ncn);
+    std::vector<int32_t> group_uid(ng, -1);
+    for (int g = 0; g < ng; ++g) {
+        int rep = -1;
+        for (int c : valid) if (group[c] == g) { rep = c; break; }
         int32_t best_uid = -1; float best_cos = -1.0f;
         for (const auto& uc : prev_centers) {
             if (is_used(uc.first)) continue;
-            float ocn = 0; for (float v : uc.second) ocn += v * v; ocn = std::sqrt(ocn);
-            float denom = ncn * ocn;
-            if (denom <= 1e-9f) continue;
-            float dot = 0;
-            for (int w = 0; w < W; ++w) dot += nc[w] * uc.second[w];
-            float cos = dot / denom;
+            // 璺?refit 涓嶇敤骞呭€兼瘮锛圥CA 鍩哄彉鍖栬嚧閲嶅缓骞呭€兼紓绉伙級锛屼粎浣嶇Щ浣欏鸡銆?
+            float cos = shifted_cosine(nc[rep].data(), uc.second.data(), W);
             if (cos > best_cos) { best_cos = cos; best_uid = uc.first; }
         }
-        if (best_uid >= 0 && best_cos >= 0.90f) {
-            comp_uid[c] = best_uid; used.push_back(best_uid);
+        if (best_uid >= 0 && best_cos >= 0.85f) {
+            group_uid[g] = best_uid; used.push_back(best_uid);
         } else {
             while (is_used(next_uid)) next_uid++;
-            comp_uid[c] = next_uid; used.push_back(next_uid); next_uid++;
+            group_uid[g] = next_uid; used.push_back(next_uid); next_uid++;
         }
     }
+    for (int c : valid) comp_uid[c] = group_uid[group[c]];
 
     ModelParams& p = res.params;
     p.method = method; p.W = W; p.D = D; p.K = K; p.ready = true;
@@ -313,10 +364,16 @@ FitResult fit_model(const std::vector<float>& features, int N, int W,
     p.means = means; p.variances = vars; p.weights = weights; p.centers = centers;
     p.comp_uid = comp_uid;
     p.reject_radius = (method == ClusterMethod::Kmeans) ? 1.0f : confidence;
-    for (int c : valid) res.unit_centers.emplace_back(comp_uid[c], inverse(c));
+    // 姣忎釜 uid 鍙瓨涓€涓ā鏉匡紙鍚堝苟缁勫彇浠ｈ〃绨囨尝褰級锛屼緵绱Н瀵归綈銆?
+    for (int g = 0; g < ng; ++g) {
+        int rep = -1;
+        for (int c : valid) if (group[c] == g) { rep = c; break; }
+        res.unit_centers.emplace_back(group_uid[g], nc[rep]);
+    }
     res.next_uid = next_uid;
     res.ok = true;
     return res;
 }
 
 }  // namespace sorter
+

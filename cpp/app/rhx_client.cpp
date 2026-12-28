@@ -298,6 +298,24 @@ void RhxClient::recv_loop() {
                 buffer.erase(0, drop);
                 continue;
             }
+            // 时间戳合理性校验（对齐 Python _timestamps_plausible）：≥95% 相邻帧 +1，
+            // 否则是假魔数/错布局（时间戳落在采样字上），丢弃重同步，避免解析错位垃圾。
+            {
+                const unsigned char* pp = reinterpret_cast<const unsigned char*>(buffer.data()) + 4;
+                const int fb = 4 + 2 * words_per_frame_;
+                int ok = 0; uint32_t prev_ts = 0;
+                for (int f = 0; f < kFramesPerBlock; ++f) {
+                    uint32_t ts; std::memcpy(&ts, pp + static_cast<size_t>(f) * fb, 4);
+                    if (f > 0 && static_cast<uint32_t>(ts - prev_ts) == 1) ok++;
+                    prev_ts = ts;
+                }
+                if (ok < 0.95 * (kFramesPerBlock - 1)) {
+                    size_t idx = buffer.find(std::string(reinterpret_cast<const char*>(&kWaveMagic), 4), 1);
+                    size_t drop = (idx == std::string::npos) ? buffer.size() - 3 : idx;
+                    buffer.erase(0, drop);
+                    continue;
+                }
+            }
             // 解析帧：timestamp_start = 第一帧 timestamp；提取 HIGH 槽位。
             const unsigned char* p = reinterpret_cast<const unsigned char*>(buffer.data()) + 4;
             uint32_t ts0;

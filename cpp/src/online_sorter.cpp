@@ -36,7 +36,8 @@ bool ChannelModel::begin_fit(std::vector<float>& snapshot, int& N, int& W,
     snapshot.clear();
     snapshot.reserve(static_cast<size_t>(N) * W);
     for (const auto& w : buffer_) snapshot.insert(snapshot.end(), w.begin(), w.end());
-    prev = unit_centers_;
+    prev.clear();
+    for (const auto& kv : unit_templates_) prev.emplace_back(kv.first, kv.second);
     next_uid = next_uid_;
     return true;
 }
@@ -46,7 +47,7 @@ void ChannelModel::apply_fit(const FitResult& res) {
     if (res.ok) {
         params_ = res.params;
         classifier_.set_params(res.params);
-        unit_centers_ = res.unit_centers;
+        for (const auto& uc : res.unit_centers) unit_templates_[uc.first] = uc.second;
         next_uid_ = res.next_uid;
     }
     inflight_ = false;

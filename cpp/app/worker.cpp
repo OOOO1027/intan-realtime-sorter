@@ -40,21 +40,23 @@ int64_t Worker::artifacts_suppressed() const {
 
 std::vector<float> Worker::build_thresholds(int num_channels) {
     if (!auto_threshold_) return std::vector<float>(num_channels, threshold_.load());
-    // 自动阈值：每通道噪声 MAD × 3.5（与 Python 一致）。
+    // 自动阈值：复用面板单通道同款 NSD（12000 点单次 MAD、平均中位数）× 倍数（默认 3.5）。
+    auto med_of = [](std::vector<float>& v) {
+        std::sort(v.begin(), v.end());
+        size_t n = v.size();
+        return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+    };
     std::vector<float> thr(num_channels, -50.0f);
     for (int ch = 0; ch < num_channels; ++ch) {
-        auto tr = state_->channel_trace(ch, 4000);
+        auto tr = state_->channel_trace(ch, 12000);
         if (tr.size() < 64) { thr[ch] = threshold_.load(); continue; }
         std::vector<float> s = tr;
-        std::sort(s.begin(), s.end());
-        float med = s[s.size() / 2];
+        float med = med_of(s);
         std::vector<float> dev(s.size());
         for (size_t i = 0; i < s.size(); ++i) dev[i] = std::fabs(s[i] - med);
-        std::sort(dev.begin(), dev.end());
-        float mad = dev[dev.size() / 2];
-        float sigma = 1.4826f * mad;
+        float sigma = 1.4826f * med_of(dev);  // NSD，与面板噪声σ同源
         float t = -threshold_multiplier_.load() * sigma;
-        thr[ch] = std::max(-500.0f, std::min(-5.0f, t));
+        thr[ch] = std::min(-5.0f, t);  // 不设幅值上限，仅保留 5µV 下限
     }
     return thr;
 }

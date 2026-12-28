@@ -192,6 +192,8 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
         {"spikes", QStringLiteral("检测 Spike 数")},
         {"units", QStringLiteral("已分选单元")},
         {"rate", QStringLiteral("发放率")},
+        {"mad", QStringLiteral("MAD")},
+        {"threshold", QStringLiteral("阈值")},
         {"noise", QStringLiteral("噪声 σ")},
         {"std", QStringLiteral("波形标准差")},
         {"amplitude", QStringLiteral("波形幅值")},
@@ -375,24 +377,32 @@ void SingleChannelPanel::refresh() {
     // 噪声/标准差/幅值来自连续 trace（与原版一致：末尾 12000 点隔 8 抽样）。
     auto ts = state_->channel_trace(channel_, 12000);
     std::vector<float> sub;
-    for (size_t i = 0; i < ts.size(); i += 8) sub.push_back(ts[i]);
-    float noise = 0.0f, stdv = 0.0f, amp = 0.0f;
+    for (size_t i = 0; i < ts.size(); i += 1) sub.push_back(ts[i]);  // 去掉抽稀，全量
+    float noise = 0.0f, stdv = 0.0f, amp = 0.0f, mad = 0.0f;
     bool has = !sub.empty();
     if (has) {
+        auto med_of = [](std::vector<float>& v) {
+            std::sort(v.begin(), v.end());
+            size_t n = v.size();
+            return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);  // 对齐 np.median
+        };
         std::vector<float> s = sub;
-        std::sort(s.begin(), s.end());
-        float med = s[s.size() / 2];
+        float med = med_of(s);
         std::vector<float> dev(s.size());
         for (size_t i = 0; i < s.size(); ++i) dev[i] = std::fabs(s[i] - med);
-        std::sort(dev.begin(), dev.end());
-        noise = 1.4826f * dev[dev.size() / 2];
+        mad = med_of(dev);
+        noise = 1.4826f * mad;
         double mean = 0; for (float v : sub) mean += v; mean /= sub.size();
         double sq = 0; for (float v : sub) sq += (v - mean) * (v - mean);
         stdv = static_cast<float>(std::sqrt(sq / sub.size()));
         std::vector<float> ax(sub.size());
         for (size_t i = 0; i < sub.size(); ++i) ax[i] = std::fabs(sub[i]);
         std::sort(ax.begin(), ax.end());
-        amp = ax[static_cast<size_t>(0.99 * (ax.size() - 1))];
+        double rank = 0.99 * (ax.size() - 1);  // 对齐 np.percentile 线性插值
+        size_t lo = static_cast<size_t>(rank);
+        double frac = rank - lo;
+        amp = lo + 1 < ax.size() ? static_cast<float>(ax[lo] + frac * (ax[lo + 1] - ax[lo]))
+                                 : ax[lo];
     }
     stat_values_["spikes"]->setText(QString::number(state_->channel_spike_count(channel_)));
     {
@@ -402,6 +412,8 @@ void SingleChannelPanel::refresh() {
         stat_values_["units"]->setText(QString::number(sorted_units));
     }
     stat_values_["rate"]->setText(QString("%1 Hz").arg(state_->channel_rate(channel_), 0, 'f', 1));
+    stat_values_["mad"]->setText(has ? QString("%1 µV").arg(mad, 0, 'f', 1) : QStringLiteral("—"));
+    stat_values_["threshold"]->setText(QString("%1 µV").arg(state_->channel_threshold(channel_, threshold_), 0, 'f', 1));
     stat_values_["noise"]->setText(has ? QString("%1 µV").arg(noise, 0, 'f', 1) : QStringLiteral("—"));
     stat_values_["std"]->setText(has ? QString("%1 µV").arg(stdv, 0, 'f', 1) : QStringLiteral("—"));
     stat_values_["amplitude"]->setText(has ? QString("%1 µV").arg(amp, 0, 'f', 1) : QStringLiteral("—"));

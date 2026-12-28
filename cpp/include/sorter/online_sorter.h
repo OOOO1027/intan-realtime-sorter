@@ -22,9 +22,9 @@ namespace sorter {
 struct SorterConfig {
     ClusterMethod method = ClusterMethod::Gmm;
     int max_units = 4;
-    int window = 192;
-    int min_samples = 16;
-    int refit_every = 96;
+    int window = 512;        // 大窗聚类更稳，避免小窗 unit 漂移膨胀
+    int min_samples = 64;
+    int refit_every = 256;
     float confidence = 0.55f;
     int fit_threads = 4;
     DetectorParams detector;
@@ -52,7 +52,7 @@ private:
     bool inflight_ = false;
     ModelParams params_;
     RollingModel classifier_;
-    std::vector<UnitCenter> unit_centers_;
+    std::unordered_map<int32_t, std::vector<float>> unit_templates_;  // 累积 uid->模板（跨 refit 稳定对齐）
     int32_t next_uid_ = 1;
     int W_ = 0;
 };

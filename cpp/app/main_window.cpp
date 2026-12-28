@@ -100,7 +100,7 @@ void MainWindow::setup_ui() {
 
     ctrl->addWidget(new QLabel(QStringLiteral("阈值："), control_bar));
     threshold_mode_combo_ = new QComboBox(control_bar);
-    threshold_mode_combo_->addItem(QStringLiteral("MAD倍数"), 0);
+    threshold_mode_combo_->addItem(QStringLiteral("NSD倍数"), 0);
     threshold_mode_combo_->addItem(QStringLiteral("固定值"), 1);
     threshold_mode_combo_->setMinimumWidth(80);
     connect(threshold_mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -112,8 +112,8 @@ void MainWindow::setup_ui() {
     multiplier_spin_->setSingleStep(0.5);
     multiplier_spin_->setDecimals(1);
     multiplier_spin_->setValue(3.5);
-    multiplier_spin_->setSuffix(QStringLiteral(" ×MAD"));
-    multiplier_spin_->setToolTip(QStringLiteral("自动阈值 = 倍数 × 每通道噪声 MAD"));
+    multiplier_spin_->setSuffix(QStringLiteral(" ×NSD"));
+    multiplier_spin_->setToolTip(QStringLiteral("自动阈值 = 倍数 × 每通道噪声标准差 NSD"));
     connect(multiplier_spin_->findChild<QLineEdit*>(), &QLineEdit::returnPressed, this, [this] {
         on_multiplier_changed(multiplier_spin_->value());
         multiplier_spin_->clearFocus();
@@ -390,7 +390,7 @@ void MainWindow::on_threshold_mode_changed(int index) {
 
 void MainWindow::on_multiplier_changed(double v) {
     worker_->set_threshold_multiplier(static_cast<float>(v));
-    show_toast(QStringLiteral("阈值倍数修改成功：%1 ×MAD").arg(v, 0, 'f', 1));
+    show_toast(QStringLiteral("阈值倍数修改成功：%1 ×NSD").arg(v, 0, 'f', 1));
 }
 
 void MainWindow::on_artifact_toggled(bool on) {

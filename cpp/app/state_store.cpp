@@ -11,6 +11,32 @@ int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+// 迭代 MAD 稳健噪声 σ（对齐 Python _robust_noise_sigma）。
+float robust_sigma_uv(std::vector<float> x) {
+    if (x.empty()) return 0.0f;
+    auto median = [](std::vector<float>& v) {
+        std::sort(v.begin(), v.end());
+        size_t n = v.size();
+        return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+    };
+    float med = median(x);
+    std::vector<float> dev(x.size());
+    for (size_t i = 0; i < x.size(); ++i) dev[i] = std::fabs(x[i] - med);
+    float sigma = 1.4826f * median(dev);
+    for (int it = 0; it < 3; ++it) {
+        if (sigma <= 1e-6f) break;
+        std::vector<float> kept;
+        for (float v : x) if (std::fabs(v - med) < 3.0f * sigma) kept.push_back(v);
+        if (kept.size() < std::max<size_t>(64, x.size() / 2)) break;
+        x = kept;
+        med = median(x);
+        std::vector<float> d2(x.size());
+        for (size_t i = 0; i < x.size(); ++i) d2[i] = std::fabs(x[i] - med);
+        sigma = 1.4826f * median(d2);
+    }
+    return sigma;
+}
 }  // namespace
 
 void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips) {
@@ -69,6 +95,17 @@ float StateStore::channel_threshold(int ch, float fallback) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = thresholds_.find(ch);
     return it == thresholds_.end() ? fallback : it->second;
+}
+
+float StateStore::channel_noise_sigma(int ch, int window) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = trace_.find(ch);
+    if (it == trace_.end()) return 0.0f;
+    const auto& tr = it->second;
+    size_t start = tr.size() > static_cast<size_t>(window) ? tr.size() - window : 0;
+    std::vector<float> x;
+    for (size_t i = start; i < tr.size(); ++i) x.push_back(tr[i]);
+    return robust_sigma_uv(x);
 }
 
 std::map<int, int64_t> StateStore::channel_unit_counts(int ch) const {
@@ -131,48 +168,32 @@ GlobalStats StateStore::compute_stats() const {
     s.total_channels = num_channels_;
     s.total_spikes = total_spikes_;
     // 与原版一致：每通道连续波形稳健噪声 σ（迭代 MAD）+ |波形| 99 分位幅值。
-    auto robust_sigma = [](std::vector<float> x) {
-        if (x.empty()) return 0.0f;
-        auto median = [](std::vector<float>& v) {
-            std::sort(v.begin(), v.end());
-            return v[v.size() / 2];
-        };
-        float med = median(x);
-        std::vector<float> dev(x.size());
-        for (size_t i = 0; i < x.size(); ++i) dev[i] = std::fabs(x[i] - med);
-        float sigma = 1.4826f * median(dev);
-        for (int it = 0; it < 3; ++it) {
-            if (sigma <= 1e-6f) break;
-            std::vector<float> kept;
-            for (float v : x) if (std::fabs(v - med) < 3.0f * sigma) kept.push_back(v);
-            if (kept.size() < std::max<size_t>(64, x.size() / 2)) break;
-            x = kept;
-            med = median(x);
-            std::vector<float> d2(x.size());
-            for (size_t i = 0; i < x.size(); ++i) d2[i] = std::fabs(x[i] - med);
-            sigma = 1.4826f * median(d2);
-        }
-        return sigma;
-    };
     std::vector<float> noises, amps;
     for (int ch = 0; ch < num_channels_; ++ch) {
         auto it = trace_.find(ch);
         if (it == trace_.end() || it->second.empty()) continue;
-        s.valid_channels++;
         std::vector<float> x;
         const auto& tr = it->second;
         size_t start = tr.size() > 12000 ? tr.size() - 12000 : 0;  // 最近 12000 点（0.4s）
-        for (size_t i = start; i < tr.size(); i += 8) x.push_back(tr[i]);  // stride8 抽稀
-        noises.push_back(robust_sigma(x));
+        for (size_t i = start; i < tr.size(); i += 1) x.push_back(tr[i]);  // 去掉抽稀，全量
+        float sig = robust_sigma_uv(x);
+        if (sig <= 1e-6f) continue;  // 排除死通道（噪声≈0），不计入全局统计/有效通道
+        s.valid_channels++;
+        noises.push_back(sig);
         std::vector<float> ax(x.size());
         for (size_t i = 0; i < x.size(); ++i) ax[i] = std::fabs(x[i]);
         std::sort(ax.begin(), ax.end());
-        amps.push_back(ax[static_cast<size_t>(0.99 * (ax.size() - 1))]);
+        double rank = 0.99 * (ax.size() - 1);  // 对齐 np.percentile 线性插值
+        size_t lo = static_cast<size_t>(rank);
+        double frac = rank - lo;
+        amps.push_back(lo + 1 < ax.size() ? static_cast<float>(ax[lo] + frac * (ax[lo + 1] - ax[lo]))
+                                          : ax[lo]);
     }
     auto median = [](std::vector<float> v) {
         if (v.empty()) return 0.0f;
         std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
+        size_t n = v.size();
+        return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);  // 对齐 np.median
     };
     float med_noise = median(noises);
     s.global_noise = med_noise;

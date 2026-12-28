@@ -57,6 +57,7 @@ public:
     // 每通道实际检波阈值（worker 写入，MAD 模式为逐通道 MAD×倍数），画阈值线用。
     void set_channel_threshold(int ch, float uv);
     float channel_threshold(int ch, float fallback) const;
+    float channel_noise_sigma(int ch, int window) const;
     int64_t channel_spike_count(int ch) const;
     // 各 unit 累计计数（自清除以来），unit 小窗「数量」用此累加，总和=通道 spike 总数。
     std::map<int, int64_t> channel_unit_counts(int ch) const;
