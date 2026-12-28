@@ -18,16 +18,9 @@
 namespace app {
 
 // ---- TracePlot ----
-TracePlot::TracePlot(QWidget* parent) : QWidget(parent) { setFixedHeight(78); }
+TracePlot::TracePlot(QWidget* parent) : QWidget(parent) { setFixedHeight(120); }  // 固定高度，避免随刻度自适应导致布局向下撑开
 void TracePlot::set_trace(std::vector<float> trace, float threshold) {
     trace_ = std::move(trace); threshold_ = threshold;
-    float max_abs = 0.0f;
-    for (float v : trace_) max_abs = std::max(max_abs, std::fabs(v));
-    float scale, step;
-    if (max_abs <= 100.0f) { scale = std::max(10.0f, std::ceil(max_abs / 10.0f) * 10.0f); step = 10.0f; }
-    else { scale = std::ceil(max_abs / 100.0f) * 100.0f; step = 100.0f; }
-    int ticks = static_cast<int>(2 * scale / step) + 1;
-    setFixedHeight(std::max(78, ticks * 7 + 12));  // 高度随刻度数自适应
     update();
 }
 void TracePlot::paintEvent(QPaintEvent*) {
