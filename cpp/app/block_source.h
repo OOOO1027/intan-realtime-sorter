@@ -28,6 +28,8 @@ public:
 
     // 可选：接收缓冲（仅 TCP 源有意义）。
     virtual void set_recv_buffer_bytes(int /*bytes*/) {}
+    // 可选：清除时重置丢帧计数。
+    virtual void reset_dropped() {}
 };
 
 }  // namespace app

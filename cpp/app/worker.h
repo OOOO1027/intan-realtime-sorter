@@ -26,6 +26,8 @@ public:
 
     bool start();
     void stop();
+    // 清除数据：重置分选器内部状态 + 重启预热 + 清零丢帧（状态仓由调用方 clear）。
+    void reset_data();
     bool running() const { return running_; }
     std::string status() const { return status_; }
     void set_threshold(float uv) { threshold_ = uv; }
@@ -52,6 +54,7 @@ private:
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_{false};
+    std::atomic<bool> reset_requested_{false};
     std::string status_;
     std::atomic<float> threshold_{-50.0f};
     std::atomic<bool> auto_threshold_{false};

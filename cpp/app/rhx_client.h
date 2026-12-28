@@ -55,6 +55,7 @@ public:
     double sample_rate() const override { return sample_rate_; }
     int num_channels() const override { return num_channels_; }
     int64_t dropped() const override { return dropped_.load(); }
+    void reset_dropped() override { dropped_.store(0); }
     void set_recv_buffer_bytes(int bytes) override { cfg_.recv_buffer_bytes = bytes; }
 
 private:

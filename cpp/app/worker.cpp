@@ -84,11 +84,25 @@ void Worker::stop() {
     running_ = false;
 }
 
+void Worker::reset_data() {
+    {
+        std::lock_guard<std::mutex> lk(sorter_mtx_);
+        if (sorter_) sorter_->reset();  // 清模型/模板/unit 编号/检波器尾缓冲
+    }
+    if (source_) source_->reset_dropped();
+    reset_requested_.store(true);  // 循环下一轮重置预热与阈值计数
+}
+
 void Worker::loop() {
     int counter = 0;
     int64_t samples_seen = 0;
     std::vector<float> thr;
     while (!stop_) {
+        if (reset_requested_.exchange(false)) {  // 清除后重新预热/重估阈值
+            counter = 0;
+            samples_seen = 0;
+            thr.clear();
+        }
         auto blocks = source_->poll_waveform_blocks(32);
         if (blocks.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
         for (const auto& blk : blocks) {

@@ -332,7 +332,10 @@ void MainWindow::show_toast(const QString& text, bool success, int duration_ms) 
     toast_timer_->start(duration_ms);
 }
 
-void MainWindow::on_clear_clicked() { state_->clear(); }
+void MainWindow::on_clear_clicked() {
+    state_->clear();
+    if (worker_) worker_->reset_data();
+}
 
 void MainWindow::on_source_changed(int index) {
     auto mode = static_cast<SourceMode>(source_combo_->itemData(index).toInt());
