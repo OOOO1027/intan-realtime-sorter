@@ -445,8 +445,9 @@ void RowViewPanel::on_grid_changed(int index) {
     apply_filter();
 }
 
-// 热图点击（对齐 Python _on_channel_clicked）：普通点击增减选择，Shift+点击单选。
+// 热图点击（对齐 Python _on_channel_clicked）：普通点击在当前显示集上增减，Shift+点击单选。
 void RowViewPanel::on_heatmap_clicked(int ch, bool shift) {
+    if (!click_select_) clicked_channels_ = shown_;  // 进入点选模式：从当前显示集开始
     if (shift) {
         clicked_channels_ = {ch};
     } else {
@@ -499,6 +500,7 @@ void RowViewPanel::apply_filter() {
         int n = std::min(grid_size_, state_->num_channels());
         for (int i = 0; i < n; ++i) shown.push_back(i);
     }
+    shown_ = shown;
     heatmap_->set_active(shown);
 }
 

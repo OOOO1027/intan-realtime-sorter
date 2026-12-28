@@ -146,6 +146,7 @@ private:
     bool sorted_only_ = false;
     bool click_select_ = false;
     std::vector<int> clicked_channels_;
+    std::vector<int> shown_;
 };
 
 }  // namespace app
