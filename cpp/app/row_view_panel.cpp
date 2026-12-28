@@ -4,6 +4,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QComboBox>
+#include <QStyleFactory>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
@@ -408,6 +409,7 @@ RowViewPanel::RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     header_row->addStretch(1);
     header_row->addWidget(new QLabel(QStringLiteral("网格通道："), right));
     grid_combo_ = new QComboBox(right);
+    grid_combo_->setStyle(QStyleFactory::create("windowsvista"));
     grid_combo_->addItem(QStringLiteral("16 通道"), 16);
     grid_combo_->addItem(QStringLiteral("32 通道"), 32);
     grid_combo_->setCurrentIndex(1);

@@ -2,6 +2,7 @@
 #include "theme.h"
 
 #include <QComboBox>
+#include <QStyleFactory>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
@@ -233,6 +234,7 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
     channel_combo_ = new QComboBox(right);
     channel_combo_->setMinimumWidth(200); channel_combo_->setMaximumWidth(280);
     channel_combo_->setMaxVisibleItems(20);
+    channel_combo_->setStyle(QStyleFactory::create("windowsvista"));  // Fusion 会忽略 maxVisibleItems
     for (int i = 0; i < state_->num_channels(); ++i)
         channel_combo_->addItem(QString("Ch-%1").arg(i, 3, 10, QChar('0')));
     connect(channel_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
