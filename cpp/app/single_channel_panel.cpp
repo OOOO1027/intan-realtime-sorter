@@ -182,6 +182,7 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
         "QWidget { background-color: %1; color: %2; }"
         "QLabel { background: transparent; color: %2; }"
         "QComboBox { background-color: #F5F5F5; color: #000000; border: 1px solid #ADADAD; border-radius: 4px; padding: 3px 8px; }"
+        "QComboBox QAbstractItemView { background-color: #F5F5F5; color: #000000; selection-background-color: #0067C0; selection-color: #FFFFFF; border: 1px solid #ADADAD; }"
         "QToolTip { color: #000000; background-color: #F5F5F5; border: 1px solid #ADADAD; padding: 3px 5px; }")
         .arg(theme::BG_PLOT, theme::PLOT_FG));
     auto* root = new QVBoxLayout(this);
@@ -231,6 +232,7 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
     ch_label->setStyleSheet(QString("color:%1; font-size:12px;").arg(theme::PLOT_MUTED));
     channel_combo_ = new QComboBox(right);
     channel_combo_->setMinimumWidth(200); channel_combo_->setMaximumWidth(280);
+    channel_combo_->setMaxVisibleItems(20);
     for (int i = 0; i < state_->num_channels(); ++i)
         channel_combo_->addItem(QString("Ch-%1").arg(i, 3, 10, QChar('0')));
     connect(channel_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),

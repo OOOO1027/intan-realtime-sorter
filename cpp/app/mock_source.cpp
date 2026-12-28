@@ -19,8 +19,25 @@ MockSource::MockSource(int num_channels, double sample_rate, int block_len)
     templates_ = {t1, t2};
 }
 
-void MockSource::start() { running_ = true; }
+bool MockSource::start(std::string& /*err*/) {
+    running_ = true;
+    last_emit_ = std::chrono::steady_clock::now();
+    return true;
+}
 void MockSource::stop() { running_ = false; }
+
+std::vector<sorter::WaveformBlock> MockSource::poll_waveform_blocks(int max_blocks) {
+    std::vector<sorter::WaveformBlock> out;
+    if (!running_) return out;
+    const auto block_dur = std::chrono::microseconds(
+        static_cast<int64_t>(T_ / sr_ * 1e6));
+    auto now = std::chrono::steady_clock::now();
+    while (static_cast<int>(out.size()) < max_blocks && now - last_emit_ >= block_dur) {
+        out.push_back(next_block());
+        last_emit_ += block_dur;
+    }
+    return out;
+}
 
 sorter::WaveformBlock MockSource::next_block() {
     sorter::WaveformBlock blk;

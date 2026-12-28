@@ -1,4 +1,5 @@
-// 采集工作线程：数据源(mock/RHX) -> C++ 分选器 -> 状态仓。
+// 采集工作线程：BlockSource(mock/RHX TCP/内嵌 FIFO) -> C++ 分选器 -> 状态仓。
+// 分选循环与数据源解耦，独立程序与 RHX 内嵌模块共用同一份循环。
 #ifndef APP_WORKER_H
 #define APP_WORKER_H
 
@@ -9,24 +10,23 @@
 #include <thread>
 #include <vector>
 
-#include "mock_source.h"
-#include "rhx_client.h"
+#include "block_source.h"
 #include "state_store.h"
 #include "sorter/online_sorter.h"
 
 namespace app {
 
+// 保留供界面数据源下拉使用（Worker 本身不再依赖具体来源）。
 enum class SourceMode { Mock, Rhx };
 
 class Worker {
 public:
-    Worker(std::shared_ptr<StateStore> state, int num_channels, SourceMode mode = SourceMode::Rhx);
+    Worker(std::shared_ptr<StateStore> state, std::unique_ptr<BlockSource> source);
     ~Worker();
 
     bool start();
     void stop();
     bool running() const { return running_; }
-    SourceMode mode() const { return mode_; }
     std::string status() const { return status_; }
     void set_threshold(float uv) { threshold_ = uv; }
     float threshold() const { return threshold_; }
@@ -34,8 +34,8 @@ public:
     void set_auto_threshold(bool on) { auto_threshold_ = on; }
     void set_threshold_multiplier(float m) { threshold_multiplier_ = m; }
     void set_artifact_rejection(bool on);
-    void set_recv_buffer_mb(float mb) { rhx_.set_recv_buffer_bytes(static_cast<int>(mb * 1024 * 1024)); }
-    int64_t dropped() const { return rhx_.dropped(); }
+    void set_recv_buffer_mb(float mb) { source_->set_recv_buffer_bytes(static_cast<int>(mb * 1024 * 1024)); }
+    int64_t dropped() const { return source_->dropped(); }
     float latency_ms() const { return latency_ms_.load(); }
     int64_t artifacts_suppressed() const;
 
@@ -44,9 +44,7 @@ private:
     std::vector<float> build_thresholds(int num_channels);
 
     std::shared_ptr<StateStore> state_;
-    SourceMode mode_;
-    MockSource mock_;
-    RhxClient rhx_;
+    std::unique_ptr<BlockSource> source_;
     std::unique_ptr<sorter::OnlineSorter> sorter_;
     mutable std::mutex sorter_mtx_;
     sorter::ClusterMethod method_ = sorter::ClusterMethod::Gmm;

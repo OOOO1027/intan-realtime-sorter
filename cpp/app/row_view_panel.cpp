@@ -87,7 +87,7 @@ int HeatmapCanvas::channel_at(const QPoint& pos) const {
 void HeatmapCanvas::mousePressEvent(QMouseEvent* event) {
     if (event->button() != Qt::LeftButton) return;
     int ch = channel_at(event->pos());
-    if (ch >= 0) emit channelClicked(ch);
+    if (ch >= 0) emit channelClicked(ch, event->modifiers() & Qt::ShiftModifier);
 }
 
 void HeatmapCanvas::paintEvent(QPaintEvent*) {
@@ -368,18 +368,8 @@ RowViewPanel::RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     header->addWidget(summary_);
     ll->addLayout(header);
     heatmap_ = new HeatmapCanvas(state_, left);
-    connect(heatmap_, &HeatmapCanvas::channelClicked, this, &RowViewPanel::channelSelected);
+    connect(heatmap_, &HeatmapCanvas::channelClicked, this, &RowViewPanel::on_heatmap_clicked);
     ll->addWidget(heatmap_, 1);
-    auto* search_row = new QHBoxLayout();
-    search_ = new QLineEdit(left);
-    search_->setPlaceholderText(QStringLiteral("通道号/名称，如 0,5,17"));
-    connect(search_, &QLineEdit::returnPressed, this, &RowViewPanel::on_search);
-    auto* apply_btn = new QPushButton(QStringLiteral("筛选"), left);
-    apply_btn->setObjectName("PrimaryButton");
-    connect(apply_btn, &QPushButton::clicked, this, &RowViewPanel::on_search);
-    search_row->addWidget(search_, 1);
-    search_row->addWidget(apply_btn);
-    ll->addLayout(search_row);
     auto* quick = new QGridLayout();
     quick->setSpacing(6);
     auto* top16 = new QPushButton(QStringLiteral("Top16"), left);
@@ -444,11 +434,10 @@ RowViewPanel::RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent)
     apply_filter();
 }
 
-void RowViewPanel::on_search() { search_text_ = search_->text().trimmed(); top_n_ = 0; sorted_only_ = false; apply_filter(); }
-void RowViewPanel::on_top16() { top_n_ = 16; sorted_only_ = false; search_text_.clear(); search_->clear(); apply_filter(); }
-void RowViewPanel::on_top32() { top_n_ = 32; sorted_only_ = false; search_text_.clear(); search_->clear(); apply_filter(); }
-void RowViewPanel::on_sorted_only() { sorted_only_ = true; top_n_ = 0; search_text_.clear(); search_->clear(); apply_filter(); }
-void RowViewPanel::on_reset() { top_n_ = 0; sorted_only_ = false; search_text_.clear(); search_->clear(); apply_filter(); }
+void RowViewPanel::on_top16() { top_n_ = 16; sorted_only_ = false; click_select_ = false; apply_filter(); }
+void RowViewPanel::on_top32() { top_n_ = 32; sorted_only_ = false; click_select_ = false; apply_filter(); }
+void RowViewPanel::on_sorted_only() { sorted_only_ = true; top_n_ = 0; click_select_ = false; apply_filter(); }
+void RowViewPanel::on_reset() { top_n_ = 0; sorted_only_ = false; click_select_ = false; apply_filter(); }
 
 void RowViewPanel::on_grid_changed(int index) {
     grid_size_ = grid_combo_->itemData(index).toInt();
@@ -456,10 +445,36 @@ void RowViewPanel::on_grid_changed(int index) {
     apply_filter();
 }
 
+// 热图点击（对齐 Python _on_channel_clicked）：普通点击增减选择，Shift+点击单选。
+void RowViewPanel::on_heatmap_clicked(int ch, bool shift) {
+    if (shift) {
+        clicked_channels_ = {ch};
+    } else {
+        auto it = std::find(clicked_channels_.begin(), clicked_channels_.end(), ch);
+        if (it != clicked_channels_.end() && clicked_channels_.size() > 1) {
+            clicked_channels_.erase(it);
+        } else if (it == clicked_channels_.end()) {
+            clicked_channels_.push_back(ch);
+            if (static_cast<int>(clicked_channels_.size()) > grid_size_)
+                clicked_channels_.erase(clicked_channels_.begin());  // 满网格替换最旧
+        }
+    }
+    click_select_ = true;
+    top_n_ = 0; sorted_only_ = false;
+    apply_filter();
+}
+
 void RowViewPanel::apply_filter() {
     int n = state_->num_channels();
     std::vector<int> chans;
-    if (top_n_ > 0) {
+    if (click_select_) {
+        chans = clicked_channels_;
+        std::sort(chans.begin(), chans.end());
+        if (chans.size() == 1)
+            hint_->setText(QStringLiteral("已选通道 %1（Shift+点击可单选其他通道）").arg(chans[0]));
+        else
+            hint_->setText(QStringLiteral("已选热图方块：共 %1 通道（点击增减，Shift+点击单选）").arg(chans.size()));
+    } else if (top_n_ > 0) {
         std::vector<std::pair<float, int>> act;
         for (int ch = 0; ch < n; ++ch) act.emplace_back(state_->channel_rate(ch), ch);
         std::sort(act.begin(), act.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -474,18 +489,6 @@ void RowViewPanel::apply_filter() {
             if (has_unit) chans.push_back(ch);
         }
         hint_->setText(QStringLiteral("当前：已分选通道（%1）").arg(chans.size()));
-    } else if (!search_text_.isEmpty()) {
-        const auto parts = search_text_.split(',', Qt::SkipEmptyParts);
-        std::set<int> wanted;
-        for (const auto& p : parts) {
-            bool ok = false; int num = p.trimmed().toInt(&ok);
-            if (ok) wanted.insert(num);
-        }
-        for (int ch = 0; ch < n; ++ch) {
-            QString name = QString("Ch-%1").arg(ch, 3, 10, QChar('0'));
-            if (wanted.count(ch) || name.contains(search_text_, Qt::CaseInsensitive)) chans.push_back(ch);
-        }
-        hint_->setText(QStringLiteral("当前：筛选 %1 通道").arg(chans.size()));
     } else {
         hint_->setText(QStringLiteral("当前：默认前 %1 通道（0–%2）").arg(grid_size_).arg(grid_size_ - 1));
     }

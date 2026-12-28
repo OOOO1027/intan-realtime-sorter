@@ -369,4 +369,15 @@ void RhxClient::disconnect() {
     connected_ = false;
 }
 
+bool RhxClient::start(std::string& err) {
+    RhxMetadata meta;
+    if (!connect(meta, err)) return false;
+    std::vector<int> active(meta.num_channels);
+    for (int i = 0; i < meta.num_channels; ++i) active[i] = i;
+    if (!start_acquisition(active, err)) { disconnect(); return false; }
+    return true;
+}
+
+void RhxClient::stop() { disconnect(); }
+
 }  // namespace app

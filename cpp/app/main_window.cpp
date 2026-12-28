@@ -1,5 +1,7 @@
 #include "main_window.h"
+#include "mock_source.h"
 #include "multi_channel_panel.h"
+#include "rhx_client.h"
 #include "row_view_panel.h"
 #include "single_channel_panel.h"
 #include "theme.h"
@@ -25,7 +27,7 @@ namespace app {
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     state_ = std::make_shared<StateStore>(128);
-    worker_ = std::make_unique<Worker>(state_, 128);
+    worker_ = std::make_unique<Worker>(state_, std::make_unique<RhxClient>());
     setup_ui();
     load_settings();
     on_source_changed(source_combo_->currentIndex());  // 按保存的数据源重建 worker 并应用参数
@@ -175,10 +177,6 @@ void MainWindow::setup_ui() {
     tabs_->addTab(multi_, QStringLiteral("多通道视图"));
     tabs_->addTab(row_view_, QStringLiteral("逐通道视图"));
     tabs_->addTab(single_, QStringLiteral("单通道视图"));
-    connect(row_view_, &RowViewPanel::channelSelected, this, [this](int ch) {
-        single_->set_channel(ch);
-        tabs_->setCurrentWidget(single_);
-    });
     root->addWidget(tabs_, 1);
 
     // 状态栏
@@ -340,7 +338,10 @@ void MainWindow::on_source_changed(int index) {
     auto mode = static_cast<SourceMode>(source_combo_->itemData(index).toInt());
     bool was_running = worker_ && worker_->running();
     if (worker_) worker_->stop();
-    worker_ = std::make_unique<Worker>(state_, state_->num_channels(), mode);
+    std::unique_ptr<BlockSource> src;
+    if (mode == SourceMode::Mock) src = std::make_unique<MockSource>(state_->num_channels());
+    else src = std::make_unique<RhxClient>();
+    worker_ = std::make_unique<Worker>(state_, std::move(src));
     worker_->set_threshold(static_cast<float>(threshold_spin_->value()));
     worker_->set_sorter(method_, max_clusters_spin_->value());
     worker_->set_auto_threshold(threshold_mode_combo_->currentIndex() == 0);

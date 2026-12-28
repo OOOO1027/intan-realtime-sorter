@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "block_source.h"
 #include "sorter/types.h"
 
 namespace app {
@@ -33,7 +34,7 @@ struct RhxMetadata {
     std::string controller_type;
 };
 
-class RhxClient {
+class RhxClient : public BlockSource {
 public:
     explicit RhxClient(const RhxConfig& cfg = {});
     ~RhxClient();
@@ -42,15 +43,19 @@ public:
     void disconnect();
     bool connected() const { return connected_; }
 
+    // BlockSource：connect + 全通道 HIGH/spike 采集。
+    bool start(std::string& err) override;
+    void stop() override;
+
     // 开启 active 通道 HIGH 输出 + 全通道 spike，启动波形接收线程。
     bool start_acquisition(const std::vector<int>& active, std::string& err);
     void stop_acquisition();
 
-    std::vector<sorter::WaveformBlock> poll_waveform_blocks(int max_blocks);
-    double sample_rate() const { return sample_rate_; }
-    int num_channels() const { return num_channels_; }
-    int64_t dropped() const { return dropped_.load(); }
-    void set_recv_buffer_bytes(int bytes) { cfg_.recv_buffer_bytes = bytes; }
+    std::vector<sorter::WaveformBlock> poll_waveform_blocks(int max_blocks) override;
+    double sample_rate() const override { return sample_rate_; }
+    int num_channels() const override { return num_channels_; }
+    int64_t dropped() const override { return dropped_.load(); }
+    void set_recv_buffer_bytes(int bytes) override { cfg_.recv_buffer_bytes = bytes; }
 
 private:
     uintptr_t cmd_sock_ = ~uintptr_t(0);

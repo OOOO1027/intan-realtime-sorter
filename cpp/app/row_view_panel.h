@@ -30,7 +30,7 @@ public:
     void refresh();
     void set_active(const std::vector<int>& chans);
 signals:
-    void channelClicked(int ch);
+    void channelClicked(int ch, bool shift);
 protected:
     void paintEvent(QPaintEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
@@ -124,15 +124,13 @@ public:
     explicit RowViewPanel(std::shared_ptr<StateStore> state, QWidget* parent = nullptr);
     void refresh();
     void set_threshold(float t) { rows_->set_threshold(t); }
-signals:
-    void channelSelected(int ch);
 private slots:
-    void on_search();
     void on_top16();
     void on_top32();
     void on_sorted_only();
     void on_reset();
     void on_grid_changed(int index);
+    void on_heatmap_clicked(int ch, bool shift);
 private:
     void apply_filter();
     std::shared_ptr<StateStore> state_;
@@ -141,13 +139,13 @@ private:
     QLabel* title_;
     QLabel* summary_;
     QLabel* hint_;
-    QLineEdit* search_;
     QComboBox* grid_combo_;
-    QString search_text_;
     int top_n_ = 0;
     int grid_size_ = 32;
     QElapsedTimer refresh_timer_;
     bool sorted_only_ = false;
+    bool click_select_ = false;
+    std::vector<int> clicked_channels_;
 };
 
 }  // namespace app

@@ -1,0 +1,35 @@
+// 抽象波形块数据源：统一 RHX TCP / Mock / RHX 内嵌 FIFO 三种来源，
+// 让 Worker 的分选循环与数据来源解耦（独立程序与 RHX 内嵌共用一份循环）。
+#ifndef APP_BLOCK_SOURCE_H
+#define APP_BLOCK_SOURCE_H
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "sorter/types.h"
+
+namespace app {
+
+class BlockSource {
+public:
+    virtual ~BlockSource() = default;
+
+    // 建立数据流；失败时写 err 返回 false。
+    virtual bool start(std::string& err) = 0;
+    virtual void stop() = 0;
+
+    // 非阻塞取最多 max_blocks 个波形块；无数据返回空（调用方短暂 sleep）。
+    virtual std::vector<sorter::WaveformBlock> poll_waveform_blocks(int max_blocks) = 0;
+
+    virtual double sample_rate() const = 0;
+    virtual int num_channels() const = 0;
+    virtual int64_t dropped() const = 0;
+
+    // 可选：接收缓冲（仅 TCP 源有意义）。
+    virtual void set_recv_buffer_bytes(int /*bytes*/) {}
+};
+
+}  // namespace app
+
+#endif  // APP_BLOCK_SOURCE_H
