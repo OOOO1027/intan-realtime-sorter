@@ -64,7 +64,9 @@ void TracePlot::paintEvent(QPaintEvent*) {
 
 // ---- OverlayPlot ----
 OverlayPlot::OverlayPlot(QWidget* parent) : QWidget(parent) { setMinimumHeight(175); }
-void OverlayPlot::set_waves(std::vector<LabeledWave> waves) { waves_ = std::move(waves); update(); }
+void OverlayPlot::set_waves(std::vector<std::shared_ptr<const SpikeRecord>> waves) {
+    waves_ = std::move(waves); update();
+}
 void OverlayPlot::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), QColor(theme::BG_PLOT));
@@ -78,7 +80,7 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
         return;
     }
     float scale = 1.0f;
-    for (const auto& w : waves_) for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
+    for (const auto& w : waves_) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
     // 取整到便于读数的量程
     float nice = std::ceil(scale / 50.0f) * 50.0f;
     if (nice < 50.0f) nice = 50.0f;
@@ -101,7 +103,7 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
     p.rotate(-90);
     p.drawText(QRectF(-18, -7, 36, 14), Qt::AlignCenter, QStringLiteral("µV"));
     p.restore();
-    int W = static_cast<int>(waves_.front().waveform.size());
+    int W = static_cast<int>(waves_.front()->waveform.size());
     // X 时间刻度（ms）：0 / 0.5 / 1 / 1.5 / 2
     auto xof_ms = [&](float ms) { return left + (right - left) * (ms * 30.0f) / float(W - 1); };
     for (int t = 0; t <= 4; ++t) {
@@ -121,11 +123,11 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
     float ty = yof(threshold_);
     if (ty > top && ty < bottom) p.drawLine(QPointF(left, ty), QPointF(right, ty));
     for (const auto& w : waves_) {
-        QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
-        int n = static_cast<int>(w.waveform.size());
+        QColor c = theme::unit_color(w->unit_id); c.setAlpha(150); p.setPen(c);
+        int n = static_cast<int>(w->waveform.size());
         QPolygonF poly; poly.reserve(n);
         for (int i = 0; i < n; ++i)
-            poly << QPointF(left + (right - left) * i / float(W - 1), yof(w.waveform[i]));
+            poly << QPointF(left + (right - left) * i / float(W - 1), yof(w->waveform[i]));
         p.drawPolyline(poly);
     }
     // 无全框，仅左/下坐标轴线（PLOT_FG）
@@ -136,7 +138,9 @@ void OverlayPlot::paintEvent(QPaintEvent*) {
 
 // ---- FeaturePlot ----
 FeaturePlot::FeaturePlot(QWidget* parent) : QWidget(parent) { setMinimumHeight(175); }
-void FeaturePlot::set_waves(std::vector<LabeledWave> waves) { waves_ = std::move(waves); update(); }
+void FeaturePlot::set_waves(std::vector<std::shared_ptr<const SpikeRecord>> waves) {
+    waves_ = std::move(waves); update();
+}
 void FeaturePlot::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), QColor(theme::BG_PLOT));
@@ -149,9 +153,9 @@ void FeaturePlot::paintEvent(QPaintEvent*) {
     float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f;
     int cnt = 0;
     for (const auto& w : waves_)
-        if (w.coords.size() >= 2) {
-            mnx = std::min(mnx, w.coords[0]); mxx = std::max(mxx, w.coords[0]);
-            mny = std::min(mny, w.coords[1]); mxy = std::max(mxy, w.coords[1]); cnt++;
+        if (w->coords.size() >= 2) {
+            mnx = std::min(mnx, w->coords[0]); mxx = std::max(mxx, w->coords[0]);
+            mny = std::min(mny, w->coords[1]); mxy = std::max(mxy, w->coords[1]); cnt++;
         }
     if (cnt == 0) {
         p.setPen(QColor(theme::PLOT_MUTED));
@@ -160,10 +164,10 @@ void FeaturePlot::paintEvent(QPaintEvent*) {
     }
     float rx = std::max(1e-6f, mxx - mnx), ry = std::max(1e-6f, mxy - mny);
     for (const auto& w : waves_)
-        if (w.coords.size() >= 2) {
-            float x = left + (right - left) * (w.coords[0] - mnx) / rx;
-            float y = bottom - (bottom - top) * (w.coords[1] - mny) / ry;
-            QColor c = theme::unit_color(w.unit_id); c.setAlpha(180);
+        if (w->coords.size() >= 2) {
+            float x = left + (right - left) * (w->coords[0] - mnx) / rx;
+            float y = bottom - (bottom - top) * (w->coords[1] - mny) / ry;
+            QColor c = theme::unit_color(w->unit_id); c.setAlpha(180);
             p.setPen(c); p.setBrush(c);
             p.drawEllipse(QPointF(x, y), 2.0, 2.0);
         }
@@ -232,7 +236,11 @@ SingleChannelPanel::SingleChannelPanel(std::shared_ptr<StateStore> state, QWidge
         channel_combo_->addItem(QString("Ch-%1").arg(i, 3, 10, QChar('0')));
     connect(channel_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &SingleChannelPanel::on_channel_changed);
-    header->addWidget(ch_label); header->addWidget(channel_combo_); header->addStretch(1);
+    header->addWidget(ch_label); header->addWidget(channel_combo_);
+    abnormal_label_ = new QLabel(right);
+    abnormal_label_->setStyleSheet("color:#E03131; font-size:12px; font-weight:600;");
+    header->addWidget(abnormal_label_);
+    header->addStretch(1);
     rl->addLayout(header);
 
     trace_ = new TracePlot(right);
@@ -325,7 +333,8 @@ void SingleChannelPanel::rebuild_unit_row() {
     unit_container_->adjustSize();
 }
 
-void SingleChannelPanel::update_unit_box(int uid, const std::vector<LabeledWave>& ws, int64_t count, int64_t total) {
+void SingleChannelPanel::update_unit_box(int uid, const std::vector<std::shared_ptr<const SpikeRecord>>& ws,
+                                         int64_t count, int64_t total) {
     auto it = unit_boxes_.find(uid);
     if (it == unit_boxes_.end()) return;
     UnitBox& ub = it->second;
@@ -336,15 +345,15 @@ void SingleChannelPanel::update_unit_box(int uid, const std::vector<LabeledWave>
     if (!ws.empty()) {
         QPainter pp(&img);
         float scale = 1.0f;
-        for (const auto& w : ws) for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
+        for (const auto& w : ws) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
         float mid = img_h / 2.0f, amp = img_h / 2.0f - 4;
-        int W = ws.front().waveform.size();
+        int W = static_cast<int>(ws.front()->waveform.size());
         for (const auto& w : ws) {
             QColor c = theme::unit_color(uid); c.setAlpha(120); pp.setPen(c);
-            int n = static_cast<int>(w.waveform.size());
+            int n = static_cast<int>(w->waveform.size());
             for (int i = 1; i < n; ++i)
-                pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w.waveform[i - 1] / scale),
-                            QPointF(img_w * i / (W - 1), mid - amp * w.waveform[i] / scale));
+                pp.drawLine(QPointF(img_w * (i - 1) / (W - 1), mid - amp * w->waveform[i - 1] / scale),
+                            QPointF(img_w * i / (W - 1), mid - amp * w->waveform[i] / scale));
         }
         pp.end();
     }
@@ -353,8 +362,8 @@ void SingleChannelPanel::update_unit_box(int uid, const std::vector<LabeledWave>
     double sum = 0.0, sq = 0.0; int cnt = 0;
     int64_t tmin = INT64_MAX, tmax = INT64_MIN;
     for (const auto& w : ws) {
-        tmin = std::min(tmin, w.timestamp); tmax = std::max(tmax, w.timestamp);
-        for (float v : w.waveform) { sum += v; sq += v * v; cnt++; }
+        tmin = std::min(tmin, w->timestamp); tmax = std::max(tmax, w->timestamp);
+        for (float v : w->waveform) { sum += v; sq += v * v; cnt++; }
     }
     float mean = cnt > 0 ? static_cast<float>(sum / cnt) : 0.0f;
     float stdv = cnt > 0 ? static_cast<float>(std::sqrt(std::max(0.0, sq / cnt - mean * mean))) : 0.0f;
@@ -374,6 +383,8 @@ void SingleChannelPanel::refresh() {
             channel_combo_->addItem(QString("Ch-%1").arg(i, 3, 10, QChar('0')));
         channel_combo_->blockSignals(false);
     }
+    // 异常通道在通道后红字标注。
+    abnormal_label_->setText(state_->channel_abnormal(channel_) ? QStringLiteral("异常通道") : QString());
     auto waves = state_->channel_all_unit_waveforms(channel_);  // 叠加=各 unit 波形汇总
     auto trace = state_->channel_trace(channel_, 2000);     // 原版 trace max_points=2000
     float eff_thr = state_->channel_threshold(channel_, threshold_);  // 实际检波阈值（MAD 模式逐通道）
@@ -391,9 +402,10 @@ void SingleChannelPanel::refresh() {
     bool has = !sub.empty();
     if (has) {
         auto med_of = [](std::vector<float>& v) {
-            std::sort(v.begin(), v.end());
             size_t n = v.size();
-            return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);  // 对齐 np.median
+            size_t mid = n / 2;
+            std::nth_element(v.begin(), v.begin() + mid, v.end());
+            return n % 2 ? v[mid] : 0.5f * (*std::max_element(v.begin(), v.begin() + mid) + v[mid]);
         };
         std::vector<float> s = sub;
         float med = med_of(s);
@@ -408,12 +420,16 @@ void SingleChannelPanel::refresh() {
         rms = static_cast<float>(std::sqrt(sq0 / sub.size()));  // RMS=sqrt(mean(x²))
         std::vector<float> ax(sub.size());
         for (size_t i = 0; i < sub.size(); ++i) ax[i] = std::fabs(sub[i]);
-        std::sort(ax.begin(), ax.end());
         double rank = 0.99 * (ax.size() - 1);  // 对齐 np.percentile 线性插值
         size_t lo = static_cast<size_t>(rank);
         double frac = rank - lo;
-        amp = lo + 1 < ax.size() ? static_cast<float>(ax[lo] + frac * (ax[lo + 1] - ax[lo]))
-                                 : ax[lo];
+        std::nth_element(ax.begin(), ax.begin() + lo, ax.end());
+        if (lo + 1 < ax.size()) {
+            float next = *std::min_element(ax.begin() + lo + 1, ax.end());
+            amp = static_cast<float>(ax[lo] + frac * (next - ax[lo]));
+        } else {
+            amp = ax[lo];
+        }
     }
     stat_values_["spikes"]->setText(QString::number(state_->channel_spike_count(channel_)));
     {

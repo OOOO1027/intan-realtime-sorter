@@ -36,12 +36,12 @@ class OverlayPlot : public QWidget {
     Q_OBJECT
 public:
     explicit OverlayPlot(QWidget* parent = nullptr);
-    void set_waves(std::vector<LabeledWave> waves);
+    void set_waves(std::vector<std::shared_ptr<const SpikeRecord>> waves);
     void set_threshold(float t) { threshold_ = t; }
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
-    std::vector<LabeledWave> waves_;
+    std::vector<std::shared_ptr<const SpikeRecord>> waves_;
     float threshold_ = -50.0f;
 };
 
@@ -49,11 +49,11 @@ class FeaturePlot : public QWidget {
     Q_OBJECT
 public:
     explicit FeaturePlot(QWidget* parent = nullptr);
-    void set_waves(std::vector<LabeledWave> waves);
+    void set_waves(std::vector<std::shared_ptr<const SpikeRecord>> waves);
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
-    std::vector<LabeledWave> waves_;
+    std::vector<std::shared_ptr<const SpikeRecord>> waves_;
 };
 
 class SingleChannelPanel : public QWidget {
@@ -69,11 +69,13 @@ private slots:
 
 private:
     void rebuild_unit_row();
-    void update_unit_box(int uid, const std::vector<LabeledWave>& ws, int64_t count, int64_t total);
+    void update_unit_box(int uid, const std::vector<std::shared_ptr<const SpikeRecord>>& ws,
+                         int64_t count, int64_t total);
 
     struct UnitBox { QFrame* box; QLabel* wave; QLabel* stats; };
     std::shared_ptr<StateStore> state_;
     QComboBox* channel_combo_;
+    QLabel* abnormal_label_;
     TracePlot* trace_;
     OverlayPlot* overlay_;
     FeaturePlot* feature_;

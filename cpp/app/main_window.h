@@ -76,6 +76,7 @@ private:
     QLabel* fps_label_;
     QLabel* latency_label_;
     QLabel* dropped_label_;
+    QLabel* buffer_dropped_label_;
     QLabel* artifact_label_;
     QLabel* active_ch_label_;
 

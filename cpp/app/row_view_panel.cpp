@@ -63,7 +63,7 @@ void HeatmapCanvas::refresh() {
         rates_[ch] = state_->channel_rate(ch);
         auto waves = state_->channel_waveforms(ch, 60);
         std::set<int> us;
-        for (const auto& w : waves) if (w.unit_id > 0) us.insert(w.unit_id);
+        for (const auto& w : waves) if (w->unit_id > 0) us.insert(w->unit_id);
         units_[ch] = static_cast<int>(us.size());
     }
     update();
@@ -107,6 +107,13 @@ void HeatmapCanvas::paintEvent(QPaintEvent*) {
     for (int ch = 0; ch < n; ++ch) {
         int col = ch % cols_, row = ch / cols_;
         QRectF rect(col * w + 1.5f, row * h + 1.5f, std::max(1.0f, w - 3.0f), std::max(1.0f, h - 3.0f));
+        if (!state_->channel_enabled(ch)) {  // 禁用通道：暗灰 + 斜杠标记
+            p.fillRect(rect, QColor("#D8D8D8"));
+            p.setPen(QPen(QColor("#9A9A9A"), 1.0));
+            p.drawRect(rect);
+            p.drawLine(rect.topLeft(), rect.bottomRight());
+            continue;
+        }
         float rate = ch < static_cast<int>(rates_.size()) ? rates_[ch] : 0.0f;
         float ratio = std::min(1.0f, std::max(0.0f, rate / max_rate));
         QColor fill = heat_color(ratio);
@@ -139,7 +146,7 @@ void HeatmapCanvas::paintEvent(QPaintEvent*) {
 RowOverlay::RowOverlay(QWidget* parent) : QWidget(parent) {
     setMinimumWidth(200); setMaximumWidth(320);
 }
-void RowOverlay::set_data(std::vector<LabeledWave> waves, float threshold) {
+void RowOverlay::set_data(std::vector<std::shared_ptr<const SpikeRecord>> waves, float threshold) {
     waves_ = std::move(waves); threshold_ = threshold; update();
 }
 void RowOverlay::paintEvent(QPaintEvent*) {
@@ -150,11 +157,11 @@ void RowOverlay::paintEvent(QPaintEvent*) {
     float pt = ov.top() + 4, pb = ov.bottom() - 20;
     // 自动对称量程（与单通道一致）：maxabs 取整到 50，最小 50
     float scale = 1.0f;
-    for (const auto& w : waves_) for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
+    for (const auto& w : waves_) for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
     float nice = std::max(50.0f, std::ceil(scale / 50.0f) * 50.0f);
     float mid = (pt + pb) / 2.0f, amp = (pb - pt) / 2.0f - 1;
     auto yof = [&](float v) { return mid - amp * (v / nice); };
-    int W0 = waves_.empty() ? 60 : static_cast<int>(waves_.front().waveform.size());
+    int W0 = waves_.empty() ? 60 : static_cast<int>(waves_.front()->waveform.size());
     float xmax_ms = (W0 - 1) / 30.0f;
     auto xof = [&](float ms) { return pl + (pr - pl) * ms / xmax_ms; };
     p.setFont(QFont("Microsoft YaHei", 7));
@@ -177,11 +184,11 @@ void RowOverlay::paintEvent(QPaintEvent*) {
     float ty = yof(threshold_);
     if (ty > pt && ty < pb) p.drawLine(QPointF(pl, ty), QPointF(pr, ty));
     for (const auto& w : waves_) {
-        QColor c = theme::unit_color(w.unit_id); c.setAlpha(150); p.setPen(c);
-        int W = static_cast<int>(w.waveform.size());
+        QColor c = theme::unit_color(w->unit_id); c.setAlpha(150); p.setPen(c);
+        int W = static_cast<int>(w->waveform.size());
         QPolygonF poly; poly.reserve(W);
         for (int i = 0; i < W; ++i)
-            poly << QPointF(pl + (pr - pl) * i / (W - 1), yof(w.waveform[i]));
+            poly << QPointF(pl + (pr - pl) * i / (W - 1), yof(w->waveform[i]));
         p.drawPolyline(poly);
     }
     p.setBrush(Qt::NoBrush);
@@ -200,23 +207,25 @@ void RowOverlay::paintEvent(QPaintEvent*) {
 RowFeature::RowFeature(QWidget* parent) : QWidget(parent) {
     setMinimumWidth(140); setMaximumWidth(230);
 }
-void RowFeature::set_data(std::vector<LabeledWave> waves) { waves_ = std::move(waves); update(); }
+void RowFeature::set_data(std::vector<std::shared_ptr<const SpikeRecord>> waves) {
+    waves_ = std::move(waves); update();
+}
 void RowFeature::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), QColor(theme::BG_PLOT));
     QRectF ft(0, 0, width(), height());
     p.setPen(QColor(theme::PLOT_BORDER)); p.drawRect(ft.adjusted(0, 0, -1, -1));
     float mnx = 1e9f, mxx = -1e9f, mny = 1e9f, mxy = -1e9f; int cnt = 0;
-    for (const auto& w : waves_) if (w.coords.size() >= 2) {
-        mnx = std::min(mnx, w.coords[0]); mxx = std::max(mxx, w.coords[0]);
-        mny = std::min(mny, w.coords[1]); mxy = std::max(mxy, w.coords[1]); cnt++;
+    for (const auto& w : waves_) if (w->coords.size() >= 2) {
+        mnx = std::min(mnx, w->coords[0]); mxx = std::max(mxx, w->coords[0]);
+        mny = std::min(mny, w->coords[1]); mxy = std::max(mxy, w->coords[1]); cnt++;
     }
     if (cnt > 0) {
         float rx = std::max(1e-6f, mxx - mnx), ry = std::max(1e-6f, mxy - mny);
-        for (const auto& w : waves_) if (w.coords.size() >= 2) {
-            float x = ft.left() + ft.width() * (w.coords[0] - mnx) / rx;
-            float yy = ft.bottom() - ft.height() * (w.coords[1] - mny) / ry;
-            QColor c = theme::unit_color(w.unit_id); c.setAlpha(180);
+        for (const auto& w : waves_) if (w->coords.size() >= 2) {
+            float x = ft.left() + ft.width() * (w->coords[0] - mnx) / rx;
+            float yy = ft.bottom() - ft.height() * (w->coords[1] - mny) / ry;
+            QColor c = theme::unit_color(w->unit_id); c.setAlpha(180);
             p.setPen(c); p.setBrush(c);
             p.drawEllipse(QPointF(x, yy), 2.0, 2.0);
         }
@@ -231,7 +240,8 @@ void RowFeature::paintEvent(QPaintEvent*) {
 RowUnitPane::RowUnitPane(QWidget* parent) : QWidget(parent) {
     setFixedSize(130, kRowHeight - 34);
 }
-void RowUnitPane::set_data(int uid, int64_t count, std::vector<LabeledWave> waves, float threshold) {
+void RowUnitPane::set_data(int uid, int64_t count, std::vector<std::shared_ptr<const SpikeRecord>> waves,
+                           float threshold) {
     uid_ = uid; count_ = count; waves_ = std::move(waves); threshold_ = threshold; update();
 }
 void RowUnitPane::paintEvent(QPaintEvent*) {
@@ -249,10 +259,10 @@ void RowUnitPane::paintEvent(QPaintEvent*) {
     if (uthy > upt && uthy < upb) p.drawLine(QPointF(pane.left(), uthy), QPointF(pane.right(), uthy));
     QColor c = theme::unit_color(uid_); c.setAlpha(160); p.setPen(c);
     for (const auto& w : waves_) {
-        int W = static_cast<int>(w.waveform.size());
+        int W = static_cast<int>(w->waveform.size());
         QPolygonF poly; poly.reserve(W);
         for (int i = 0; i < W; ++i)
-            poly << QPointF(pane.left() + pane.width() * i / (W - 1), uyof(w.waveform[i]));
+            poly << QPointF(pane.left() + pane.width() * i / (W - 1), uyof(w->waveform[i]));
         p.drawPolyline(poly);
     }
 }
@@ -298,6 +308,9 @@ void ChannelRow::refresh(int ch, float threshold) {
     header_->setText(QString("Ch %1 · F-%2 | %3 Hz | %4 单元")
                          .arg(ch, 2, 10, QChar('0')).arg(ch, 3, 10, QChar('0'))
                          .arg(rate, 0, 'f', 1).arg(units));
+    // 异常通道名称标红。
+    header_->setStyleSheet(QString("color:%1; font-size:11px; font-weight:600;")
+                               .arg(state_->channel_abnormal(ch) ? "#E03131" : theme::PLOT_FG));
     overlay_->set_data(agg, eff_thr);
     feature_->set_data(feat);
     for (auto it = panes_.begin(); it != panes_.end();) {
@@ -479,28 +492,32 @@ void RowViewPanel::apply_filter() {
             hint_->setText(QStringLiteral("已选热图方块：共 %1 通道（点击增减，Shift+点击单选）").arg(chans.size()));
     } else if (top_n_ > 0) {
         std::vector<std::pair<float, int>> act;
-        for (int ch = 0; ch < n; ++ch) act.emplace_back(state_->channel_rate(ch), ch);
+        for (int ch = 0; ch < n; ++ch) {
+            if (!state_->channel_enabled(ch)) continue;  // 跳过禁用通道
+            act.emplace_back(state_->channel_rate(ch), ch);
+        }
         std::sort(act.begin(), act.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (int i = 0; i < std::min(top_n_, static_cast<int>(act.size())); ++i) chans.push_back(act[i].second);
         std::sort(chans.begin(), chans.end());
         hint_->setText(QStringLiteral("当前：发放率 Top %1 通道").arg(top_n_));
     } else if (sorted_only_) {
         for (int ch = 0; ch < n; ++ch) {
+            if (!state_->channel_enabled(ch)) continue;  // 跳过禁用通道
             auto waves = state_->channel_waveforms(ch, 60);
             bool has_unit = false;
-            for (const auto& w : waves) if (w.unit_id > 0) { has_unit = true; break; }
+            for (const auto& w : waves) if (w->unit_id > 0) { has_unit = true; break; }
             if (has_unit) chans.push_back(ch);
         }
         hint_->setText(QStringLiteral("当前：已分选通道（%1）").arg(chans.size()));
     } else {
-        hint_->setText(QStringLiteral("当前：默认前 %1 通道（0–%2）").arg(grid_size_).arg(grid_size_ - 1));
+        hint_->setText(QStringLiteral("当前：默认前 %1 个启用通道").arg(grid_size_));
     }
     rows_->set_channels(chans);
     // 热图蓝边 = 当前右侧展示的通道集合。
     std::vector<int> shown = chans;
     if (shown.empty()) {
-        int n = std::min(grid_size_, state_->num_channels());
-        for (int i = 0; i < n; ++i) shown.push_back(i);
+        for (int ch = 0; ch < state_->num_channels() && static_cast<int>(shown.size()) < grid_size_; ++ch)
+            if (state_->channel_enabled(ch)) shown.push_back(ch);  // 默认取启用通道
     }
     shown_ = shown;
     heatmap_->set_active(shown);

@@ -48,11 +48,11 @@ class RowOverlay : public QWidget {
     Q_OBJECT
 public:
     explicit RowOverlay(QWidget* parent = nullptr);
-    void set_data(std::vector<LabeledWave> waves, float threshold);
+    void set_data(std::vector<std::shared_ptr<const SpikeRecord>> waves, float threshold);
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
-    std::vector<LabeledWave> waves_;
+    std::vector<std::shared_ptr<const SpikeRecord>> waves_;
     float threshold_ = -50.0f;
 };
 
@@ -61,11 +61,11 @@ class RowFeature : public QWidget {
     Q_OBJECT
 public:
     explicit RowFeature(QWidget* parent = nullptr);
-    void set_data(std::vector<LabeledWave> waves);
+    void set_data(std::vector<std::shared_ptr<const SpikeRecord>> waves);
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
-    std::vector<LabeledWave> waves_;
+    std::vector<std::shared_ptr<const SpikeRecord>> waves_;
 };
 
 // 单个 unit 小窗（绘制控件）
@@ -73,13 +73,14 @@ class RowUnitPane : public QWidget {
     Q_OBJECT
 public:
     explicit RowUnitPane(QWidget* parent = nullptr);
-    void set_data(int uid, int64_t count, std::vector<LabeledWave> waves, float threshold);
+    void set_data(int uid, int64_t count, std::vector<std::shared_ptr<const SpikeRecord>> waves,
+                  float threshold);
 protected:
     void paintEvent(QPaintEvent* event) override;
 private:
     int uid_ = 0;
     int64_t count_ = 0;
-    std::vector<LabeledWave> waves_;
+    std::vector<std::shared_ptr<const SpikeRecord>> waves_;
     float threshold_ = -50.0f;
 };
 

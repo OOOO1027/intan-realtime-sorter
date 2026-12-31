@@ -16,9 +16,10 @@ int64_t now_ms() {
 float robust_sigma_uv(std::vector<float> x) {
     if (x.empty()) return 0.0f;
     auto median = [](std::vector<float>& v) {
-        std::sort(v.begin(), v.end());
         size_t n = v.size();
-        return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+        size_t mid = n / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        return n % 2 ? v[mid] : 0.5f * (*std::max_element(v.begin(), v.begin() + mid) + v[mid]);
     };
     float med = median(x);
     std::vector<float> dev(x.size());
@@ -46,21 +47,21 @@ void StateStore::record_snippets(const std::vector<sorter::SpikeSnippet>& snips)
         total_spikes_++;
         channel_spikes_[s.channel_index]++;
         unit_counts_[s.channel_index][s.unit_id]++;
+        auto rec = std::make_shared<SpikeRecord>();
+        rec->waveform = s.waveform_uv;          // 唯一一份 waveform/coords
+        rec->unit_id = s.unit_id;
+        rec->coords = s.feature_coords;
+        rec->timestamp = s.timestamp;
         auto& dq = waves_[s.channel_index];
-        LabeledWave lw;
-        lw.waveform = s.waveform_uv;
-        lw.unit_id = s.unit_id;
-        lw.coords = s.feature_coords;
-        lw.timestamp = s.timestamp;
-        // detail 长历史（unit 小窗持久显示）——先拷贝，再 move 进小窗缓冲。
+        // detail 长历史（unit 小窗持久显示）。
         auto& dd = detail_[s.channel_index];
-        dd.push_back(lw);
+        dd.push_back(rec);
         if (static_cast<int>(dd.size()) > kMaxDetail) dd.pop_front();
         // 每 unit 独立近期波形（各 30 条），冷门 unit 也有自己的波形。
         auto& ud = unit_waves_[s.channel_index][s.unit_id];
-        ud.push_back(lw);
+        ud.push_back(rec);
         if (static_cast<int>(ud.size()) > kMaxUnitWaves) ud.pop_front();
-        dq.push_back(std::move(lw));
+        dq.push_back(std::move(rec));            // 三处存同一个 shared_ptr
         if (static_cast<int>(dq.size()) > kMaxWaves) dq.pop_front();
         // 滑动窗发放率：用墙钟到达时间（停发后窗会随 now 前移，自动褪色）。
         auto& ts = spike_ts_[s.channel_index];
@@ -108,30 +109,47 @@ float StateStore::channel_noise_sigma(int ch, int window) const {
     return robust_sigma_uv(x);
 }
 
+void StateStore::set_enabled_states(const std::vector<bool>& en) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    enabled_ = en;
+}
+
+bool StateStore::channel_enabled(int ch) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (enabled_.empty()) return true;  // 未提供=全部启用
+    return ch >= 0 && ch < static_cast<int>(enabled_.size()) ? enabled_[ch] : true;
+}
+
+bool StateStore::channel_abnormal(int ch) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = abnormal_.find(ch);
+    return it != abnormal_.end() && it->second;
+}
+
 std::map<int, int64_t> StateStore::channel_unit_counts(int ch) const {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = unit_counts_.find(ch);
     return it == unit_counts_.end() ? std::map<int, int64_t>{} : it->second;
 }
 
-std::vector<LabeledWave> StateStore::channel_unit_waveforms(int ch, int uid) const {
+std::vector<std::shared_ptr<const SpikeRecord>> StateStore::channel_unit_waveforms(int ch, int uid) const {
     std::lock_guard<std::mutex> lk(mtx_);
-    std::vector<LabeledWave> out;
+    std::vector<std::shared_ptr<const SpikeRecord>> out;
     auto it = unit_waves_.find(ch);
     if (it == unit_waves_.end()) return out;
     auto uit = it->second.find(uid);
     if (uit == it->second.end()) return out;
-    out.assign(uit->second.begin(), uit->second.end());
+    for (const auto& rec : uit->second) out.push_back(rec);
     return out;
 }
 
-std::vector<LabeledWave> StateStore::channel_all_unit_waveforms(int ch) const {
+std::vector<std::shared_ptr<const SpikeRecord>> StateStore::channel_all_unit_waveforms(int ch) const {
     std::lock_guard<std::mutex> lk(mtx_);
-    std::vector<LabeledWave> out;
+    std::vector<std::shared_ptr<const SpikeRecord>> out;
     auto it = unit_waves_.find(ch);
     if (it == unit_waves_.end()) return out;
     for (const auto& kv : it->second)
-        out.insert(out.end(), kv.second.begin(), kv.second.end());
+        for (const auto& rec : kv.second) out.push_back(rec);
     return out;
 }
 
@@ -140,9 +158,9 @@ int64_t StateStore::total_spikes() const {
     return total_spikes_;
 }
 
-std::vector<LabeledWave> StateStore::channel_waveforms(int ch, int max_waves) const {
+std::vector<std::shared_ptr<const SpikeRecord>> StateStore::channel_waveforms(int ch, int max_waves) const {
     std::lock_guard<std::mutex> lk(mtx_);
-    std::vector<LabeledWave> out;
+    std::vector<std::shared_ptr<const SpikeRecord>> out;
     auto it = waves_.find(ch);
     if (it == waves_.end()) return out;
     const auto& dq = it->second;
@@ -151,9 +169,9 @@ std::vector<LabeledWave> StateStore::channel_waveforms(int ch, int max_waves) co
     return out;
 }
 
-std::vector<LabeledWave> StateStore::channel_detail(int ch, int max_waves) const {
+std::vector<std::shared_ptr<const SpikeRecord>> StateStore::channel_detail(int ch, int max_waves) const {
     std::lock_guard<std::mutex> lk(mtx_);
-    std::vector<LabeledWave> out;
+    std::vector<std::shared_ptr<const SpikeRecord>> out;
     auto it = detail_.find(ch);
     if (it == detail_.end()) return out;
     const auto& dq = it->second;
@@ -163,52 +181,140 @@ std::vector<LabeledWave> StateStore::channel_detail(int ch, int max_waves) const
 }
 
 GlobalStats StateStore::compute_stats() const {
-    std::lock_guard<std::mutex> lk(mtx_);
+    struct ChSnap { int ch; std::vector<float> x; };
+    std::vector<ChSnap> snaps;
+    int nch = 0;
+    int64_t total = 0;
+    uint64_t gen = 0;
+    std::unordered_map<int, bool> prev_ab;
+    std::unordered_map<int, int> prev_enter, prev_recover;
+    {
+        // ① 锁内：只拷快照（trace 尾 12000 点 + 上一轮异常状态/计数 + generation）
+        std::lock_guard<std::mutex> lk(mtx_);
+        nch = num_channels_;
+        total = total_spikes_;
+        gen = generation_;
+        prev_ab = abnormal_;
+        prev_enter = ab_enter_cnt_;
+        prev_recover = ab_recover_cnt_;
+        snaps.reserve(static_cast<size_t>(nch));
+        for (int ch = 0; ch < nch; ++ch) {
+            auto it = trace_.find(ch);
+            if (it == trace_.end() || it->second.empty()) continue;
+            const auto& tr = it->second;
+            size_t start = tr.size() > 12000 ? tr.size() - 12000 : 0;
+            std::vector<float> x;
+            x.reserve(tr.size() - start);
+            for (size_t i = start; i < tr.size(); i += 1) x.push_back(tr[i]);
+            snaps.push_back({ch, std::move(x)});
+        }
+    }
+
     GlobalStats s;
-    s.total_channels = num_channels_;
-    s.total_spikes = total_spikes_;
-    // 与原版一致：每通道连续波形稳健噪声 σ（迭代 MAD）+ |波形| 99 分位幅值。
-    std::vector<float> noises, amps, rmss, snrs;
-    for (int ch = 0; ch < num_channels_; ++ch) {
-        auto it = trace_.find(ch);
-        if (it == trace_.end() || it->second.empty()) continue;
-        std::vector<float> x;
-        const auto& tr = it->second;
-        size_t start = tr.size() > 12000 ? tr.size() - 12000 : 0;  // 最近 12000 点（0.4s）
-        for (size_t i = start; i < tr.size(); i += 1) x.push_back(tr[i]);  // 去掉抽稀，全量
+    s.total_channels = nch;
+    s.total_spikes = total;
+    // Pass 1：每通道噪声 σ / 幅值 / RMS / SNR（含异常通道——保留噪声估计供恢复判定）。
+    struct ChStat { int ch; float sig, amp, rms, snr; };
+    std::vector<ChStat> cstats;
+    cstats.reserve(snaps.size());
+    for (auto& sn : snaps) {
+        std::vector<float>& x = sn.x;
         float sig = robust_sigma_uv(x);
-        if (sig <= 1e-6f) continue;  // 排除死通道（噪声≈0），不计入全局统计/有效通道
-        s.valid_channels++;
-        noises.push_back(sig);
         double sq = 0; for (float v : x) sq += static_cast<double>(v) * v;
         float rms = static_cast<float>(std::sqrt(sq / x.size()));
-        rmss.push_back(rms);
         std::vector<float> ax(x.size());
         for (size_t i = 0; i < x.size(); ++i) ax[i] = std::fabs(x[i]);
-        std::sort(ax.begin(), ax.end());
         double rank = 0.99 * (ax.size() - 1);  // 对齐 np.percentile 线性插值
         size_t lo = static_cast<size_t>(rank);
         double frac = rank - lo;
-        float amp = lo + 1 < ax.size() ? static_cast<float>(ax[lo] + frac * (ax[lo + 1] - ax[lo]))
-                                       : ax[lo];
-        amps.push_back(amp);
-        snrs.push_back(amp / sig);  // 信噪比 = 波形幅值 / 噪声σ
+        std::nth_element(ax.begin(), ax.begin() + lo, ax.end());
+        float amp;
+        if (lo + 1 < ax.size()) {
+            float next = *std::min_element(ax.begin() + lo + 1, ax.end());
+            amp = static_cast<float>(ax[lo] + frac * (next - ax[lo]));
+        } else {
+            amp = ax[lo];
+        }
+        cstats.push_back({sn.ch, sig, amp, rms, sig > 1e-6f ? amp / sig : 0.0f});
     }
     auto median = [](std::vector<float> v) {
         if (v.empty()) return 0.0f;
-        std::sort(v.begin(), v.end());
         size_t n = v.size();
-        return n % 2 ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);  // 对齐 np.median
+        size_t mid = n / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        return n % 2 ? v[mid] : 0.5f * (*std::max_element(v.begin(), v.begin() + mid) + v[mid]);
     };
-    float med_noise = median(noises);
-    s.global_noise = med_noise;
+    // 中位数基准：仅用「上一轮非异常」的非死通道（异常通道不计入全局 noises）。
+    std::vector<float> base_noises;
+    for (const auto& cs : cstats) {
+        if (cs.sig <= 1e-6f) continue;
+        auto pit = prev_ab.find(cs.ch);
+        if (pit == prev_ab.end() || !pit->second) base_noises.push_back(cs.sig);
+    }
+    float med_noise = median(base_noises);
+    // 异常通道滞回 + 连续判定（避免噪声波动/偶然突变导致状态频繁翻转）：
+    //   进入异常 T_high = 3.25×med，需连续 3 次 NSD > T_high（正常→异常）
+    //   恢复正常 T_low  = 2.75×med，需连续 5 次 NSD < T_low（异常→正常）
+    //   T_low~T_high 滞回带保持原状态并重置计数；另 σ<0.25×med 判过静异常。
+    std::unordered_map<int, bool> new_abnormal;
+    std::unordered_map<int, int> new_enter = prev_enter;
+    std::unordered_map<int, int> new_recover = prev_recover;
+    if (med_noise > 1e-9f && base_noises.size() >= 2) {
+        const float t_high = 3.25f * med_noise;
+        const float t_low = 2.75f * med_noise;
+        const float quiet = 0.25f * med_noise;
+        for (const auto& cs : cstats) {
+            int ch = cs.ch;
+            float sig = cs.sig;
+            auto pit = prev_ab.find(ch);
+            bool prev = pit != prev_ab.end() && pit->second;
+            auto eit = prev_enter.find(ch);
+            int enter = eit == prev_enter.end() ? 0 : eit->second;
+            auto rit = prev_recover.find(ch);
+            int recover = rit == prev_recover.end() ? 0 : rit->second;
+            bool state = prev;
+            if (sig < quiet) {            // 过静：立即异常
+                state = true; enter = 0; recover = 0;
+            } else if (sig > t_high) {    // 超进入阈值：累计连续次数
+                enter++; recover = 0;
+                if (enter >= 3) state = true;
+            } else if (sig < t_low) {     // 低于恢复阈值：累计连续次数
+                recover++; enter = 0;
+                if (recover >= 5) state = false;
+            } else {                      // 滞回带：保持原状态，重置计数
+                enter = 0; recover = 0; state = prev;
+            }
+            new_enter[ch] = enter;
+            new_recover[ch] = recover;
+            if (state) new_abnormal[ch] = true;
+        }
+    }
+    s.abnormal_channels = static_cast<int>(new_abnormal.size());
+
+    // 全局统计：排除异常通道与死通道（异常通道噪声仍估计但不计入全局）。
+    std::vector<float> noises, amps, rmss, snrs;
+    for (const auto& cs : cstats) {
+        if (cs.sig <= 1e-6f) continue;
+        if (new_abnormal.count(cs.ch)) continue;
+        s.valid_channels++;
+        noises.push_back(cs.sig);
+        amps.push_back(cs.amp);
+        rmss.push_back(cs.rms);
+        snrs.push_back(cs.snr);
+    }
+    s.global_noise = median(noises);
     s.global_amplitude = median(amps);
     s.global_rms = median(rmss);
     s.global_snr = median(snrs);
-    if (med_noise > 1e-9f && noises.size() >= 2) {
-        for (float sig : noises)
-            if (sig <= 0.0f || sig > 3.0f * med_noise || sig < 0.25f * med_noise)
-                s.abnormal_channels++;
+
+    {
+        // ③ 锁内：回写（<0.1ms）；若快照后 clear() 发生则丢弃本次结果。
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (gen == generation_) {
+            abnormal_ = std::move(new_abnormal);
+            ab_enter_cnt_ = std::move(new_enter);
+            ab_recover_cnt_ = std::move(new_recover);
+        }
     }
     return s;
 }

@@ -188,10 +188,11 @@ void MainWindow::setup_ui() {
     fps_label_ = new QLabel(QStringLiteral("UI 刷新: 0.0 FPS"), sb);
     latency_label_ = new QLabel(QStringLiteral("分选延迟: 0.00 ms"), sb);
     dropped_label_ = new QLabel(QStringLiteral("丢帧数: 0"), sb);
+    buffer_dropped_label_ = new QLabel(QStringLiteral("接收缓冲丢弃: 0 B / 0 次"), sb);
     artifact_label_ = new QLabel(QStringLiteral("伪迹抑制: 0"), sb);
     active_ch_label_ = new QLabel(QStringLiteral("激活通道: 128 / 1024"), sb);
-    for (auto* w : {fps_label_, latency_label_, dropped_label_, artifact_label_,
-                    active_ch_label_})
+    for (auto* w : {fps_label_, latency_label_, dropped_label_, buffer_dropped_label_,
+                    artifact_label_, active_ch_label_})
         sb->addPermanentWidget(w);
 
     toast_ = new QLabel(this);
@@ -418,6 +419,10 @@ void MainWindow::on_tick() {
         fps_label_->setText(QStringLiteral("UI 刷新: %1 FPS").arg(fps, 0, 'f', 1));
         latency_label_->setText(QStringLiteral("分选延迟: %1 ms").arg(worker_->latency_ms(), 0, 'f', 2));
         dropped_label_->setText(QStringLiteral("丢帧数: %1").arg(worker_->dropped()));
+        buffer_dropped_label_->setText(
+            QStringLiteral("接收缓冲丢弃: %1 B / %2 次")
+                .arg(static_cast<qlonglong>(worker_->buffer_dropped_bytes()))
+                .arg(static_cast<qlonglong>(worker_->buffer_dropped_events())));
         artifact_label_->setText(QStringLiteral("伪迹抑制: %1").arg(worker_->artifacts_suppressed()));
         fps_frames_ = 0;
         fps_timer_.restart();

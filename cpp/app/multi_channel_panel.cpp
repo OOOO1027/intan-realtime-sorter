@@ -24,20 +24,35 @@ constexpr int kMargin = 3;
 constexpr int kTileW = 160;
 constexpr int kTileH = 110;
 
-QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
+QImage render_tile(int channel, const std::vector<std::shared_ptr<const SpikeRecord>>& waves,
+                   bool enabled, bool abnormal) {
     QImage img(kTileW, kTileH, QImage::Format_RGB32);
     img.fill(QColor("#0E0E0E"));  // 原版 tile 底色
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, false);
+    if (!enabled) {  // RHX 禁用的通道：暗底 + 灰斜杠，不画波形
+        img.fill(QColor("#1A1A1A"));
+        p.setPen(QPen(QColor("#5A5A5A"), 1.5));
+        p.drawLine(QPointF(4, 4), QPointF(kTileW - 4, kTileH - 4));
+        p.end();
+        return img;
+    }
+    if (abnormal) {  // 异常通道：暗底 + 红斜杠，不画波形
+        img.fill(QColor("#1A1A1A"));
+        p.setPen(QPen(QColor("#E03131"), 1.5));
+        p.drawLine(QPointF(4, 4), QPointF(kTileW - 4, kTileH - 4));
+        p.end();
+        return img;
+    }
     if (waves.empty()) { p.end(); return img; }
     float scale = 1.0f;
     for (const auto& w : waves)
-        for (float v : w.waveform) scale = std::max(scale, std::fabs(v));
+        for (float v : w->waveform) scale = std::max(scale, std::fabs(v));
     // 原版几何：usable_w=W-8, usable_h=H-21, center_y=17+usable_h/2, half_h=usable_h*0.43
     const float usable_w = kTileW - 8.0f, usable_h = kTileH - 21.0f;
     const float center_y = 17.0f + usable_h * 0.5f, half_h = usable_h * 0.43f;
-    int W = static_cast<int>(waves.front().waveform.size());
-    auto draw_wave = [&](const LabeledWave& w) {
+    int W = static_cast<int>(waves.front()->waveform.size());
+    auto draw_wave = [&](const SpikeRecord& w) {
         int n = static_cast<int>(w.waveform.size());
         QPolygonF poly;
         poly.reserve(n);
@@ -48,13 +63,13 @@ QImage render_tile(int channel, const std::vector<LabeledWave>& waves) {
     };
     // 灰色底层：全部 spike
     p.setPen(QPen(QColor(210, 214, 220, 90), 1.0));
-    for (const auto& w : waves) draw_wave(w);
+    for (const auto& w : waves) draw_wave(*w);
     // 彩色聚类层：unit>0 叠上面
     for (const auto& w : waves) {
-        if (w.unit_id <= 0) continue;
-        QColor c = theme::unit_color(w.unit_id); c.setAlpha(200);
+        if (w->unit_id <= 0) continue;
+        QColor c = theme::unit_color(w->unit_id); c.setAlpha(200);
         p.setPen(QPen(c, 1.0));
-        draw_wave(w);
+        draw_wave(*w);
     }
     p.end();
     return img;
@@ -237,7 +252,8 @@ MultiChannelPanel::BgResult MultiChannelPanel::compute_frame() {
     const int start = page * kPageSize;
     const int end = std::min(start + kPageSize, total);
     for (int ch = start; ch < end; ++ch) {
-        r.tiles.push_back(render_tile(ch, state_->channel_all_unit_waveforms(ch)));
+        r.tiles.push_back(render_tile(ch, state_->channel_all_unit_waveforms(ch),
+                                      state_->channel_enabled(ch), state_->channel_abnormal(ch)));
         r.channels.push_back(ch);
     }
     r.page = page; r.pages = pages; r.start = start; r.end = end; r.valid = true;

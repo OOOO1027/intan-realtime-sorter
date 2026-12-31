@@ -18,6 +18,8 @@
 
 namespace app {
 
+class ThresholdPool;
+
 // 保留供界面数据源下拉使用（Worker 本身不再依赖具体来源）。
 enum class SourceMode { Mock, Rhx };
 
@@ -41,6 +43,8 @@ public:
     void set_artifact_rejection(bool on);
     void set_recv_buffer_mb(float mb) { source_->set_recv_buffer_bytes(static_cast<int>(mb * 1024 * 1024)); }
     int64_t dropped() const { return source_->dropped(); }
+    int64_t buffer_dropped_bytes() const { return source_->buffer_dropped_bytes(); }
+    int64_t buffer_dropped_events() const { return source_->buffer_dropped_events(); }
     float latency_ms() const { return latency_ms_.load(); }
     int64_t artifacts_suppressed() const;
 
@@ -52,6 +56,7 @@ private:
     std::shared_ptr<StateStore> state_;
     std::unique_ptr<BlockSource> source_;
     std::unique_ptr<sorter::ISorter> sorter_;
+    std::unique_ptr<ThresholdPool> threshold_pool_;
     mutable std::mutex sorter_mtx_;
     sorter::ClusterMethod method_ = sorter::ClusterMethod::Gmm;
     int max_units_ = 4;

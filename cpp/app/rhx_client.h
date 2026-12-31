@@ -55,8 +55,16 @@ public:
     double sample_rate() const override { return sample_rate_; }
     int num_channels() const override { return num_channels_; }
     int64_t dropped() const override { return dropped_.load(); }
-    void reset_dropped() override { dropped_.store(0); }
+    int64_t buffer_dropped_bytes() const override { return buffer_dropped_bytes_.load(); }
+    int64_t buffer_dropped_events() const override { return buffer_dropped_events_.load(); }
+    void reset_dropped() override {
+        dropped_.store(0);
+        buffer_dropped_bytes_.store(0);
+        buffer_dropped_events_.store(0);
+    }
     void set_recv_buffer_bytes(int bytes) override { cfg_.recv_buffer_bytes = bytes; }
+    std::vector<bool> enabled_states() const override { return enabled_; }
+    void refresh_enabled() override;
 
 private:
     uintptr_t cmd_sock_ = ~uintptr_t(0);
@@ -73,6 +81,7 @@ private:
     int words_per_frame_ = 0;
     std::vector<int> high_slots_;          // 每个 active 通道 HIGH 字在帧内下标
     std::vector<std::vector<bool>> band_flags_;  // [ch][band]
+    std::vector<bool> enabled_;                  // [ch] 通道 enable 状态
 
     // 命令协议
     bool send_commands(const std::vector<std::string>& cmds);
@@ -83,6 +92,7 @@ private:
     void close_socket(uintptr_t& sock);
     void discover_channels();
     void discover_band_flags();
+    void discover_enabled();
     void rebuild_layout();
     void ensure_data_ports();
 
@@ -94,6 +104,8 @@ private:
     std::mutex buf_mtx_;
     std::deque<sorter::WaveformBlock> wave_buf_;
     std::atomic<int64_t> dropped_{0};
+    std::atomic<int64_t> buffer_dropped_bytes_{0};
+    std::atomic<int64_t> buffer_dropped_events_{0};
     static constexpr int kMaxBlocks = 512;
 };
 

@@ -18,6 +18,8 @@ namespace app {
 namespace {
 constexpr uint32_t kWaveMagic = 0x2EF07A08;
 constexpr int kFramesPerBlock = 128;
+constexpr size_t kRecvRingBytes = 1u << 20;   // 接收环形缓冲 1MiB
+constexpr int kRecvChunkBytes = 1 << 19;      // 单次 recv 最多 512KiB
 constexpr int kMaxSpiPorts = 8;
 const std::vector<std::string> kBandOrder = {"wide", "low", "high", "dc", "stim"};
 const std::vector<std::string> kBandItem = {
@@ -30,6 +32,54 @@ struct WsaInit {
     ~WsaInit() { WSACleanup(); }
 };
 WsaInit g_wsa;
+
+// 第 4 点：接收环形缓冲。recv 直接写连续空闲区，解析只移动读指针，不再逐块 erase。
+class ByteRing {
+public:
+    explicit ByteRing(size_t cap) : cap_(cap), buf_(cap, 0) {}
+
+    size_t size() const { return size_; }
+
+    // Contiguous free span at the write pointer.
+    unsigned char* write_span(size_t& span) {
+        if (size_ >= cap_) { span = 0; return nullptr; }
+        if (size_ == 0) span = cap_ - tail_;
+        else if (tail_ < head_) span = head_ - tail_;
+        else span = cap_ - tail_;
+        return buf_.data() + tail_;
+    }
+
+    void commit(size_t n) {
+        tail_ = (tail_ + n) % cap_;
+        size_ += n;
+    }
+
+    const unsigned char* read_ptr() const { return buf_.data() + head_; }
+    size_t read_contiguous() const {
+        if (size_ == 0) return 0;
+        if (head_ < tail_) return tail_ - head_;
+        return cap_ - head_;
+    }
+
+    void consume(size_t n) {
+        head_ = (head_ + n) % cap_;
+        size_ -= n;
+    }
+
+    // 把环内 offset 起的 n 字节拷到 dst（处理跨尾部回绕）。
+    void copy_out(size_t offset, void* dst, size_t n) const {
+        unsigned char* out = static_cast<unsigned char*>(dst);
+        size_t pos = (head_ + offset) % cap_;
+        size_t first = std::min(n, cap_ - pos);
+        std::memcpy(out, buf_.data() + pos, first);
+        if (n > first) std::memcpy(out + first, buf_.data(), n - first);
+    }
+
+private:
+    size_t cap_ = 0;
+    size_t head_ = 0, tail_ = 0, size_ = 0;
+    std::vector<unsigned char> buf_;
+};
 
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -188,6 +238,19 @@ void RhxClient::discover_channels() {
     band_flags_.assign(num_channels_, std::vector<bool>(kBandItem.size() + 1, false));
 }
 
+void RhxClient::discover_enabled() {
+    std::vector<std::string> params;
+    for (const auto& name : names_) params.push_back(name + ".enabled");
+    auto replies = query_batch(params);
+    enabled_.assign(num_channels_, true);
+    for (size_t i = 0; i < replies.size() && i < enabled_.size(); ++i)
+        enabled_[i] = replies[i].empty() ? true : parse_bool(replies[i]);
+}
+
+void RhxClient::refresh_enabled() {
+    if (connected_) discover_enabled();
+}
+
 bool RhxClient::connect(RhxMetadata& meta, std::string& err) {
     if (!connect_socket(cfg_.command_port, cmd_sock_)) { err = "无法连接 RHX 命令端口 5000"; return false; }
     send_commands({"set TCPCommandSocket.StatusOnClientDisconnect Pending",
@@ -199,6 +262,7 @@ bool RhxClient::connect(RhxMetadata& meta, std::string& err) {
     if (sample_rate_ <= 0) { err = "无法读取采样率"; close_socket(cmd_sock_); return false; }
     discover_channels();
     if (num_channels_ == 0) { err = "RHX 通道数为 0"; close_socket(cmd_sock_); return false; }
+    discover_enabled();
     connected_ = true;
     meta.sample_rate_hz = sample_rate_;
     meta.num_channels = num_channels_;
@@ -283,25 +347,58 @@ bool RhxClient::start_acquisition(const std::vector<int>& active, std::string& e
 
 void RhxClient::recv_loop() {
     const int block_bytes = 4 + kFramesPerBlock * (4 + 2 * words_per_frame_);
-    std::string buffer;
-    char chunk[1 << 19];
+    const size_t ring_capacity = std::max<size_t>(
+        kRecvRingBytes, static_cast<size_t>(block_bytes) + 1);
+    ByteRing ring(ring_capacity);
+    std::vector<unsigned char> wrapped;
+    auto find_magic = [&](size_t start) -> size_t {
+        for (size_t i = start; i + 4 <= ring.size(); ++i) {
+            uint32_t m = 0;
+            ring.copy_out(i, &m, 4);
+            if (m == kWaveMagic) return i;
+        }
+        return static_cast<size_t>(-1);
+    };
+    auto discard = [&](size_t bytes) {
+        ring.consume(bytes);
+        buffer_dropped_bytes_.fetch_add(static_cast<int64_t>(bytes), std::memory_order_relaxed);
+        buffer_dropped_events_.fetch_add(1, std::memory_order_relaxed);
+    };
     while (!stop_) {
-        int n = recv(static_cast<SOCKET>(wave_sock_), chunk, sizeof(chunk), 0);
+        size_t free_span = 0;
+        unsigned char* dst = ring.write_span(free_span);
+        if (!dst || free_span == 0) {
+            // 极端情况下（环里还有未解析完的块），避免空转；正常情况下解析后总有空闲。
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        const int want = static_cast<int>(std::min<size_t>(
+            free_span, static_cast<size_t>(kRecvChunkBytes)));
+        int n = recv(static_cast<SOCKET>(wave_sock_), reinterpret_cast<char*>(dst), want, 0);
         if (n <= 0) { if (n == 0) break; continue; }
-        buffer.append(chunk, n);
-        while (static_cast<int>(buffer.size()) >= block_bytes) {
+        ring.commit(static_cast<size_t>(n));
+        while (ring.size() >= static_cast<size_t>(block_bytes)) {
             uint32_t magic;
-            std::memcpy(&magic, buffer.data(), 4);
+            ring.copy_out(0, &magic, 4);
             if (magic != kWaveMagic) {
-                size_t idx = buffer.find(std::string(reinterpret_cast<const char*>(&kWaveMagic), 4), 1);
-                size_t drop = (idx == std::string::npos) ? buffer.size() - 3 : idx;
-                buffer.erase(0, drop);
+                size_t idx = find_magic(1);
+                size_t drop = (idx == static_cast<size_t>(-1)) ? ring.size() - 3 : idx;
+                discard(drop);
                 continue;
+            }
+            const unsigned char* raw;
+            if (ring.read_contiguous() >= static_cast<size_t>(block_bytes)) {
+                raw = ring.read_ptr();
+            } else {
+                if (wrapped.size() < static_cast<size_t>(block_bytes))
+                    wrapped.resize(static_cast<size_t>(block_bytes));
+                ring.copy_out(0, wrapped.data(), static_cast<size_t>(block_bytes));
+                raw = wrapped.data();
             }
             // 时间戳合理性校验（对齐 Python _timestamps_plausible）：≥95% 相邻帧 +1，
             // 否则是假魔数/错布局（时间戳落在采样字上），丢弃重同步，避免解析错位垃圾。
             {
-                const unsigned char* pp = reinterpret_cast<const unsigned char*>(buffer.data()) + 4;
+                const unsigned char* pp = raw + 4;
                 const int fb = 4 + 2 * words_per_frame_;
                 int ok = 0; uint32_t prev_ts = 0;
                 for (int f = 0; f < kFramesPerBlock; ++f) {
@@ -310,14 +407,14 @@ void RhxClient::recv_loop() {
                     prev_ts = ts;
                 }
                 if (ok < 0.95 * (kFramesPerBlock - 1)) {
-                    size_t idx = buffer.find(std::string(reinterpret_cast<const char*>(&kWaveMagic), 4), 1);
-                    size_t drop = (idx == std::string::npos) ? buffer.size() - 3 : idx;
-                    buffer.erase(0, drop);
+                    size_t idx = find_magic(1);
+                    size_t drop = (idx == static_cast<size_t>(-1)) ? ring.size() - 3 : idx;
+                    discard(drop);
                     continue;
                 }
             }
             // 解析帧：timestamp_start = 第一帧 timestamp；提取 HIGH 槽位。
-            const unsigned char* p = reinterpret_cast<const unsigned char*>(buffer.data()) + 4;
+            const unsigned char* p = raw + 4;
             uint32_t ts0;
             std::memcpy(&ts0, p, 4);
             sorter::WaveformBlock blk;
@@ -326,15 +423,17 @@ void RhxClient::recv_loop() {
             blk.num_channels = static_cast<int>(active_.size());
             blk.block_len = kFramesPerBlock;
             blk.channel_indices = active_;
-            blk.samples_uv.assign(static_cast<size_t>(active_.size()) * kFramesPerBlock, 0.0f);
+            blk.samples_uv.resize(static_cast<size_t>(active_.size()) * kFramesPerBlock);
             const int frame_bytes = 4 + 2 * words_per_frame_;
-            for (int f = 0; f < kFramesPerBlock; ++f) {
-                const unsigned char* frame = p + f * frame_bytes + 4;  // 跳过 timestamp
-                for (size_t c = 0; c < active_.size(); ++c) {
+            // 通道外层、时间内层：输出按 (C,T) 行优先连续写，避免原实现的跨步写。
+            const float adc_zero = static_cast<float>(cfg_.adc_zero_offset);
+            for (size_t c = 0; c < active_.size(); ++c) {
+                float* dst = blk.samples_uv.data() + c * static_cast<size_t>(kFramesPerBlock);
+                const unsigned char* src = p + 4 + 2 * high_slots_[c];  // 跳过第一帧 timestamp
+                for (int f = 0; f < kFramesPerBlock; ++f) {
                     uint16_t counts;
-                    std::memcpy(&counts, frame + 2 * high_slots_[c], 2);
-                    blk.samples_uv[c * kFramesPerBlock + f] =
-                        (static_cast<float>(counts) - cfg_.adc_zero_offset) * cfg_.adc_to_uv_scale;
+                    std::memcpy(&counts, src + static_cast<size_t>(f) * frame_bytes, 2);
+                    dst[f] = (static_cast<float>(counts) - adc_zero) * cfg_.adc_to_uv_scale;
                 }
             }
             {
@@ -342,7 +441,7 @@ void RhxClient::recv_loop() {
                 wave_buf_.push_back(std::move(blk));
                 if (static_cast<int>(wave_buf_.size()) > kMaxBlocks) { wave_buf_.pop_front(); dropped_++; }
             }
-            buffer.erase(0, block_bytes);
+            ring.consume(static_cast<size_t>(block_bytes));
         }
     }
     running_ = false;
