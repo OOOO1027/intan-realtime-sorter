@@ -14,6 +14,7 @@
 #include "sorter/detector.h"
 #include "sorter/model_fit.h"
 #include "sorter/rolling_model.h"
+#include "sorter/sorter_base.h"
 #include "sorter/thread_pool.h"
 #include "sorter/types.h"
 
@@ -57,23 +58,23 @@ private:
     int W_ = 0;
 };
 
-class OnlineSorter {
+class OnlineSorter : public ISorter {
 public:
     explicit OnlineSorter(const SorterConfig& cfg = {});
     ~OnlineSorter();
 
-    void reset();
+    void reset() override;
     // 逐块分选，返回带 unit_id 的片段。thresholds 每通道阈值。
     std::vector<SpikeSnippet> process_block(
-        const WaveformBlock& block, const std::vector<float>& thresholds);
+        const WaveformBlock& block, const std::vector<float>& thresholds) override;
     // 跨块攒批分选（高负载向量化路径的 C++ 对应）。
     std::vector<SpikeSnippet> process_blocks(
         const std::vector<WaveformBlock>& blocks, const std::vector<float>& thresholds);
 
-    void wait_fit();  // 等待异步拟合完成（对拍/测试用）
+    void wait_fit() override;  // 等待异步拟合完成（对拍/测试用）
 
-    void set_artifact_threshold(float uv) { detector_.set_artifact_threshold(uv); }
-    int64_t artifacts_suppressed() const { return detector_.artifacts_suppressed(); }
+    void set_artifact_threshold(float uv) override { detector_.set_artifact_threshold(uv); }
+    int64_t artifacts_suppressed() const override { return detector_.artifacts_suppressed(); }
 
 private:
     ChannelModel& model_for(int ch);

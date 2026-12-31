@@ -156,6 +156,9 @@ void MainWindow::setup_ui() {
     mode_combo_->addItem(QStringLiteral("四通道联合"));
     mode_combo_->setMinimumWidth(80);
     ctrl->addWidget(mode_combo_);
+    connect(mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (worker_) worker_->set_spatial_mode(idx == 1);
+    });
 
     max_clusters_label_ = new QLabel(QStringLiteral("最大聚类数："), control_bar);
     ctrl->addWidget(max_clusters_label_);
@@ -217,6 +220,7 @@ void MainWindow::apply_settings() {
     worker_->set_threshold(static_cast<float>(threshold_spin_->value()));
     worker_->set_auto_threshold(threshold_mode_combo_->currentIndex() == 0);
     worker_->set_threshold_multiplier(static_cast<float>(multiplier_spin_->value()));
+    worker_->set_spatial_mode(mode_combo_->currentIndex() == 1);
     worker_->set_sorter(method_, max_clusters_spin_->value());
     worker_->set_artifact_rejection(artifact_reject_check_->isChecked());
 }

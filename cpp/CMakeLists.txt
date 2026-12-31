@@ -11,7 +11,8 @@ add_library(sorter_core STATIC
   src/detector.cpp
   src/rolling_model.cpp
   src/model_fit.cpp
-  src/online_sorter.cpp)
+  src/online_sorter.cpp
+  src/spatial_sorter.cpp)
 target_include_directories(sorter_core PUBLIC include third_party/eigen)
 find_package(Threads REQUIRED)
 target_link_libraries(sorter_core PUBLIC Threads::Threads)

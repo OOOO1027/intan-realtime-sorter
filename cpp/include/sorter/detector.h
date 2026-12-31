@@ -20,6 +20,16 @@ struct DetectorParams {
     float max_abs_artifact_uv = -1.0f;  // <0 表示不启用伪迹幅值剔除
 };
 
+// 检波完整输出：片段 + 拼接缓冲（供空间分选提取跨通道幅值）。
+struct DetectionOutput {
+    std::vector<SpikeSnippet> snippets;
+    std::vector<float> combined;        // (C*comb_len,) 行优先（tail+block 拼接）
+    int64_t combined_ts_start = 0;
+    int comb_len = 0;
+    int num_channels = 0;
+    std::vector<int32_t> channel_indices;
+};
+
 class StreamingDetector {
 public:
     explicit StreamingDetector(const DetectorParams& params = {});
@@ -28,6 +38,10 @@ public:
 
     // 处理单个连续块，返回检出片段（unit_id=0）。thresholds 为每通道阈值（µV）。
     std::vector<SpikeSnippet> process_block(
+        const WaveformBlock& block, const std::vector<float>& thresholds_uv);
+
+    // 同 process_block，但额外返回拼接缓冲与时间基准（空间分选用）。
+    DetectionOutput process_block_ex(
         const WaveformBlock& block, const std::vector<float>& thresholds_uv);
 
     void set_artifact_threshold(float uv) { p_.max_abs_artifact_uv = uv; }

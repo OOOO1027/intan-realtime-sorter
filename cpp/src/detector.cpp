@@ -23,10 +23,18 @@ void StreamingDetector::reset() {
 
 std::vector<SpikeSnippet> StreamingDetector::process_block(
     const WaveformBlock& block, const std::vector<float>& thresholds_uv) {
+    return process_block_ex(block, thresholds_uv).snippets;
+}
+
+DetectionOutput StreamingDetector::process_block_ex(
+    const WaveformBlock& block, const std::vector<float>& thresholds_uv) {
     const int C = block.num_channels;
     const int T = block.block_len;
+    DetectionOutput out;
+    out.num_channels = C;
+    out.channel_indices = block.channel_indices;
     std::vector<SpikeSnippet> snippets;
-    if (C == 0 || T == 0) return snippets;
+    if (C == 0 || T == 0) return out;
 
     const bool contiguous =
         !tail_.empty() && !channel_indices_.empty() &&
@@ -116,7 +124,11 @@ std::vector<SpikeSnippet> StreamingDetector::process_block(
     next_cross_ts_ = combined_ts_start + safe_cross_end;
     channel_indices_ = block.channel_indices;
 
-    return snippets;
+    out.snippets = std::move(snippets);
+    out.combined = std::move(combined);
+    out.combined_ts_start = combined_ts_start;
+    out.comb_len = comb_len;
+    return out;
 }
 
 }  // namespace sorter

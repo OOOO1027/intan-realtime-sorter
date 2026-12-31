@@ -29,7 +29,8 @@ add_executable(intan_sorter_gui
   ${CORE_DIR}/src/detector.cpp
   ${CORE_DIR}/src/rolling_model.cpp
   ${CORE_DIR}/src/model_fit.cpp
-  ${CORE_DIR}/src/online_sorter.cpp)
+  ${CORE_DIR}/src/online_sorter.cpp
+  ${CORE_DIR}/src/spatial_sorter.cpp)
 
 target_include_directories(intan_sorter_gui PRIVATE
   ${CORE_DIR}/include

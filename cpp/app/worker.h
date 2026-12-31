@@ -13,6 +13,8 @@
 #include "block_source.h"
 #include "state_store.h"
 #include "sorter/online_sorter.h"
+#include "sorter/sorter_base.h"
+#include "sorter/spatial_sorter.h"
 
 namespace app {
 
@@ -33,6 +35,7 @@ public:
     void set_threshold(float uv) { threshold_ = uv; }
     float threshold() const { return threshold_; }
     void set_sorter(sorter::ClusterMethod method, int max_units);
+    void set_spatial_mode(bool on);
     void set_auto_threshold(bool on) { auto_threshold_ = on; }
     void set_threshold_multiplier(float m) { threshold_multiplier_ = m; }
     void set_artifact_rejection(bool on);
@@ -44,13 +47,15 @@ public:
 private:
     void loop();
     std::vector<float> build_thresholds(int num_channels);
+    void create_sorter();
 
     std::shared_ptr<StateStore> state_;
     std::unique_ptr<BlockSource> source_;
-    std::unique_ptr<sorter::OnlineSorter> sorter_;
+    std::unique_ptr<sorter::ISorter> sorter_;
     mutable std::mutex sorter_mtx_;
     sorter::ClusterMethod method_ = sorter::ClusterMethod::Gmm;
     int max_units_ = 4;
+    bool spatial_mode_ = false;
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_{false};

@@ -8,23 +8,40 @@ namespace app {
 
 Worker::Worker(std::shared_ptr<StateStore> state, std::unique_ptr<BlockSource> source)
     : state_(std::move(state)), source_(std::move(source)) {
-    sorter::SorterConfig cfg;
-    cfg.method = method_;
-    cfg.max_units = max_units_;
-    sorter_ = std::make_unique<sorter::OnlineSorter>(cfg);
+    create_sorter();
 }
 
 Worker::~Worker() { stop(); }
+
+void Worker::create_sorter() {
+    if (spatial_mode_) {
+        sorter::SpatialConfig scfg;
+        scfg.method = method_;
+        scfg.max_units_per_group = max_units_;
+        scfg.model.method = method_;
+        scfg.model.max_units = max_units_;
+        sorter_ = std::make_unique<sorter::SpatialSorter>(scfg);
+    } else {
+        sorter::SorterConfig cfg;
+        cfg.method = method_;
+        cfg.max_units = max_units_;
+        sorter_ = std::make_unique<sorter::OnlineSorter>(cfg);
+    }
+    sorter_->set_artifact_threshold(artifact_reject_ ? 500.0f : -1.0f);
+}
 
 void Worker::set_sorter(sorter::ClusterMethod method, int max_units) {
     std::lock_guard<std::mutex> lk(sorter_mtx_);
     method_ = method;
     max_units_ = max_units;
-    sorter::SorterConfig cfg;
-    cfg.method = method_;
-    cfg.max_units = max_units_;
-    sorter_ = std::make_unique<sorter::OnlineSorter>(cfg);
-    sorter_->set_artifact_threshold(artifact_reject_ ? 500.0f : -1.0f);
+    create_sorter();
+}
+
+void Worker::set_spatial_mode(bool on) {
+    std::lock_guard<std::mutex> lk(sorter_mtx_);
+    if (spatial_mode_ == on) return;
+    spatial_mode_ = on;
+    create_sorter();
 }
 
 void Worker::set_artifact_rejection(bool on) {
